@@ -191,6 +191,7 @@
         "get_economy_context": "経済データの取得",
         "get_fakeuser_status": "なりすましデータの確認",
         "get_inventory_context": "在庫データの取得",
+        "music_control": "音楽プレイヤーを操作中",
         "get_music_status": "音楽のステータスを確認する",
         "get_server_feature_status": "サーバー機能情報の取得",
         "get_transport_info": "交通情報を確認する",

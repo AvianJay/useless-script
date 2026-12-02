@@ -188,6 +188,7 @@
         "get_economy_context": "取得經濟資料",
         "get_fakeuser_status": "查詢仿冒資料",
         "get_inventory_context": "取得背包資料",
+        "music_control": "操作音樂播放器",
         "get_music_status": "查詢音樂狀態",
         "get_server_feature_status": "取得伺服器功能資訊",
         "get_transport_info": "查詢交通資訊",

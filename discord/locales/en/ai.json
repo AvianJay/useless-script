@@ -196,6 +196,7 @@
         "get_economy_context": "Getting economy data",
         "get_fakeuser_status": "Checking impersonation data",
         "get_inventory_context": "Getting inventory data",
+        "music_control": "Controlling music",
         "get_music_status": "Checking music status",
         "get_server_feature_status": "Getting server feature info",
         "get_transport_info": "Checking transport info",

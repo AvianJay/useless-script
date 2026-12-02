@@ -100,7 +100,7 @@ class AISkillTools:
         enabled = set()
         for name in state.loaded:
             enabled.update(registry.get(name).tools)
-        tools = [tool for tool in [*self._build_ai_tools(), *SKILL_TOOL_SCHEMAS]
+        tools = [tool for tool in [*self._build_ai_tools(context), *SKILL_TOOL_SCHEMAS]
                 if tool["function"]["name"] not in registry.gated_tools
                 or tool["function"]["name"] in enabled]
         if not for_bridge and "browser" in state.loaded and not context.get("_node_repl_unavailable"):

@@ -936,6 +936,9 @@ class Music(commands.GroupCog,
         description=app_commands.locale_str("Manage the music session and its owner", i18n_key="cmd.music.music.session.root.desc"),
     )
 
+    # Expose the loaded cog's sessions without importing/registering this module again.
+    get_session = staticmethod(get_session)
+
     def __init__(self, bot):
         super().__init__()
         self.bot = bot
@@ -2238,10 +2241,9 @@ class Music(commands.GroupCog,
 
         try:
             parsed = urlparse(query)
-            domain = parsed.netloc.lower()
-
-            # 移除 port (ex: youtube.com:443)
-            domain = domain.split(":")[0]
+            if parsed.username is not None or parsed.password is not None or "\\" in parsed.netloc:
+                return False
+            domain = (parsed.hostname or "").lower()
 
             # 檢查是否在允許清單內（包含子網域）
             return any(
@@ -2992,7 +2994,7 @@ class Music(commands.GroupCog,
             return session, player, actor, self._dj_error(session)
         return session, player, actor, None
 
-    def _precheck_add(self, guild, member) -> Optional[Reply]:
+    def _precheck_add(self, guild, member, *, lookup_only: bool = False) -> Optional[Reply]:
         """點歌前檢查：語音頻道、電台模式、點歌鎖定與加入權限。"""
         voice_channel = getattr(getattr(member, "voice", None), "channel", None)
         if voice_channel is None:
@@ -3005,6 +3007,9 @@ class Music(commands.GroupCog,
             if session is not None and not session.closing:
                 if session.radio_station:
                     return self._radio_error(session)
+                if lookup_only and session.owner_id is None:
+                    # The first listener to actually enqueue will claim this session. Searching isn't a claim.
+                    return None
                 actor = self._resolve_actor(guild, member, session, player)
                 if session.locked and not actor.is_dj:
                     owner = f"<@{session.owner_id}>" if session.owner_id else t("music.panel.no_owner")
@@ -3107,22 +3112,9 @@ class Music(commands.GroupCog,
             return _fail("invalid_query", t("music.err.invalid_query"))
         if self._is_direct_query(query):
             return await self.op_play(guild, member, channel, query, ack=ack)
-        error = self._precheck_add(guild, member)
+        tracks, node, error = await self.search_track_candidates(guild, member, query, ack=ack)
         if error:
             return error
-        await ack()
-        player = getattr(guild, "voice_client", None)
-        try:
-            results, node = await self._load_tracks(f"ytsearch:{query}", preferred=getattr(player, "node", None))
-        except LookupError:
-            return _fail("no_node", t("music.err.no_node"))
-        except Exception as e:
-            log(f"Search error: {e}", level=logging.ERROR, module_name="Music", guild=guild)
-            return _fail("search_failed", t("music.err.search_failed", error=_truncate(str(e), 200)))
-        tracks, _ = self._unpack_results(results, all_results=True)
-        tracks = tracks[:SEARCH_RESULT_LIMIT]
-        if not tracks:
-            return _fail("no_results", t("music.err.no_results", query=_escape(_truncate(query, 100))))
         view = MusicSearchView(
             self,
             guild.id,
@@ -3134,8 +3126,30 @@ class Music(commands.GroupCog,
         )
         return Reply(view=view, private=True)
 
-    async def _enqueue_tracks(self, guild, member, channel, tracks: list, *, node=None, playlist=None) -> Reply:
+    async def search_track_candidates(self, guild, member, query: str, *, limit: int = SEARCH_RESULT_LIMIT, ack: AckCallback = _noop):
+        """Keyword lookup shared by the Discord picker and AI; never connect or enqueue here."""
+        error = self._precheck_add(guild, member, lookup_only=True)
+        if error:
+            return [], None, error
+        await ack()
+        player = getattr(guild, "voice_client", None)
+        try:
+            results, node = await self._load_tracks(f"ytsearch:{query}", preferred=getattr(player, "node", None))
+        except LookupError:
+            return [], None, _fail("no_node", t("music.err.no_node"))
+        except Exception as e:
+            log(f"Search error: {e}", level=logging.ERROR, module_name="Music", guild=guild)
+            return [], None, _fail("search_failed", t("music.err.search_failed", error=_truncate(str(e), 200)))
+        tracks, _ = self._unpack_results(results, all_results=True)
+        tracks = tracks[:limit]
+        if not tracks:
+            return [], None, _fail("no_results", t("music.err.no_results", query=_escape(_truncate(query, 100))))
+        return tracks, node, None
+
+    async def enqueue_tracks(self, guild, member, channel, tracks: list, *, node=None, playlist=None, expected_voice_id=None) -> Reply:
         async with self._lock_for(guild.id):
+            if expected_voice_id is not None and getattr(getattr(member.voice, "channel", None), "id", None) != expected_voice_id:
+                return _fail("wrong_channel", t("music.err.same_voice_channel"))
             error = self._precheck_add(guild, member)
             if error:
                 return error
@@ -3188,6 +3202,10 @@ class Music(commands.GroupCog,
             data={"added": len(accepted)},
         )
 
+    async def _enqueue_tracks(self, guild, member, channel, tracks: list, *, node=None, playlist=None) -> Reply:
+        """Backward-compatible internal name; AI uses enqueue_tracks after candidate validation."""
+        return await self.enqueue_tracks(guild, member, channel, tracks, node=node, playlist=playlist)
+
     async def op_recommend(self, guild, member, count: int = 5, *, ack: AckCallback = _noop) -> Reply:
         session, player, actor, error = self._control_context(guild, member, allow_radio=False)
         if error:
@@ -3209,8 +3227,12 @@ class Music(commands.GroupCog,
             log(f"Recommend-tracks error: {e}", level=logging.ERROR, module_name="Music", guild=guild)
             return _fail("recommend_failed", t("music.err.recommend_failed", error=_truncate(str(e), 200)))
         async with self._lock_for(guild.id):
-            if session.closing:
+            # A remote lookup can finish after the listener leaves or the owner locks requests.
+            if session.closing or get_session(guild.id) is not session or guild.voice_client is not player:
                 return _fail("no_session", t("music.err.no_player"))
+            error = self._precheck_add(guild, member)
+            if error:
+                return error
             limit = min(count, MAX_QUEUE_SIZE - len(session.queue))
             picks = self._fresh_recommendations(session, player, results, seed=seed, limit=limit) if limit > 0 else []
             if not picks:
@@ -3228,10 +3250,7 @@ class Music(commands.GroupCog,
             data={"added": len(picks)},
         )
 
-    async def op_radio(self, guild, member, channel, station_key: str, *, ack: AckCallback = _noop) -> Reply:
-        station = self._get_station(station_key)
-        if station is None:
-            return _fail("invalid_station", t("music.err.unsupported_radio_station"))
+    def _precheck_radio(self, guild, member, station: RadioStation) -> Optional[Reply]:
         voice_channel = getattr(getattr(member, "voice", None), "channel", None)
         if voice_channel is None:
             return _fail("not_in_voice", t("music.err.join_voice_to_radio"))
@@ -3250,10 +3269,24 @@ class Music(commands.GroupCog,
             reason = self._voice_restore_error(guild, voice_channel)
             if reason:
                 return _fail("cannot_join", t("music.err.cannot_join", reason=reason))
+        return None
+
+    async def op_radio(self, guild, member, channel, station_key: str, *, ack: AckCallback = _noop) -> Reply:
+        station = self._get_station(station_key)
+        if station is None:
+            return _fail("invalid_station", t("music.err.unsupported_radio_station"))
+        error = self._precheck_radio(guild, member, station)
+        if error:
+            return error
         await ack()
         created = False
         failure: Optional[Reply] = None
         async with self._lock_for(guild.id):
+            # The member, player or session owner may have changed while waiting for the lock.
+            error = self._precheck_radio(guild, member, station)
+            if error:
+                return error
+            voice_channel = member.voice.channel
             player = getattr(guild, "voice_client", None)
             if player is None or getattr(player, "channel", None) is None:
                 player, error = await self._connect(guild, voice_channel)
@@ -3391,12 +3424,16 @@ class Music(commands.GroupCog,
         self._schedule_panel(guild.id)
         return Reply(content=t("music.msg.previous", title=_track_title(previous)), refresh=True)
 
-    async def op_loop(self, guild, member, mode: Optional[LoopMode] = None, *, ack: AckCallback = _noop) -> Reply:
+    async def op_loop(self, guild, member, mode: LoopMode | str | None = None, *, ack: AckCallback = _noop) -> Reply:
         session, player, actor, error = self._control_context(guild, member, need_dj=True)
         if error:
             return error
         if session.radio_station:
             return self._radio_error(session, "music.err.radio_no_loop")
+        if isinstance(mode, str):
+            if mode.upper() not in LoopMode.__members__:
+                return _fail("invalid", t("music.err.invalid_loop_mode"))
+            mode = LoopMode[mode.upper()]
         new_mode = LOOP_CYCLE[session.loop_mode] if mode is None else mode
         session.loop_mode = new_mode
         self._schedule_panel(guild.id)

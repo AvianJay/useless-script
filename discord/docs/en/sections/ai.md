@@ -2,6 +2,10 @@
 
 Chat with AI using a selectable model, with support for images, multi-turn conversations, tools, personal long-term memory, and shared server context. The AI deducts **全域幣 (the bot's global currency)** based on actual usage — it is not a free feature.
 
+In a server with Music enabled, you can ask the AI to “play this song”, “set the volume to 35”, or “skip this track”. It acts as **you**, not as the bot administrator: voice-channel and session-owner checks, locked requests, and skip votes still apply. Asking what is playing does not change playback. Music control is unavailable in DMs.
+
+When you request a song by name, the AI compares up to five matches by title, artist, and version. It queues a clear match; if it cannot tell which you want, it asks first. If you do not answer, nothing is queued. A song or playlist link you provide still plays directly.
+
 ## Conversation Commands
 
 | Command | Description |
