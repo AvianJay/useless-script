@@ -12432,9 +12432,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         music = importlib.import_module("Music")
         music_cog = self.bot.get_cog("Music")
         player = guild.voice_client
-        queue = music.get_queue(guild.id)
-        loop_mode = music.loop_modes.get(guild.id)
-        radio_station_key = music.radio_modes.get(guild.id)
+        session = music.get_session(guild.id)
+        queue = list(session.queue) if session is not None else []
+        loop_mode = session.loop_mode if session is not None else None
+        radio_station_key = session.radio_station if session is not None else None
 
         queue_preview = []
         for index, track in enumerate(queue, start=1):
@@ -12456,6 +12457,16 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             "loop_mode": getattr(loop_mode, "name", str(loop_mode) if loop_mode is not None else "OFF"),
             "radio_mode": radio_station_key,
         }
+        if session is not None:
+            result["session"] = {
+                "owner_id": str(session.owner_id) if session.owner_id else None,
+                "paused": bool(getattr(player, "is_paused", False)),
+                "volume": getattr(player, "volume", None),
+                "autoplay": session.autoplay,
+                "requests_locked": session.locked,
+                "filter": session.filter_preset,
+                "tracks_played": session.tracks_played,
+            }
 
         if radio_station_key and music_cog:
             station = music_cog._get_guild_radio_station(guild.id)

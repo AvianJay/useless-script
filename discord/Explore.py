@@ -1227,7 +1227,8 @@ def _get_music_state(guild_id: int) -> dict | None:
         return None
 
     # Radio mode — read from Music cog's cached info
-    station_key = _music_mod.radio_modes.get(guild_id)
+    session = _music_mod.get_session(guild_id)
+    station_key = session.radio_station if session is not None else None
     if station_key:
         music_cog = bot.get_cog("Music")
         radio_info: dict = (music_cog._get_radio_info(station_key) if music_cog else {}) or {}
@@ -1237,7 +1238,7 @@ def _get_music_state(guild_id: int) -> dict | None:
             "thumbnail": _get_thumbnail_proxy_url(radio_info.get("thumbnail")),
             "url": radio_info.get("url"),
             "current": None,
-            "is_paused": False,
+            "is_paused": bool(getattr(player, 'is_paused', False)),
             "is_radio": True,
         }
 
@@ -1289,6 +1290,47 @@ def _find_user_music_guild(user_id: int):
         if member.voice.channel.id == player.channel.id:
             return guild, guild.id
     return None, None
+
+
+# Music.Reply.code -> HTTP status for the web controls
+_MUSIC_ERROR_STATUS = {
+    "no_member": 403,
+    "not_dj": 403,
+    "locked": 403,
+    "wrong_channel": 403,
+    "not_in_voice": 403,
+    "cannot_vote": 403,
+    "radio": 400,
+    "invalid": 400,
+    "invalid_action": 400,
+    "not_seekable": 400,
+    "no_session": 404,
+    "nothing_playing": 404,
+    "no_recommendations": 404,
+    "recommend_failed": 502,
+}
+
+
+async def _music_api_call(guild, user_id: int, action: str, data=None):
+    """Run a music control as the caller (same owner/vote rules as Discord). None = Music not loaded."""
+    music_cog = bot.get_cog("Music")
+    if music_cog is None or not hasattr(music_cog, "api_action"):
+        return None
+    member = guild.get_member(user_id)
+    with i18n.use_locale(i18n.resolve_locale(user_id=user_id, guild_id=guild.id)):
+        return await music_cog.api_action(guild, member, action, data)
+
+
+def _music_api_payload(reply, action: str) -> tuple[dict, int]:
+    """Convert a Music.Reply into (json body, http status)."""
+    if reply.ok:
+        body = {"success": True, "action": action, **(reply.data or {})}
+        if reply.code == "vote":
+            body["vote"] = True
+            body["message"] = reply.content
+            return body, 202
+        return body, 200
+    return {"error": reply.content or "Music action failed", "code": reply.code}, _MUSIC_ERROR_STATUS.get(reply.code, 500)
 
 
 def _verify_user_in_voice_channel(guild_id: int, user_id: int) -> bool:
@@ -1754,7 +1796,8 @@ def explore_music_patch():
     Body: {"action": "next|pause|play|seek|recommend", "data": <optional>}
       - seek:      data = seconds (int)
       - recommend: data = count   (int, 1-10, default 5)
-    Caller must be in the same voice channel as the bot.
+    Caller must be in the same voice channel as the bot. The music session's owner rules apply:
+    non-owners get 403 for owner-only actions, and "next" from a non-owner registers a skip vote (202).
     """
     if not _music_available:
         return jsonify({'error': 'Music module not available'}), 503
@@ -1764,7 +1807,7 @@ def explore_music_patch():
     if err_resp:
         return err_resp
 
-    guild, player = result
+    guild, _player = result
 
     payload = request.get_json(silent=True) or {}
     action = str(payload.get('action') or '').lower().strip()
@@ -1774,74 +1817,21 @@ def explore_music_patch():
     if action not in VALID_ACTIONS:
         return jsonify({'error': f'Invalid action. Valid: {", ".join(sorted(VALID_ACTIONS))}'}), 400
 
+    # 與 Discord 端相同的擁有者／投票規則，由 Music cog 判斷
     try:
-        if action == 'pause':
-            _run_async(player.set_pause(True))
-
-        elif action == 'play':
-            _run_async(player.set_pause(False))
-
-        elif action == 'next':
-            if _music_mod.radio_modes.get(guild.id):
-                return jsonify({'error': 'Cannot skip in radio mode'}), 400
-            queue = _music_mod.get_queue(guild.id)
-            next_track = queue.get()
-
-            async def _skip():
-                await player.stop()
-                if next_track:
-                    await player.play(next_track)
-
-            _run_async(_skip())
-
-        elif action == 'seek':
-            try:
-                seek_ms = int(action_data) * 1000
-            except (TypeError, ValueError):
-                return jsonify({'error': 'seek requires data as integer seconds'}), 400
-            _run_async(player.seek(seek_ms))
-
-        elif action == 'recommend':
-            if _music_mod.radio_modes.get(guild.id):
-                return jsonify({'error': 'Cannot recommend in radio mode'}), 400
-            current = getattr(player, 'current', None)
-            if not current:
-                return jsonify({'error': 'No current track to base recommendations on'}), 404
-            try:
-                count = max(1, min(int(action_data or 5), 10))
-            except (TypeError, ValueError):
-                count = 5
-
-            async def _recommend():
-                results = await player.get_recommendations(track=current)
-                if not results:
-                    return 0
-                tracks = getattr(results, 'tracks', results)
-                q = _music_mod.get_queue(guild.id)
-                for t in tracks[:count]:
-                    q.add(t)
-                if not player.is_playing:
-                    nt = q.get()
-                    if nt:
-                        await player.play(nt)
-                return min(len(tracks), count)
-
-            added = _run_async(_recommend())
-            try:
-                _run_async(_emit_music_update(guild.id))
-            except Exception:
-                pass
-            return jsonify({'success': True, 'action': action, 'added': added})
-
+        reply = _run_async(_music_api_call(guild, user_id, action, action_data), timeout=30)
     except Exception as e:
         log(f"Music PATCH action='{action}' failed: {e}", level=logging.WARNING, module_name="Explore")
         return jsonify({'error': str(e)}), 500
+    if reply is None:
+        return jsonify({'error': 'Music module not available'}), 503
 
+    body, status = _music_api_payload(reply, action)
     try:
         _run_async(_emit_music_update(guild.id))
     except Exception:
         pass
-    return jsonify({'success': True, 'action': action})
+    return jsonify(body), status
 
 
 @app.route('/api/explore/music', methods=['DELETE'])
@@ -1849,7 +1839,8 @@ def explore_music_patch():
 def explore_music_delete():
     """
     DELETE /api/explore/music
-    Stop music and disconnect the player. Caller must be in the same voice channel as the bot.
+    Stop music and disconnect the player. Caller must be in the same voice channel as the bot
+    and be the session owner, an admin, or the only listener (403 otherwise).
     """
     if not _music_available:
         return jsonify({'error': 'Music module not available'}), 503
@@ -1859,23 +1850,22 @@ def explore_music_delete():
     if err_resp:
         return err_resp
 
-    guild, player = result
-    music_cog = bot.get_cog("Music")
+    guild, _player = result
 
     try:
-        async def _stop():
-            await player.stop()
-            await player.destroy()
-            if music_cog:
-                await music_cog._cleanup_player(guild.id)
-
-        _run_async(_stop())
-        _run_async(_emit_music_update(guild.id))
+        reply = _run_async(_music_api_call(guild, user_id, "stop"), timeout=30)
     except Exception as e:
         log(f"Music DELETE failed: {e}", level=logging.WARNING, module_name="Explore")
         return jsonify({'error': str(e)}), 500
+    if reply is None:
+        return jsonify({'error': 'Music module not available'}), 503
 
-    return jsonify({'success': True})
+    body, status = _music_api_payload(reply, "stop")
+    try:
+        _run_async(_emit_music_update(guild.id))
+    except Exception:
+        pass
+    return jsonify(body), status
 
 
 def _set_explore_no_store(response):
@@ -2389,63 +2379,25 @@ async def on_music_action(sid, data=None):
 
     await _set_socket_music_room(sid, guild_id)
 
-    player = guild.voice_client
-    if not player:
+    if not guild.voice_client:
         await sio.emit("music_error", {"message": "No active player"}, to=sid)
         return
 
+    # 與 Discord 端相同的擁有者／投票規則，由 Music cog 判斷
     try:
-        if action == 'pause':
-            await player.set_pause(True)
-
-        elif action == 'play':
-            await player.set_pause(False)
-
-        elif action == 'next':
-            if _music_mod.radio_modes.get(guild.id):
-                await sio.emit("music_error", {"message": "Cannot skip in radio mode"}, to=sid)
-                return
-            queue = _music_mod.get_queue(guild.id)
-            next_track = queue.get()
-            await player.stop()
-            if next_track:
-                await player.play(next_track)
-
-        elif action == 'seek':
-            try:
-                seek_ms = int(action_data) * 1000
-            except (TypeError, ValueError):
-                await sio.emit("music_error", {"message": "seek requires integer seconds"}, to=sid)
-                return
-            await player.seek(seek_ms)
-
-        elif action == 'recommend':
-            if _music_mod.radio_modes.get(guild.id):
-                await sio.emit("music_error", {"message": "Cannot recommend in radio mode"}, to=sid)
-                return
-            current = getattr(player, 'current', None)
-            if not current:
-                await sio.emit("music_error", {"message": "No current track"}, to=sid)
-                return
-            try:
-                count = max(1, min(int(action_data or 5), 10))
-            except (TypeError, ValueError):
-                count = 5
-            results = await player.get_recommendations(track=current)
-            if results:
-                tracks = getattr(results, 'tracks', results)
-                q = _music_mod.get_queue(guild.id)
-                for t in tracks[:count]:
-                    q.add(t)
-                if not player.is_playing:
-                    nt = q.get()
-                    if nt:
-                        await player.play(nt)
-
+        reply = await _music_api_call(guild, user_id, action, action_data)
     except Exception as e:
         log(f"Socket music_action '{action}' failed: {e}", level=logging.WARNING, module_name="Explore")
         await sio.emit("music_error", {"message": str(e)}, to=sid)
         return
+    if reply is None:
+        await sio.emit("music_error", {"message": "Music module not available"}, to=sid)
+        return
+    if not reply.ok:
+        await sio.emit("music_error", {"message": reply.content, "code": reply.code}, to=sid)
+        return
+    if reply.code == "vote":
+        await sio.emit("music_notice", {"message": reply.content, **(reply.data or {})}, to=sid)
 
     await _emit_music_update(guild.id)
 

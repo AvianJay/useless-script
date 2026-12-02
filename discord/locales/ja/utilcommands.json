@@ -243,7 +243,7 @@
             "title": "🛡️ モデレーションツール"
         },
         "music": {
-            "desc": "音声チャンネルで音楽を再生します。\n\n▶️ {music_play} `<song>` — 曲を再生するかキューに追加します\n⏸️ {music_pause} — 一時停止再生\n⏯️ {music_resume} — 再生を再開\n⏹️ {music_stop} — 再生を停止し音声チャンネルを終了\n⏭️ {music_skip} — 現在のチャンネルをスキップSong\n📜 {music_queue} — キューを表示\n🎶 {music_now_playing} — 現在の曲を表示\n🔀 {music_shuffle} — シャッフルqueue\n🔊 {music_volume} `<volume>` — 音量を調整します\n💡 {music_recommend} — 現在の曲に基づいて推奨事項を取得します\n",
+            "desc": "ボイスチャンネルで音楽を再生します。再生中はプレイヤーパネルのボタンで操作でき、最初に曲を追加した人がオーナーになります。他のリスナーはスキップに投票できます。\n\n▶️ {music_play} `<曲>` — 曲を再生、またはキューに追加します\n⏸️ {music_pause} — 再生を一時停止します\n⏯️ {music_resume} — 再生を再開します\n⏹️ {music_stop} — 再生を停止してボイスチャンネルから退出します\n⏭️ {music_skip} — 現在の曲をスキップします（オーナー以外は投票）\n📜 {music_queue} — キューを表示・管理します\n🎶 {music_now_playing} — プレイヤーパネルを一番下に移動します\n🔀 {music_shuffle} — キューをシャッフルします\n🔊 {music_volume} `<音量>` — 音量を調整します\n💡 {music_recommend} — 現在の曲に基づいておすすめを追加します\n",
             "title": "🎵 音楽"
         },
         "page_footer": "ページ {page} / {total} • チュートリアル",

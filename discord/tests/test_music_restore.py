@@ -198,10 +198,7 @@ class MusicNodeConfigTests(unittest.IsolatedAsyncioTestCase):
 
 class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        music.music_queues.clear()
-        music.text_channels.clear()
-        music.loop_modes.clear()
-        music.radio_modes.clear()
+        music.sessions.clear()
         music.leave_timers.clear()
         self.bot = MagicMock()
         self.bot.get_channel.return_value = None
@@ -228,8 +225,9 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
         current = make_track("current")
         queued = make_track("queued")
         player = make_player(voice, current=current, position=12_345, volume=37, paused=True)
-        music.get_queue(guild.id).add(queued)
-        music.loop_modes[guild.id] = music.LoopMode.QUEUE
+        session = music.ensure_session(guild.id)
+        session.queue.add(queued)
+        session.loop_mode = music.LoopMode.QUEUE
 
         snapshot = self.cog._build_music_snapshot(guild, player)
 
@@ -250,8 +248,9 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
         voice = SimpleNamespace(id=201)
         text = SimpleNamespace(id=301)
         player = make_player(voice, current=make_track("stream"), volume=55)
-        music.text_channels[guild.id] = text
-        music.radio_modes[guild.id] = "listenmoe"
+        session = music.ensure_session(guild.id)
+        session.text_channel = text
+        session.radio_station = "listenmoe"
 
         snapshot = self.cog._build_music_snapshot(guild, player)
 
@@ -353,9 +352,10 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
         player.set_volume.assert_awaited_once_with(42)
         player.play.assert_awaited_once_with(current, start=4321)
         player.set_pause.assert_awaited_once_with(True)
-        self.assertEqual(list(music.get_queue(guild.id)), [queued])
-        self.assertEqual(music.loop_modes[guild.id], music.LoopMode.QUEUE)
-        self.assertIs(music.text_channels[guild.id], text)
+        session = music.get_session(guild.id)
+        self.assertEqual(list(session.queue), [queued])
+        self.assertEqual(session.loop_mode, music.LoopMode.QUEUE)
+        self.assertIs(session.text_channel, text)
         save_config.assert_not_called()
 
         pending = self.cog._pending_restores[guild.id]
@@ -436,7 +436,7 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
         save_config.assert_not_called()
         player.stop.assert_awaited_once()
         player.destroy.assert_awaited_once()
-        self.assertNotIn(guild.id, music.music_queues)
+        self.assertNotIn(guild.id, music.sessions)
 
     async def test_auto_restore_missing_permission_keeps_snapshot(self):
         guild = SimpleNamespace(id=502, me=SimpleNamespace(), voice_client=None)
@@ -511,7 +511,7 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
 
         confirm_save.assert_called_once_with(guild.id, music.MUSIC_SAVED_STATE_KEY, None)
 
-    async def test_load_failed_variants_do_not_advance_queue(self):
+    async def test_load_failed_during_pending_restore_does_not_advance_queue(self):
         guild = SimpleNamespace(id=508)
         player = make_player(SimpleNamespace(members=[]), current=None)
         player.guild = guild
@@ -519,17 +519,47 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
 
         for reason in ("LOAD_FAILED", "loadFailed", "TrackEndReason.LOAD_FAILED"):
             with self.subTest(reason=reason):
-                queue = music.get_queue(guild.id)
-                queue.clear()
-                queue.add(queued)
+                session = music.ensure_session(guild.id)
+                session.queue.clear()
+                session.queue.add(queued)
+                player.play.reset_mock()
+                text = SimpleNamespace(send=AsyncMock())
+                self.cog._arm_restore_confirmation(guild, player, make_track("restored"), text)
+
+                with patch.object(self.cog, "_discard_restore_player", AsyncMock()) as discard:
+                    await self.cog._on_lyra_track_end_impl(player, None, reason)
+
+                # 還原流程優先處理（回報失敗並保留快照），不能被一般的換歌邏輯搶走
+                discard.assert_awaited_once_with(guild.id, player)
+                self.assertEqual(list(session.queue), [queued])
+                player.play.assert_not_awaited()
+                self.assertNotIn(guild.id, self.cog._pending_restores)
+
+    async def test_load_failed_variants_advance_queue_during_normal_playback(self):
+        guild = SimpleNamespace(id=512)
+        player = make_player(SimpleNamespace(members=[]), current=None)
+        player.guild = guild
+        failed = make_track("failed")
+        queued = make_track("queued")
+        self.cog._schedule_panel = MagicMock()
+
+        for reason in ("LOAD_FAILED", "loadFailed", "TrackEndReason.LOAD_FAILED"):
+            with self.subTest(reason=reason):
+                music.sessions.clear()
+                session = music.ensure_session(guild.id)
+                session.queue.add(queued)
+                player.current = None
                 player.play.reset_mock()
                 player.destroy.reset_mock()
 
-                await self.cog._on_lyra_track_end_impl(player, None, reason)
+                await self.cog._on_lyra_track_end_impl(player, failed, reason)
 
-                self.assertEqual(list(queue), [queued])
-                player.play.assert_not_awaited()
+                # 以前 loadFailed 會讓播放卡死；現在會通知並接著播下一首
+                player.play.assert_awaited_once_with(queued)
                 player.destroy.assert_not_awaited()
+                self.assertEqual(list(session.queue), [])
+                self.assertEqual(session.consecutive_failures, 1)
+                self.assertEqual(session.active_notice()[0], "music.notice.track_failed")
 
     async def test_track_exception_during_stability_keeps_snapshot(self):
         guild = SimpleNamespace(id=509)
@@ -716,6 +746,206 @@ class MusicRestoreTests(unittest.IsolatedAsyncioTestCase):
 
         confirm_save.assert_called_once_with(guild.id, music.MUSIC_SAVED_STATE_KEY, None)
         self.assertIn("已回復 2 首", interaction.followup.send.await_args.args[0])
+
+    async def test_auto_restore_backs_off_when_someone_connects_during_preload(self):
+        bot_member = SimpleNamespace(edit=AsyncMock())
+        guild = SimpleNamespace(id=520, me=bot_member, voice_client=None)
+        voice = FakeVoiceChannel(620, guild, members=[SimpleNamespace(bot=False)])
+        guild.get_channel = MagicMock(return_value=voice)
+        other_player = make_player(voice, current=make_track("someone-else"))
+        other_player.guild = guild
+        saved_track = make_track("saved")
+        existing = {}
+
+        async def get_tracks(*args, **kwargs):
+            # 預載期間有人用 /play 連上語音並建立了自己的工作階段
+            guild.voice_client = other_player
+            session = music.ensure_session(guild.id)
+            session.queue.add(make_track("their-queue"))
+            existing["session"] = session
+            return [saved_track]
+
+        node = SimpleNamespace(build_track=AsyncMock(), get_tracks=AsyncMock(side_effect=get_tracks))
+        saved = {
+            "version": 2,
+            "mode": "track",
+            "voice_channel_id": 620,
+            "text_channel_id": None,
+            "current": {"encoded": "one", "uri": saved_track.uri, "position_ms": 0},
+            "queue": [],
+            "volume": 100,
+            "paused": False,
+            "loop_mode": music.LoopMode.OFF.value,
+            "radio_station": None,
+        }
+
+        with (
+            patch.object(music.discord, "VoiceChannel", FakeVoiceChannel),
+            patch.object(music.discord, "StageChannel", FakeStageChannel),
+            patch.object(music.lava_lyra.NodePool, "get_node", return_value=node),
+            patch.object(music, "set_server_config", return_value=True) as save_config,
+        ):
+            restored = await self.cog._restore_saved_session(guild, saved)
+
+        self.assertFalse(restored)
+        voice.connect.assert_not_awaited()
+        session = music.get_session(guild.id)
+        self.assertIs(session, existing["session"])
+        self.assertFalse(session.closing)
+        self.assertEqual(len(session.queue), 1)
+        other_player.stop.assert_not_awaited()
+        other_player.destroy.assert_not_awaited()
+        save_config.assert_not_called()
+
+    async def test_stopping_a_restored_session_before_confirmation_consumes_the_snapshot(self):
+        guild = SimpleNamespace(id=521, voice_client=None)
+        player = make_player(SimpleNamespace(members=[]), current=make_track("restored"))
+        player.guild = guild
+        music.ensure_session(guild.id)
+        self.cog._arm_restore_confirmation(guild, player, player.current, None, saved_state={"version": 2})
+
+        with patch.object(music, "set_server_config", return_value=True) as save_config:
+            await self.cog._teardown(guild.id, announce=False)
+
+        save_config.assert_called_once_with(guild.id, music.MUSIC_SAVED_STATE_KEY, None)
+        self.assertNotIn(guild.id, self.cog._pending_restores)
+
+    async def test_shutdown_during_restore_confirmation_keeps_the_new_snapshot(self):
+        guild = SimpleNamespace(id=522)
+        voice = SimpleNamespace(id=622, members=[])
+        player = make_player(voice, current=make_track("restoring"), position=10)
+        player.guild = guild
+        guild.voice_client = player
+        self.bot.guilds = [guild]
+        music.ensure_session(guild.id)
+        self.cog._arm_restore_confirmation(guild, player, player.current, None, saved_state={"version": 2})
+
+        with patch.object(music, "set_server_config", return_value=True) as save_config:
+            await self.cog.music_quit_task()
+
+        self.assertEqual(save_config.call_count, 1, "only the fresh shutdown snapshot is written")
+        self.assertIsNotNone(save_config.call_args.args[2])
+
+    async def test_track_exception_and_load_failed_do_not_advance_the_restoring_player(self):
+        guild = SimpleNamespace(id=523)
+        player = make_player(SimpleNamespace(members=[]), current=None)
+        player.guild = guild
+        guild.voice_client = player
+        failed = make_track("restore-fail")
+        session = music.ensure_session(guild.id)
+        session.queue.add(make_track("next"))
+        release_stop = asyncio.Event()
+
+        async def slow_stop():
+            await release_stop.wait()
+
+        player.stop = AsyncMock(side_effect=slow_stop)
+        self.cog._arm_restore_confirmation(guild, player, failed, None)
+
+        # lava_lyra 會把 TrackException 和 TrackEnd(loadFailed) 分成兩個 task 依序處理
+        exception_task = asyncio.create_task(self.cog.on_lyra_track_exception(player, failed, "HTTP 403"))
+        for _ in range(50):
+            if player.stop.called:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(player.stop.called, "the exception handler is tearing the player down")
+
+        await self.cog._on_lyra_track_end_impl(player, failed, "loadFailed")
+        release_stop.set()
+        await exception_task
+
+        player.play.assert_not_awaited()
+        self.assertNotIn(guild.id, music.sessions)
+
+    async def test_manual_restore_into_existing_session_only_adds_tracks(self):
+        guild = SimpleNamespace(id=524, me=SimpleNamespace(edit=AsyncMock()))
+        player = make_player(None, current=None, volume=30)
+        player.guild = guild
+        owner = SimpleNamespace(
+            id=1,
+            bot=False,
+            guild=guild,
+            guild_permissions=SimpleNamespace(administrator=False, manage_guild=False, manage_channels=False, move_members=False),
+        )
+        voice = FakeVoiceChannel(624, guild, player=player, members=[owner])
+        owner.voice = SimpleNamespace(channel=voice, self_deaf=False, deaf=False)
+        player.channel = voice
+        guild.voice_client = player
+        guild.get_channel = MagicMock(return_value=voice)
+        self.cog._schedule_panel = MagicMock()
+        session = self.cog._create_session(guild, owner=owner)
+        first, second = make_track("saved-one"), make_track("saved-two")
+        player.get_tracks = AsyncMock(side_effect=[[first], [second]])
+        interaction = SimpleNamespace(
+            guild=guild,
+            user=owner,
+            channel=SimpleNamespace(id=724),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        saved = {
+            "version": 2,
+            "mode": "track",
+            "voice_channel_id": 624,
+            "current": {"uri": first.uri, "position_ms": 5000},
+            "queue": [{"uri": second.uri}],
+            "volume": 90,
+            "paused": True,
+            "loop_mode": music.LoopMode.QUEUE.value,
+            "filter": "nightcore",
+            "radio_station": None,
+        }
+
+        with (
+            patch.object(music.discord, "VoiceChannel", FakeVoiceChannel),
+            patch.object(music.discord, "StageChannel", FakeStageChannel),
+            patch.object(self.cog, "_ensure_not_radio_mode", AsyncMock(return_value=True)),
+            patch.object(music, "get_server_config", return_value=saved),
+            patch.object(music, "set_server_config", return_value=True) as save_config,
+        ):
+            await music.Music.restore_queue.callback(self.cog, interaction)
+
+        # 設定屬於目前的擁有者；還原只把歌加進來，交給一般的播放流程
+        self.assertIs(music.get_session(guild.id), session)
+        player.set_volume.assert_not_awaited()
+        player.set_pause.assert_not_awaited()
+        self.assertEqual(session.loop_mode, music.LoopMode.OFF)
+        self.assertEqual(session.filter_preset, "off")
+        voice.connect.assert_not_awaited()
+        player.play.assert_awaited_once_with(first)
+        self.assertEqual(list(session.queue), [second])
+        self.assertNotIn(guild.id, self.cog._pending_restores)
+        save_config.assert_called_once_with(guild.id, music.MUSIC_SAVED_STATE_KEY, None)
+
+    async def test_manual_restore_plural_messages_receive_a_count(self):
+        guild = SimpleNamespace(id=525, me=SimpleNamespace(edit=AsyncMock()), voice_client=None)
+        member = SimpleNamespace(id=1, bot=False)
+        voice = FakeVoiceChannel(625, guild, members=[member])
+        member.voice = SimpleNamespace(channel=voice)
+        node = SimpleNamespace(build_track=AsyncMock(side_effect=RuntimeError("gone")), get_tracks=AsyncMock(return_value=[]))
+        interaction = SimpleNamespace(
+            guild=guild,
+            user=member,
+            channel=SimpleNamespace(id=725),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        saved = {"version": 2, "mode": "track", "voice_channel_id": 625, "current": {"encoded": "x", "uri": "https://example.com/x"}, "queue": []}
+
+        with (
+            patch.object(music.discord, "VoiceChannel", FakeVoiceChannel),
+            patch.object(music.discord, "StageChannel", FakeStageChannel),
+            patch.object(self.cog, "_ensure_not_radio_mode", AsyncMock(return_value=True)),
+            patch.object(music.lava_lyra.NodePool, "get_node", return_value=node),
+            patch.object(music, "get_server_config", return_value=saved),
+            patch.object(music.i18n, "STRICT", True),
+        ):
+            await music.Music.restore_queue.callback(self.cog, interaction)
+
+        message = interaction.followup.send.await_args.args[0]
+        self.assertNotIn("needs-count", message)
+        self.assertIn("1", message)
+        voice.connect.assert_not_awaited()
 
 
 if __name__ == "__main__":

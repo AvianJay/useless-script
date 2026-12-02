@@ -1,55 +1,81 @@
 {
-    "embed": {
-        "current_track_title": "🎵 當前播放",
-        "left_voice_channel_title": "👋 已離開語音頻道",
-        "node_health": "\n健康分數: {health}%",
-        "node_latency": "\n延遲: {ping}",
-        "node_usage": "\n有 {playing}/{connected}/{total} 個伺服器正在使用此節點",
-        "nodes_title": "🔧 Lavalink 節點狀態",
-        "playlist_added_title": "📋 播放列表已添加",
-        "queue_now_playing_line": "**正在播放:**\n[{title}]({uri})",
-        "queue_title": "📋 播放隊列",
-        "recommend_added_title": "🎯 已添加推薦歌曲",
-        "recommend_desc": "根據 **{title}** 推薦：\n\n{track_list}",
-        "shutdown_desc": "機器人正在關機或重啟。",
-        "shutdown_desc_restore_hint": "\n開機後會自動加入原語音頻道並還原播放狀態。",
-        "shutdown_title": "🔴 機器人即將離開語音頻道",
-        "track_added_title": "✅ 已添加到隊列",
-        "track_skipped_title": "⏭️ 已跳過",
-        "track_started_title": "🎵 開始播放"
+    "added": {
+        "dropped": {
+            "other": "隊列上限 {limit} 首，另外 {count} 首沒有加入"
+        },
+        "eta": "預計 {time}開始",
+        "now_playing": "開始播放",
+        "playlist_header": "已加入播放清單",
+        "playlist_summary": {
+            "other": "{count} 首 · 總長 {duration}"
+        },
+        "queued": "已加入隊列 · 第 {position} 首",
+        "requested_by": "點歌：{user}",
+        "tracks_title": {
+            "other": "{count} 首歌曲"
+        }
+    },
+    "btn": {
+        "clear": "清空",
+        "lyrics": "歌詞",
+        "play_next": "下一首播放",
+        "play_now": "立即播放",
+        "queue": "隊列",
+        "remove": "移除",
+        "shuffle": "隨機"
     },
     "err": {
+        "action_failed": "❌ 操作失敗：{error}",
         "all_saved_tracks_failed": {
             "other": "❌ 所有保存的歌曲都無法載入，播放狀態已保留供稍後重試。（失敗 {failed} 首）"
         },
+        "already_owner": "❌ 你已經是這個音樂工作階段的擁有者了",
         "already_paused": "❌ 音樂已經暫停",
         "available_radio_stations": "❌ 可用電台: `listen.moe`, `r-a-d.io`",
+        "cannot_join": "❌ 無法加入語音頻道：{reason}",
         "clear_played_state_failed": "無法清除已播放完畢的保存狀態",
         "clear_restored_state_failed": "無法清除已還原的保存狀態",
         "connect_failed": "❌ 無法連接到語音頻道: {error}",
+        "dj_only": "🔒 只有擁有者 {owner}、管理員，或獨自收聽的人可以這樣做",
+        "filter_failed": "❌ 套用音效失敗：{error}",
+        "invalid_filter": "❌ 沒有這個音效",
         "invalid_loop_mode": "❌ 無效的循環模式，請使用 `off`、`track` 或 `queue`",
+        "invalid_position": "❌ 位置必須在 1 到 {count} 之間",
         "invalid_query": "❌ 請提供有效的歌曲名稱或 URL",
+        "invalid_time": "❌ 時間格式錯誤，請用 `1:30`、`90`、`+15` 或 `-10`",
         "join_voice": "❌ 你必須加入語音頻道才能使用此指令",
         "join_voice_to_play": "❌ 你必須加入語音頻道才能播放音樂",
         "join_voice_to_radio": "❌ 你必須加入語音頻道才能播放電台",
+        "lyrics_failed": "❌ 歌詞服務暫時無法使用，請稍後再試",
+        "lyrics_not_found": "❌ 找不到這首歌的歌詞",
         "missing_voice_permissions": "缺少語音頻道權限：{missing}",
         "no_bot_member_data": "無法取得機器人在伺服器中的成員資料",
+        "no_history": "❌ 沒有上一首歌",
         "no_lavalink_node": "❌ 目前沒有可用的 Lavalink 節點，播放狀態已保留: {error}",
-        "no_paused_player": "❌ 沒有暫停的音樂",
+        "no_lyrics_target": "❌ 目前沒有播放中的歌曲，請輸入要查的歌名",
+        "no_node": "❌ 目前沒有可用的音樂節點，請稍後再試",
         "no_player": "❌ 沒有正在播放的音樂",
         "no_results": "❌ 找不到 '{query}' 的結果",
         "no_saved_state": "❌ 沒有儲存的播放狀態可回復。",
         "no_similar_recommendations": "❌ 找不到相似的推薦歌曲",
         "not_paused": "❌ 音樂未暫停",
+        "not_seekable": "❌ 這首歌不能快轉（直播或串流）",
+        "not_your_view": "❌ 這不是你開啟的選單",
+        "nothing_to_skip": "❌ 沒有可以跳過的歌曲",
+        "owner_still_here": "❌ 擁有者 {owner} 還在頻道裡，請他用 `/music session transfer` 轉交",
+        "panel_expired": "⌛ 這個播放面板已失效，請使用最新的面板或 `/music now-playing`",
         "pause_failed": "❌ 暫停出錯: {error}",
-        "play_failed": "❌ 播放出錯: {error}",
+        "previous_failed": "❌ 無法播放上一首歌",
         "queue_empty": "❌ 播放隊列為空",
+        "queue_full": "❌ 隊列已滿（上限 {limit} 首）",
+        "queue_too_short": "❌ 隊列至少要有兩首歌才能打亂",
         "radio_mode_active": "目前正在使用 {station} 電台模式，不能新增歌曲或修改隊列。請先停止播放後再使用。",
         "radio_no_loop": "❌ {station} 電台模式不能設定循環。",
         "radio_no_skip": "❌ {station} 電台模式不能跳過歌曲。",
         "radio_stream_load_failed": "無法載入 {station} 串流",
         "radio_switch_failed": "❌ 切換到 {station} 失敗: {error}",
         "recommend_failed": "❌ 推薦歌曲出錯: {error}",
+        "remove_not_allowed": "❌ 你只能移除自己點的歌（擁有者與管理員不受限）",
         "restore_already_connected": "⚠️ 機器人已連接其他語音工作階段，保存的播放狀態已保留。",
         "restore_failed": "⚠️ 自動還原音樂失敗：{error}。播放狀態已保留。",
         "restore_manual_failed": "⚠️ 回復播放狀態失敗，保存資料已保留: {error}",
@@ -60,8 +86,6 @@
         "restore_voice_channel_gone": "⚠️ 保存的語音頻道已不存在，播放狀態已保留供稍後重試。",
         "restore_voice_permission": "⚠️ 無法自動還原音樂：{reason}。播放狀態已保留。",
         "resume_failed": "❌ 繼續播放出錯: {error}",
-        "resume_no_player": "❌ 沒有正在播放的音樂，請提供歌曲名稱或 URL",
-        "resume_not_paused": "❌ 音樂未暫停，請提供歌曲名稱或 URL 來添加新歌曲",
         "same_voice_channel": "❌ 你必須與機器人在同一語音頻道才能使用此指令",
         "saved_radio_gone": "❌ 儲存的電台已不存在，無法回復。",
         "saved_radio_missing": "保存的電台不存在",
@@ -69,79 +93,232 @@
         "saved_track_decode_failed": "encoded track 無法解碼，且沒有可用 URI",
         "saved_track_load_failed_both": "encoded track 與 URI 都無法載入: {uri}",
         "saved_track_missing_data": "保存的歌曲缺少 encoded track 與 URI",
-        "search_play_failed": "❌ 搜尋播放出錯: {error}",
-        "shuffle_failed": "❌ 打亂隊列出錯: {error}",
-        "skip_failed": "❌ 跳過出錯: {error}",
+        "search_failed": "❌ 搜尋失敗：{error}",
+        "seek_failed": "❌ 快轉失敗：{error}",
+        "seek_out_of_range": "❌ 超出歌曲長度（{length}）",
+        "session_locked": "🔒 擁有者 {owner} 鎖定了點歌，目前只有擁有者與管理員能加歌",
         "stage_needs_mute_permission": "舞台頻道需要 mute_members 權限才能自動成為講者",
         "stop_before_restore_radio": "❌ 請先停止目前的播放工作階段，再回復保存的電台。",
-        "stop_failed": "❌ 停止出錯: {error}",
+        "stop_vote_hint": "💡 想換歌的話，可以按 ⏭️ 投票跳過",
+        "track_not_in_queue": "❌ 這首歌已經不在隊列中了",
+        "transfer_already_owner": "❌ 對方已經是擁有者了",
+        "transfer_bot": "❌ 不能把擁有者轉給機器人",
+        "transfer_not_in_channel": "❌ 只能轉給同一個語音頻道裡的人",
         "unsupported_radio_station": "❌ 不支援的電台。",
         "unsupported_saved_mode": "❌ 不支援的保存播放模式：{mode}",
         "voice_channel_full": "語音頻道已滿，且機器人沒有略過人數限制的權限",
         "voice_restore_failed": "❌ 無法在此語音頻道回復播放狀態：{reason}",
         "voice_type_unsupported": "保存的語音頻道類型不支援自動還原",
         "volume_failed": "❌ 設置音量出錯: {error}",
-        "volume_range": "❌ 音量必須在 0-100 之間"
+        "volume_range": "❌ 音量必須在 0-100 之間",
+        "vote_deafened": "❌ 拒聽中的成員不能投票跳過"
     },
-    "field": {
-        "added_count": "已添加",
-        "artist": "藝術家",
-        "duration": "時長",
-        "listener_count": "聽眾數量",
-        "loop_mode": "循環模式",
-        "more_tracks": "更多歌曲",
-        "progress": "進度",
-        "queue_position": "隊列位置",
-        "queue_total_duration": "隊列總時長",
-        "total_duration": "總時長",
-        "track_count": "歌曲數量",
-        "upcoming_tracks": {
-            "other": "接下來的歌曲 ({count} 首)"
+    "filter": {
+        "8d": "8D 環繞",
+        "bassboost": "重低音",
+        "karaoke": "卡拉 OK（消人聲）",
+        "nightcore": "Nightcore",
+        "off": "無音效",
+        "picker_hint": "音效會套用到整個工作階段，換歌也會保留",
+        "picker_placeholder": "選擇音效…",
+        "picker_title": "音效",
+        "soft": "柔和",
+        "vaporwave": "Vaporwave"
+    },
+    "final": {
+        "disconnected": "已從語音頻道斷線",
+        "empty": "語音頻道沒有人了，已自動離開",
+        "generic": "工作階段已結束",
+        "header": "音樂工作階段已結束",
+        "idle": "閒置太久，已自動離開",
+        "restore_hint": "重新啟動後會自動接續播放；沒有接續的話，可以用 `/music restore-queue` 手動回復。",
+        "shutdown": "機器人正在重新啟動",
+        "stats": {
+            "other": "播放了 {count} 首 · 持續 {duration}"
         },
-        "volume": "音量"
+        "stopped": "已停止播放",
+        "stopped_by": "由 {user} 停止"
     },
-    "footer": {
-        "queue_count": {
-            "other": "隊列中共有 {count} 首歌曲"
-        }
+    "loop": {
+        "off": "不循環",
+        "queue": "隊列循環",
+        "track": "單曲循環"
+    },
+    "lyrics": {
+        "instrumental": "🎼 {title} 是純音樂，沒有歌詞",
+        "source": "歌詞來源：{source}"
     },
     "msg": {
-        "left_voice_no_members": "語音頻道內已 5 分鐘無其他成員，機器人已離開",
-        "left_voice_queue_empty": "沒有更多的歌曲要播放，已離開語音頻道",
-        "next_track_failed_warning": "⚠️ 無法播放下一首歌曲: {error}",
+        "autoplay_off": "♾️ 已關閉自動播放",
+        "autoplay_on": "♾️ 已開啟自動播放：隊列播完會接著播相似的歌",
+        "claimed": "👑 你現在是音樂工作階段的擁有者",
+        "done": "✅ 完成",
+        "filter_off": "🎛️ 已關閉音效",
+        "filter_set": "🎛️ 已套用音效：{filter}",
+        "jumped": {
+            "zero": "⏩ 開始播放 {title}",
+            "other": "⏩ 跳過 {count} 首，開始播放 {title}"
+        },
+        "locked": "🔒 已鎖定點歌：只有擁有者與管理員能加歌",
+        "loop_set": "循環模式：{mode}",
+        "moved": "↕️ 已把 {title} 移到第 {position} 首",
+        "panel_moved": "⬇️ 播放面板已移到最下方",
         "paused": "⏸️ 音樂已暫停",
+        "previous": "⏮️ 重播上一首：{title}",
+        "queue_cleared": {
+            "other": "🧹 已清空隊列（{count} 首）"
+        },
+        "queue_resumed": "▶️ 繼續播放隊列",
         "queue_shuffled": "🔀 隊列已隨機打亂",
-        "radio_switching": "📻 已切換到 {station} 電台模式，正在等待電台資料...",
-        "recommend_added_play_warning": "⚠️ 推薦歌曲已添加，但播放失敗: {error}",
+        "radio_already": "📻 已經在播放 {station} 了",
+        "radio_switched": "📻 已切換到 {station}",
+        "removed": "🗑️ 已移除第 {position} 首：{title}",
         "restore_auto_done": "✅ 已自動還原關機前的音樂播放狀態。",
-        "restore_retrying_node": "⚠️ 還原的歌曲載入失敗，正在改用其他 Lavalink 節點重試。",
         "restore_failed_count_suffix": {
             "other": "（{failed} 首無法載入）"
         },
         "restore_played_out": "✅ 保存的歌曲已經播放完畢，已清除播放狀態。",
         "restore_radio_done": "✅ 已回復 {station} 電台播放狀態。",
+        "restore_retrying_node": "⚠️ 還原的歌曲載入失敗，正在改用其他 Lavalink 節點重試。",
         "restore_tracks_done": {
             "other": "✅ 已回復 {count} 首歌曲。"
         },
         "resumed": "▶️ 音樂已繼續播放",
+        "seeked": "⏩ 已跳到 {position} / {length}",
+        "skip_raced": "ℹ️ 歌曲已經換了，這次沒有跳過",
+        "skipped": "⏭️ {user} 跳過了 {title}",
         "stopped": "⏹️ 已停止播放並斷開連接",
-        "track_added_play_warning": "⚠️ 歌曲已添加到隊列，但播放失敗: {error}",
-        "volume_set": "🔊 音量已設置為 {level}%"
+        "transferred": "🤝 已把擁有者轉交給 {user}",
+        "unlocked": "🔓 已解除點歌鎖定",
+        "volume_current": "🔊 目前音量：{level}%",
+        "volume_set": "🔊 音量已設置為 {level}%",
+        "vote_added": "🗳️ {user} 投票跳過（{votes}/{required}）"
+    },
+    "nodes": {
+        "current": "此伺服器使用中",
+        "none": "沒有設定任何節點",
+        "offline": "離線",
+        "stats": "延遲 {ping} · 健康度 {health} · 播放中 {playing} / 連線 {connected} / 共 {total}",
+        "title": "音樂節點"
+    },
+    "notice": {
+        "autoplay_added": {
+            "other": "♾️ 自動播放加入了 {count} 首相似的歌"
+        },
+        "halted": {
+            "other": "⛔ 連續 {count} 首無法播放，已暫停隊列"
+        },
+        "owner_claimed": "👑 {user} 接手成為擁有者",
+        "owner_claimed_auto": "👑 擁有者：{user}",
+        "owner_left_none": "👋 擁有者 {previous} 離開了，下一位操作的聽眾會成為擁有者",
+        "owner_transferred": "🤝 {previous} 把擁有者轉交給 {user}",
+        "owner_transferred_auto": "🔄 {previous} 離開了，擁有者自動交給 {user}",
+        "track_failed": "⚠️ 無法播放 {title}：{error}",
+        "track_stuck": "⚠️ {title} 卡住了，已跳到下一首"
+    },
+    "panel": {
+        "autoplay": "自動播放",
+        "autoplay_on": "自動播放",
+        "ends": "{time}結束",
+        "halted_body": "可能是節點或音源出了問題。點新的歌或按 ⏭️ 可以重試剩下的隊列。",
+        "halted_title": "連續播放失敗，隊列已暫停",
+        "idle_body": "用 `/music play` 或 `/music search` 點歌，會馬上開始播放。",
+        "idle_leave": "沒有新歌的話，會在 {time}離開",
+        "idle_title": "沒有歌曲在播放",
+        "listeners": {
+            "other": "{count} 人收聽"
+        },
+        "live": "直播",
+        "locked": "點歌鎖定",
+        "more_tracks": {
+            "other": "還有 {count} 首"
+        },
+        "no_owner": "無擁有者",
+        "paused_hint": "按 ▶️ 繼續播放",
+        "queue_empty": "隊列是空的，用 `/music play` 點歌吧",
+        "queue_empty_autoplay": "隊列是空的，播完會自動接相似的歌",
+        "queue_total": {
+            "other": "共 {count} 首 · {duration}"
+        },
+        "radio_listeners": {
+            "other": "{count} 人正在收聽這個電台"
+        },
+        "requested_by": "點歌：{user}",
+        "state_halted": "播放中斷",
+        "state_idle": "待機中",
+        "state_paused": "已暫停",
+        "state_playing": "正在播放",
+        "state_radio": "電台",
+        "up_next": "接下來",
+        "votes": "跳過投票 {votes}/{required}"
+    },
+    "queue": {
+        "empty_hint": "隊列是空的",
+        "now_playing": "正在播放",
+        "page": "第 {page}/{pages} 頁",
+        "position": "隊列第 {position} 首",
+        "radio_hint": "電台模式沒有隊列",
+        "select_placeholder": "選一首歌來立即播放、插播或移除…",
+        "summary": {
+            "other": "{count} 首 · 共 {duration}"
+        },
+        "title": "播放隊列"
+    },
+    "recommend": {
+        "based_on": "根據：{title}",
+        "header": "推薦歌曲",
+        "title": {
+            "other": "已加入 {count} 首相似的歌"
+        }
+    },
+    "search": {
+        "cancelled": "已取消搜尋",
+        "done": {
+            "other": "✅ 已加入 {count} 首"
+        },
+        "placeholder": "選擇要加入的歌曲（可複選）…",
+        "title": "搜尋結果"
+    },
+    "select": {
+        "autoplay_desc": "隊列播完後自動播放相似的歌",
+        "autoplay_off": "關閉自動播放",
+        "autoplay_on": "開啟自動播放",
+        "claim": "接手擁有者",
+        "filter": "音效",
+        "info": "工作階段資訊",
+        "lock": "鎖定點歌",
+        "lock_desc": "鎖定後只有擁有者與管理員能加歌",
+        "placeholder": "更多選項…",
+        "switch_station": "切換到 {station}",
+        "transfer": "轉交擁有者",
+        "unlock": "解除點歌鎖定"
+    },
+    "session": {
+        "info_no_owner": "👑 擁有者：無（下一位操作的聽眾會成為擁有者）",
+        "info_node": "🛰️ 節點：{node}",
+        "info_owner": "👑 擁有者：{owner}（{since}成為擁有者）",
+        "info_queue": {
+            "other": "📜 隊列：{count} 首 · {duration}"
+        },
+        "info_radio": "📻 電台：{station}",
+        "info_rules": "擁有者與管理員可以控制播放，獨自收聽時也能直接控制；其他人可以投票跳過、移除自己點的歌。擁有者離開超過 1 分鐘，會自動轉交給點最多歌的聽眾。",
+        "info_started": {
+            "other": "⏱️ {time}開始 · 已播放 {count} 首"
+        },
+        "info_text": "💬 面板頻道：{channel}",
+        "info_title": "音樂工作階段",
+        "info_voice": {
+            "other": "🔈 語音頻道：{channel}（{count} 人）"
+        },
+        "transfer_hint": "只能選擇同一個語音頻道裡的人",
+        "transfer_placeholder": "選擇新的擁有者…",
+        "transfer_title": "轉交擁有者"
     },
     "value": {
         "fetching_radio_info": "正在抓取電台資訊...",
-        "loop_off": "▶️ 關閉循環",
-        "loop_off_short": "▶️ 關閉",
-        "loop_queue": "🔁 隊列循環",
-        "loop_track": "🔂 單曲循環",
-        "more_tracks_count": {
-            "other": "還有 {count} 首歌曲"
-        },
-        "node_connected": "✅ 已連接",
-        "node_current_marker": " ⬅️ 你在這裡",
-        "node_disconnected": "❌ 未連接",
-        "track_count": {
-            "other": "{count} 首歌曲"
-        }
+        "node_unavailable": "音樂節點目前無法使用",
+        "off": "關",
+        "on": "開",
+        "unknown_error": "未知錯誤"
     }
 }

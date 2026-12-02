@@ -1,6 +1,13 @@
 # Changelog
 
 ## 0.25.1
+* Redesigned the music player | /music
+  * The player panel now uses the new component layout: cover art, a progress bar with the end time, the next three songs, the owner and listener count, plus buttons for previous, pause, skip, stop, loop, shuffle, volume, queue and lyrics. It moves to the bottom of the channel when the track changes and turns into a summary when the session ends.
+  * Added session owners: whoever queues the first song owns the session. The owner and admins (or anyone listening alone) can pause, stop, change the volume and manage the queue; everyone else can vote to skip (majority) and remove songs they queued. If the owner is gone for over a minute, ownership passes to the listener who queued the most songs. Use `/music session` to view, claim, transfer or lock requests.
+  * Added previous, remove, move, skip-to, clear, seek, autoplay, filter (7 presets such as bass boost and nightcore) and lyrics commands. `/music search` now lists up to 10 results to pick from, `/music play` supports autocomplete, and `/music queue` pages through the queue with play now, play next and remove actions.
+  * When a track fails to load, the panel shows why and the next track plays; the queue only pauses after 3 failures in a row instead of getting stuck. After the queue ends, the bot waits 3 minutes before leaving so you can keep adding songs.
+  * Automatic restore after a restart now keeps the owner, requesters, autoplay, request lock and effect.
+  * Fixed a restored session that was stopped right away being restored again on the next restart, and `/music nodes` no longer freezes the whole bot while measuring latency.
 * Updated AI browser tools | /ai
   * Fixed Discord's blank page caused by blocked WebSockets and added support for links that open in new tabs.
   * New tasks start in a fresh tab that closes by default. The AI can keep a tab for the same user to resume in the same server and channel; recent operations and continuation status are available for one hour.

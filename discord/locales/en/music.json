@@ -1,56 +1,85 @@
 {
-    "embed": {
-        "current_track_title": "🎵 Currently playing",
-        "left_voice_channel_title": "👋 Left the voice channel",
-        "node_health": "\nHealth score: {health}%",
-        "node_latency": "\nLatency: {ping}",
-        "node_usage": "\n{playing}/{connected}/{total} servers are currently using this node",
-        "nodes_title": "🔧 Lavalink node status",
-        "playlist_added_title": "📋 Playlist added",
-        "queue_now_playing_line": "**Now playing:**\n[{title}]({uri})",
-        "queue_title": "📋 Playback queue",
-        "recommend_added_title": "🎯 Added recommended tracks",
-        "recommend_desc": "Recommended based on **{title}**:\n\n{track_list}",
-        "shutdown_desc": "The bot is shutting down or restarting.",
-        "shutdown_desc_restore_hint": "\nIt will automatically rejoin the original voice channel and restore playback after startup.",
-        "shutdown_title": "🔴 The bot is about to leave the voice channel",
-        "track_added_title": "✅ Added to the queue",
-        "track_skipped_title": "⏭️ Skipped",
-        "track_started_title": "🎵 Now playing"
+    "added": {
+        "dropped": {
+            "one": "{count} track wasn't added (queue limit {limit})",
+            "other": "{count} tracks weren't added (queue limit {limit})"
+        },
+        "eta": "Starts {time}",
+        "now_playing": "Now playing",
+        "playlist_header": "Playlist queued",
+        "playlist_summary": {
+            "one": "{count} track · {duration}",
+            "other": "{count} tracks · {duration}"
+        },
+        "queued": "Queued at #{position}",
+        "requested_by": "Requested by {user}",
+        "tracks_title": {
+            "one": "{count} track",
+            "other": "{count} tracks"
+        }
+    },
+    "btn": {
+        "clear": "Clear",
+        "lyrics": "Lyrics",
+        "play_next": "Play next",
+        "play_now": "Play now",
+        "queue": "Queue",
+        "remove": "Remove",
+        "shuffle": "Shuffle"
     },
     "err": {
+        "action_failed": "❌ Something went wrong: {error}",
         "all_saved_tracks_failed": {
             "one": "❌ All saved tracks failed to load; the saved state was kept for a later retry. ({failed} failed)",
             "other": "❌ All saved tracks failed to load; the saved state was kept for a later retry. ({failed} failed)"
         },
+        "already_owner": "❌ You're already the session owner",
         "already_paused": "❌ Music is already paused",
         "available_radio_stations": "❌ Available stations: `listen.moe`, `r-a-d.io`",
+        "cannot_join": "❌ Can't join the voice channel: {reason}",
         "clear_played_state_failed": "Failed to clear the finished saved state",
         "clear_restored_state_failed": "Failed to clear the restored saved state",
         "connect_failed": "❌ Failed to connect to the voice channel: {error}",
+        "dj_only": "🔒 Only the owner {owner}, admins, or someone listening alone can do that",
+        "filter_failed": "❌ Couldn't apply the effect: {error}",
+        "invalid_filter": "❌ Unknown effect",
         "invalid_loop_mode": "❌ Invalid loop mode, please use `off`, `track`, or `queue`",
+        "invalid_position": "❌ Position must be between 1 and {count}",
         "invalid_query": "❌ Please provide a valid track name or URL",
+        "invalid_time": "❌ Invalid time — use `1:30`, `90`, `+15` or `-10`",
         "join_voice": "❌ You must join a voice channel to use this command",
         "join_voice_to_play": "❌ You must join a voice channel to play music",
         "join_voice_to_radio": "❌ You must join a voice channel to play the radio",
+        "lyrics_failed": "❌ The lyrics service is unavailable right now, please try again later",
+        "lyrics_not_found": "❌ No lyrics found for this song",
         "missing_voice_permissions": "Missing voice channel permissions: {missing}",
         "no_bot_member_data": "Couldn't get the bot's member data for this server",
+        "no_history": "❌ There's no previous track",
         "no_lavalink_node": "❌ No Lavalink node is currently available; the saved state was kept: {error}",
-        "no_paused_player": "❌ No music is paused",
+        "no_lyrics_target": "❌ Nothing is playing — enter a song to look up",
+        "no_node": "❌ No music node is available right now, please try again later",
         "no_player": "❌ No music is playing right now",
         "no_results": "❌ No results found for '{query}'",
         "no_saved_state": "❌ There's no saved playback state to restore.",
         "no_similar_recommendations": "❌ No similar recommendations found",
         "not_paused": "❌ Music isn't paused",
+        "not_seekable": "❌ This track can't be seeked (live stream)",
+        "not_your_view": "❌ This menu belongs to someone else",
+        "nothing_to_skip": "❌ There's nothing to skip",
+        "owner_still_here": "❌ The owner {owner} is still here — ask them to use `/music session transfer`",
+        "panel_expired": "⌛ This player panel is outdated — use the latest one or `/music now-playing`",
         "pause_failed": "❌ Failed to pause: {error}",
-        "play_failed": "❌ Playback failed: {error}",
+        "previous_failed": "❌ Couldn't play the previous track",
         "queue_empty": "❌ The queue is empty",
+        "queue_full": "❌ The queue is full (limit {limit})",
+        "queue_too_short": "❌ The queue needs at least two tracks to shuffle",
         "radio_mode_active": "Currently using {station} radio mode — you can't add tracks or modify the queue. Please stop playback first.",
         "radio_no_loop": "❌ You can't set loop mode in {station} radio mode.",
         "radio_no_skip": "❌ You can't skip tracks in {station} radio mode.",
         "radio_stream_load_failed": "Failed to load the {station} stream",
         "radio_switch_failed": "❌ Failed to switch to {station}: {error}",
         "recommend_failed": "❌ Failed to recommend tracks: {error}",
+        "remove_not_allowed": "❌ You can only remove songs you queued (the owner and admins can remove any)",
         "restore_already_connected": "⚠️ The bot is already connected to another voice session; the saved state was kept.",
         "restore_failed": "⚠️ Failed to auto-restore music: {error}. The saved state was kept.",
         "restore_manual_failed": "⚠️ Failed to restore playback state; the saved data was kept: {error}",
@@ -61,8 +90,6 @@
         "restore_voice_channel_gone": "⚠️ The saved voice channel no longer exists; the saved state was kept for a later retry.",
         "restore_voice_permission": "⚠️ Couldn't auto-restore music: {reason}. The saved state was kept.",
         "resume_failed": "❌ Failed to resume: {error}",
-        "resume_no_player": "❌ No music is playing — provide a track name or URL",
-        "resume_not_paused": "❌ Music isn't paused — provide a track name or URL to add a new track",
         "same_voice_channel": "❌ You must be in the same voice channel as the bot to use this command",
         "saved_radio_gone": "❌ The saved radio station no longer exists and can't be restored.",
         "saved_radio_missing": "The saved radio station doesn't exist",
@@ -70,85 +97,249 @@
         "saved_track_decode_failed": "Failed to decode the encoded track and no URI is available",
         "saved_track_load_failed_both": "Failed to load both the encoded track and URI: {uri}",
         "saved_track_missing_data": "The saved track is missing both an encoded track and a URI",
-        "search_play_failed": "❌ Search & play failed: {error}",
-        "shuffle_failed": "❌ Failed to shuffle the queue: {error}",
-        "skip_failed": "❌ Failed to skip: {error}",
+        "search_failed": "❌ Search failed: {error}",
+        "seek_failed": "❌ Couldn't seek: {error}",
+        "seek_out_of_range": "❌ That's past the end of the track ({length})",
+        "session_locked": "🔒 The owner {owner} locked requests — only the owner and admins can add songs",
         "stage_needs_mute_permission": "Stage channels require the mute_members permission to automatically become a speaker",
         "stop_before_restore_radio": "❌ Please stop the current playback session before restoring the saved radio.",
-        "stop_failed": "❌ Failed to stop: {error}",
+        "stop_vote_hint": "💡 Want a different song? Press ⏭️ to vote to skip",
+        "track_not_in_queue": "❌ That track is no longer in the queue",
+        "transfer_already_owner": "❌ They're already the owner",
+        "transfer_bot": "❌ You can't hand the session to a bot",
+        "transfer_not_in_channel": "❌ You can only hand the session to someone in the voice channel",
         "unsupported_radio_station": "❌ Unsupported radio station.",
         "unsupported_saved_mode": "❌ Unsupported saved playback mode: {mode}",
         "voice_channel_full": "The voice channel is full and the bot doesn't have permission to bypass the user limit",
         "voice_restore_failed": "❌ Can't restore playback in this voice channel: {reason}",
         "voice_type_unsupported": "The saved voice channel type doesn't support automatic restoration",
         "volume_failed": "❌ Failed to set volume: {error}",
-        "volume_range": "❌ Volume must be between 0 and 100"
+        "volume_range": "❌ Volume must be between 0 and 100",
+        "vote_deafened": "❌ You can't vote to skip while deafened"
     },
-    "field": {
-        "added_count": "Added",
-        "artist": "Artist",
-        "duration": "Duration",
-        "listener_count": "Listener count",
-        "loop_mode": "Loop mode",
-        "more_tracks": "More tracks",
-        "progress": "Progress",
-        "queue_position": "Queue position",
-        "queue_total_duration": "Queue total duration",
-        "total_duration": "Total duration",
-        "track_count": "Track count",
-        "upcoming_tracks": {
-            "one": "Upcoming track ({count})",
-            "other": "Upcoming tracks ({count})"
+    "filter": {
+        "8d": "8D audio",
+        "bassboost": "Bass boost",
+        "karaoke": "Karaoke (vocal removal)",
+        "nightcore": "Nightcore",
+        "off": "Off",
+        "picker_hint": "Effects apply to the whole session and stay on between tracks",
+        "picker_placeholder": "Choose an effect…",
+        "picker_title": "Audio effects",
+        "soft": "Soft",
+        "vaporwave": "Vaporwave"
+    },
+    "final": {
+        "disconnected": "Disconnected from the voice channel",
+        "empty": "Everyone left, so I left too",
+        "generic": "Session ended",
+        "header": "Music session ended",
+        "idle": "Left after being idle for a while",
+        "restore_hint": "Playback resumes automatically after the restart; if it doesn't, use `/music restore-queue`.",
+        "shutdown": "The bot is restarting",
+        "stats": {
+            "one": "Played {count} track · {duration}",
+            "other": "Played {count} tracks · {duration}"
         },
-        "volume": "Volume"
+        "stopped": "Playback stopped",
+        "stopped_by": "Stopped by {user}"
     },
-    "footer": {
-        "queue_count": {
-            "one": "{count} track in the queue",
-            "other": "{count} tracks in the queue"
-        }
+    "loop": {
+        "off": "No loop",
+        "queue": "Repeat queue",
+        "track": "Repeat track"
+    },
+    "lyrics": {
+        "instrumental": "🎼 {title} is instrumental — no lyrics",
+        "source": "Lyrics from {source}"
     },
     "msg": {
-        "left_voice_no_members": "No other members have been in the voice channel for 5 minutes; the bot has left",
-        "left_voice_queue_empty": "No more tracks to play; the bot has left the voice channel",
-        "next_track_failed_warning": "⚠️ Failed to play the next track: {error}",
+        "autoplay_off": "♾️ Autoplay off",
+        "autoplay_on": "♾️ Autoplay on — similar songs will play when the queue runs out",
+        "claimed": "👑 You're now the music session owner",
+        "done": "✅ Done",
+        "filter_off": "🎛️ Effects turned off",
+        "filter_set": "🎛️ Effect applied: {filter}",
+        "jumped": {
+            "zero": "⏩ Now playing {title}",
+            "one": "⏩ Skipped {count} track, now playing {title}",
+            "other": "⏩ Skipped {count} tracks, now playing {title}"
+        },
+        "locked": "🔒 Requests locked — only the owner and admins can add songs",
+        "loop_set": "Loop mode: {mode}",
+        "moved": "↕️ Moved {title} to #{position}",
+        "panel_moved": "⬇️ The player panel is now at the bottom",
         "paused": "⏸️ Music paused",
+        "previous": "⏮️ Back to {title}",
+        "queue_cleared": {
+            "one": "🧹 Cleared {count} track from the queue",
+            "other": "🧹 Cleared {count} tracks from the queue"
+        },
+        "queue_resumed": "▶️ Resuming the queue",
         "queue_shuffled": "🔀 Queue shuffled",
-        "radio_switching": "📻 Switched to {station} radio mode, waiting for station data...",
-        "recommend_added_play_warning": "⚠️ Recommended tracks were added, but playback failed: {error}",
+        "radio_already": "📻 Already playing {station}",
+        "radio_switched": "📻 Switched to {station}",
+        "removed": "🗑️ Removed #{position}: {title}",
         "restore_auto_done": "✅ Automatically restored the playback state from before shutdown.",
-        "restore_retrying_node": "⚠️ The restored track failed to load; retrying on another Lavalink node.",
         "restore_failed_count_suffix": {
             "one": " ({failed} failed to load)",
             "other": " ({failed} failed to load)"
         },
         "restore_played_out": "✅ The saved track already finished playing; the saved state was cleared.",
         "restore_radio_done": "✅ Restored {station} radio playback.",
+        "restore_retrying_node": "⚠️ The restored track failed to load; retrying on another Lavalink node.",
         "restore_tracks_done": {
             "one": "✅ Restored {count} track.",
             "other": "✅ Restored {count} tracks."
         },
         "resumed": "▶️ Music resumed",
+        "seeked": "⏩ Jumped to {position} / {length}",
+        "skip_raced": "ℹ️ The track already changed, so nothing was skipped",
+        "skipped": "⏭️ {user} skipped {title}",
         "stopped": "⏹️ Stopped playback and disconnected",
-        "track_added_play_warning": "⚠️ The track was added to the queue, but playback failed: {error}",
-        "volume_set": "🔊 Volume set to {level}%"
+        "transferred": "🤝 {user} is now the session owner",
+        "unlocked": "🔓 Requests unlocked",
+        "volume_current": "🔊 Current volume: {level}%",
+        "volume_set": "🔊 Volume set to {level}%",
+        "vote_added": "🗳️ {user} voted to skip ({votes}/{required})"
     },
-    "value": {
-        "fetching_radio_info": "Fetching station info...",
-        "loop_off": "▶️ Loop off",
-        "loop_off_short": "▶️ Off",
-        "loop_queue": "🔁 Queue loop",
-        "loop_track": "🔂 Track loop",
-        "more_tracks_count": {
+    "nodes": {
+        "current": "used by this server",
+        "none": "No nodes are configured",
+        "offline": "Offline",
+        "stats": "Ping {ping} · Health {health} · Playing {playing} / connected {connected} / total {total}",
+        "title": "Music nodes"
+    },
+    "notice": {
+        "autoplay_added": {
+            "one": "♾️ Autoplay added {count} similar track",
+            "other": "♾️ Autoplay added {count} similar tracks"
+        },
+        "halted": {
+            "one": "⛔ {count} track failed to play; the queue is on hold",
+            "other": "⛔ {count} tracks in a row failed to play; the queue is on hold"
+        },
+        "owner_claimed": "👑 {user} took over as the session owner",
+        "owner_claimed_auto": "👑 Session owner: {user}",
+        "owner_left_none": "👋 The owner {previous} left — the next listener to use the controls becomes the owner",
+        "owner_transferred": "🤝 {previous} handed the session to {user}",
+        "owner_transferred_auto": "🔄 {previous} left, so {user} is now the owner",
+        "track_failed": "⚠️ Couldn't play {title}: {error}",
+        "track_stuck": "⚠️ {title} got stuck, so it was skipped"
+    },
+    "panel": {
+        "autoplay": "Autoplay",
+        "autoplay_on": "Autoplay",
+        "ends": "ends {time}",
+        "halted_body": "The node or source may be having trouble. Queue a song or press ⏭️ to retry the rest of the queue.",
+        "halted_title": "Playback stopped after repeated failures",
+        "idle_body": "Add songs with `/music play` or `/music search` and playback starts right away.",
+        "idle_leave": "Leaving {time} if nothing is queued",
+        "idle_title": "Nothing is playing",
+        "listeners": {
+            "one": "{count} listener",
+            "other": "{count} listeners"
+        },
+        "live": "LIVE",
+        "locked": "Requests locked",
+        "more_tracks": {
             "one": "{count} more track",
             "other": "{count} more tracks"
         },
-        "node_connected": "✅ Connected",
-        "node_current_marker": " ⬅️ You are here",
-        "node_disconnected": "❌ Disconnected",
-        "track_count": {
-            "one": "{count} track",
-            "other": "{count} tracks"
+        "no_owner": "No owner",
+        "paused_hint": "Press ▶️ to resume",
+        "queue_empty": "The queue is empty — add songs with `/music play`",
+        "queue_empty_autoplay": "The queue is empty — autoplay will pick similar songs",
+        "queue_total": {
+            "one": "{count} track · {duration}",
+            "other": "{count} tracks · {duration}"
+        },
+        "radio_listeners": {
+            "one": "{count} station listener",
+            "other": "{count} station listeners"
+        },
+        "requested_by": "Requested by {user}",
+        "state_halted": "Playback interrupted",
+        "state_idle": "Idle",
+        "state_paused": "Paused",
+        "state_playing": "Now playing",
+        "state_radio": "Radio",
+        "up_next": "Up next",
+        "votes": "Skip votes {votes}/{required}"
+    },
+    "queue": {
+        "empty_hint": "The queue is empty",
+        "now_playing": "Now playing",
+        "page": "Page {page}/{pages}",
+        "position": "#{position} in the queue",
+        "radio_hint": "Radio mode has no queue",
+        "select_placeholder": "Pick a track to play now, play next or remove…",
+        "summary": {
+            "one": "{count} track · {duration}",
+            "other": "{count} tracks · {duration}"
+        },
+        "title": "Queue"
+    },
+    "recommend": {
+        "based_on": "Based on {title}",
+        "header": "Recommendations",
+        "title": {
+            "one": "Added {count} similar track",
+            "other": "Added {count} similar tracks"
         }
+    },
+    "search": {
+        "cancelled": "Search cancelled",
+        "done": {
+            "one": "✅ Queued {count} track",
+            "other": "✅ Queued {count} tracks"
+        },
+        "placeholder": "Choose tracks to queue (pick several if you like)…",
+        "title": "Search results"
+    },
+    "select": {
+        "autoplay_desc": "Play similar songs when the queue runs out",
+        "autoplay_off": "Turn off autoplay",
+        "autoplay_on": "Turn on autoplay",
+        "claim": "Claim ownership",
+        "filter": "Audio effects",
+        "info": "Session info",
+        "lock": "Lock requests",
+        "lock_desc": "When locked, only the owner and admins can add songs",
+        "placeholder": "More options…",
+        "switch_station": "Switch to {station}",
+        "transfer": "Transfer ownership",
+        "unlock": "Unlock requests"
+    },
+    "session": {
+        "info_no_owner": "👑 Owner: none (the next listener to use the controls becomes the owner)",
+        "info_node": "🛰️ Node: {node}",
+        "info_owner": "👑 Owner: {owner} (since {since})",
+        "info_queue": {
+            "one": "📜 Queue: {count} track · {duration}",
+            "other": "📜 Queue: {count} tracks · {duration}"
+        },
+        "info_radio": "📻 Radio: {station}",
+        "info_rules": "The owner and admins control playback, and so does anyone listening alone. Others can vote to skip and remove songs they queued. If the owner is gone for over a minute, ownership passes to whoever queued the most songs.",
+        "info_started": {
+            "one": "⏱️ Started {time} · {count} track played",
+            "other": "⏱️ Started {time} · {count} tracks played"
+        },
+        "info_text": "💬 Panel channel: {channel}",
+        "info_title": "Music session",
+        "info_voice": {
+            "one": "🔈 Voice: {channel} ({count} listener)",
+            "other": "🔈 Voice: {channel} ({count} listeners)"
+        },
+        "transfer_hint": "Pick someone in the same voice channel",
+        "transfer_placeholder": "Choose the new owner…",
+        "transfer_title": "Transfer ownership"
+    },
+    "value": {
+        "fetching_radio_info": "Fetching station info...",
+        "node_unavailable": "The music node is unavailable",
+        "off": "off",
+        "on": "on",
+        "unknown_error": "Unknown error"
     }
 }

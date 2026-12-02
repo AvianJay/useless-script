@@ -2391,6 +2391,39 @@
     },
     "music": {
         "music": {
+            "autoplay": {
+                "desc": "Keep playing similar tracks when the queue runs out",
+                "name": "autoplay",
+                "param": {
+                    "enabled": "On or off (leave empty to toggle)"
+                },
+                "param_name": {
+                    "enabled": "enabled"
+                }
+            },
+            "clear": {
+                "desc": "Clear the queue",
+                "name": "clear"
+            },
+            "filter": {
+                "choice": {
+                    "8d": "8D audio",
+                    "bassboost": "Bass boost",
+                    "karaoke": "Karaoke (vocal removal)",
+                    "nightcore": "Nightcore",
+                    "off": "Off",
+                    "soft": "Soft",
+                    "vaporwave": "Vaporwave"
+                },
+                "desc": "Apply an audio effect",
+                "name": "filter",
+                "param": {
+                    "preset": "Effect preset"
+                },
+                "param_name": {
+                    "preset": "preset"
+                }
+            },
             "loop": {
                 "choice": {
                     "0": "Loop off",
@@ -2400,10 +2433,32 @@
                 "desc": "Set the loop mode",
                 "name": "loop",
                 "param": {
-                    "mode": "Loop mode"
+                    "mode": "Loop mode (leave empty to cycle)"
                 },
                 "param_name": {
                     "mode": "mode"
+                }
+            },
+            "lyrics": {
+                "desc": "Show lyrics for the current track or a search",
+                "name": "lyrics",
+                "param": {
+                    "query": "Song to look up (leave empty for the current track)"
+                },
+                "param_name": {
+                    "query": "query"
+                }
+            },
+            "move": {
+                "desc": "Move a track to another position in the queue",
+                "name": "move",
+                "param": {
+                    "new_position": "New position (1 = play next)",
+                    "position": "Track to move (autocomplete supported)"
+                },
+                "param_name": {
+                    "new_position": "new_position",
+                    "position": "position"
                 }
             },
             "nodes": {
@@ -2411,7 +2466,7 @@
                 "name": "nodes"
             },
             "now_playing": {
-                "desc": "Show the currently playing track",
+                "desc": "Bring the player panel to the bottom of this channel",
                 "name": "now-playing"
             },
             "pause": {
@@ -2419,17 +2474,21 @@
                 "name": "pause"
             },
             "play": {
-                "desc": "Play music",
+                "desc": "Play a track, playlist or URL",
                 "name": "play",
                 "param": {
-                    "query": "Track name or URL"
+                    "query": "Track name or URL (autocomplete supported)"
                 },
                 "param_name": {
                     "query": "query"
                 }
             },
+            "previous": {
+                "desc": "Play the previous track again",
+                "name": "previous"
+            },
             "queue": {
-                "desc": "View the playback queue",
+                "desc": "View and manage the playback queue",
                 "name": "queue"
             },
             "radio": {
@@ -2447,13 +2506,23 @@
                 }
             },
             "recommend": {
-                "desc": "Recommend similar tracks based on the current one",
+                "desc": "Queue tracks similar to the current one",
                 "name": "recommend",
                 "param": {
                     "count": "How many recommendations to add (1-10, default 5)"
                 },
                 "param_name": {
                     "count": "count"
+                }
+            },
+            "remove": {
+                "desc": "Remove a track from the queue",
+                "name": "remove",
+                "param": {
+                    "position": "Queue position (autocomplete supported)"
+                },
+                "param_name": {
+                    "position": "position"
                 }
             },
             "restore_queue": {
@@ -2469,7 +2538,7 @@
                 "name": "music"
             },
             "search": {
-                "desc": "Search for and play music",
+                "desc": "Search and pick tracks to queue",
                 "name": "search",
                 "param": {
                     "query": "Search for a track (autocomplete supported)"
@@ -2478,23 +2547,77 @@
                     "query": "query"
                 }
             },
+            "seek": {
+                "desc": "Jump to a time in the current track",
+                "name": "seek",
+                "param": {
+                    "position": "Time such as 1:30 or 90, or +15 / -10 to move relatively"
+                },
+                "param_name": {
+                    "position": "position"
+                }
+            },
+            "session": {
+                "claim": {
+                    "desc": "Become the session owner when the owner is away",
+                    "name": "claim"
+                },
+                "info": {
+                    "desc": "Show the session owner, settings and permissions",
+                    "name": "info"
+                },
+                "lock": {
+                    "desc": "Only let the owner and admins add tracks",
+                    "name": "lock",
+                    "param": {
+                        "enabled": "On or off (leave empty to toggle)"
+                    },
+                    "param_name": {
+                        "enabled": "enabled"
+                    }
+                },
+                "root": {
+                    "desc": "Manage the music session and its owner",
+                    "name": "session"
+                },
+                "transfer": {
+                    "desc": "Hand the session over to another listener",
+                    "name": "transfer",
+                    "param": {
+                        "member": "The new owner (must be in the voice channel)"
+                    },
+                    "param_name": {
+                        "member": "member"
+                    }
+                }
+            },
             "shuffle": {
                 "desc": "Shuffle the queue",
                 "name": "shuffle"
             },
             "skip": {
-                "desc": "Skip the current track",
+                "desc": "Skip the current track (or vote to skip)",
                 "name": "skip"
+            },
+            "skip_to": {
+                "desc": "Jump straight to a track in the queue",
+                "name": "skip-to",
+                "param": {
+                    "position": "Queue position (autocomplete supported)"
+                },
+                "param_name": {
+                    "position": "position"
+                }
             },
             "stop": {
                 "desc": "Stop playback and disconnect",
                 "name": "stop"
             },
             "volume": {
-                "desc": "Adjust the volume",
+                "desc": "Show or adjust the volume",
                 "name": "volume",
                 "param": {
-                    "level": "Volume level (0-100)"
+                    "level": "Volume level (0-100); leave empty to show the current volume"
                 },
                 "param_name": {
                     "level": "level"

@@ -255,7 +255,7 @@
             "title": "🛡️ Moderation Tools"
         },
         "music": {
-            "desc": "Play music in a voice channel.\n\n▶️ {music_play} `<song>` — Play a song or add it to the queue\n⏸️ {music_pause} — Pause playback\n⏯️ {music_resume} — Resume playback\n⏹️ {music_stop} — Stop playback and leave the voice channel\n⏭️ {music_skip} — Skip the current song\n📜 {music_queue} — View the queue\n🎶 {music_now_playing} — Show the current song\n🔀 {music_shuffle} — Shuffle the queue\n🔊 {music_volume} `<volume>` — Adjust the volume\n💡 {music_recommend} — Get a recommendation based on the current song\n",
+            "desc": "Play music in a voice channel. While music plays, a player panel lets you control everything with buttons; whoever queues the first song owns the session, and everyone else can vote to skip.\n\n▶️ {music_play} `<song>` — Play a song or add it to the queue\n⏸️ {music_pause} — Pause playback\n⏯️ {music_resume} — Resume playback\n⏹️ {music_stop} — Stop playback and leave the voice channel\n⏭️ {music_skip} — Skip the current song (non-owners vote instead)\n📜 {music_queue} — View and manage the queue\n🎶 {music_now_playing} — Bring the player panel to the bottom\n🔀 {music_shuffle} — Shuffle the queue\n🔊 {music_volume} `<volume>` — Adjust the volume\n💡 {music_recommend} — Get recommendations based on the current song\n",
             "title": "🎵 Music"
         },
         "page_footer": "Page {page} / {total} • Tutorial",

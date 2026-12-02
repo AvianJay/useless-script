@@ -2391,6 +2391,39 @@
     },
     "music": {
         "music": {
+            "autoplay": {
+                "desc": "隊列播完時自動播放相似的歌",
+                "name": "自動播放",
+                "param": {
+                    "enabled": "開或關（留空切換）"
+                },
+                "param_name": {
+                    "enabled": "開關"
+                }
+            },
+            "clear": {
+                "desc": "清空播放隊列",
+                "name": "清空"
+            },
+            "filter": {
+                "choice": {
+                    "8d": "8D 環繞",
+                    "bassboost": "重低音",
+                    "karaoke": "卡拉 OK（消人聲）",
+                    "nightcore": "Nightcore",
+                    "off": "無音效",
+                    "soft": "柔和",
+                    "vaporwave": "Vaporwave"
+                },
+                "desc": "套用音效",
+                "name": "音效",
+                "param": {
+                    "preset": "音效預設"
+                },
+                "param_name": {
+                    "preset": "音效"
+                }
+            },
             "loop": {
                 "choice": {
                     "0": "關閉循環",
@@ -2400,10 +2433,32 @@
                 "desc": "設定循環播放模式",
                 "name": "循環",
                 "param": {
-                    "mode": "循環模式"
+                    "mode": "循環模式（留空依序切換）"
                 },
                 "param_name": {
                     "mode": "模式"
+                }
+            },
+            "lyrics": {
+                "desc": "查詢目前歌曲或指定歌曲的歌詞",
+                "name": "歌詞",
+                "param": {
+                    "query": "要查的歌（留空查目前播放的歌）"
+                },
+                "param_name": {
+                    "query": "歌名"
+                }
+            },
+            "move": {
+                "desc": "調整隊列中歌曲的位置",
+                "name": "移動",
+                "param": {
+                    "new_position": "新位置（1 = 下一首）",
+                    "position": "要移動的歌曲（支援自動完成）"
+                },
+                "param_name": {
+                    "new_position": "新位置",
+                    "position": "位置"
                 }
             },
             "nodes": {
@@ -2411,7 +2466,7 @@
                 "name": "節點"
             },
             "now_playing": {
-                "desc": "查看當前播放的歌曲",
+                "desc": "把播放面板移到這個頻道最下方",
                 "name": "正在播放"
             },
             "pause": {
@@ -2419,17 +2474,21 @@
                 "name": "暫停"
             },
             "play": {
-                "desc": "播放音樂",
+                "desc": "播放歌曲、播放清單或網址",
                 "name": "播放",
                 "param": {
-                    "query": "歌曲名稱或 URL"
+                    "query": "歌曲名稱或網址（支援自動完成）"
                 },
                 "param_name": {
                     "query": "關鍵字"
                 }
             },
+            "previous": {
+                "desc": "重播上一首歌",
+                "name": "上一首"
+            },
             "queue": {
-                "desc": "查看播放隊列",
+                "desc": "查看與管理播放隊列",
                 "name": "佇列"
             },
             "radio": {
@@ -2447,13 +2506,23 @@
                 }
             },
             "recommend": {
-                "desc": "根據當前播放的歌曲推薦相似歌曲",
+                "desc": "加入與目前歌曲相似的歌",
                 "name": "推薦",
                 "param": {
                     "count": "要添加的推薦歌曲數量 (1-10，預設 5)"
                 },
                 "param_name": {
                     "count": "數量"
+                }
+            },
+            "remove": {
+                "desc": "從隊列移除歌曲",
+                "name": "移除",
+                "param": {
+                    "position": "隊列位置（支援自動完成）"
+                },
+                "param_name": {
+                    "position": "位置"
                 }
             },
             "restore_queue": {
@@ -2469,7 +2538,7 @@
                 "name": "音樂"
             },
             "search": {
-                "desc": "搜尋並播放音樂",
+                "desc": "搜尋並挑選要加入的歌曲",
                 "name": "搜尋",
                 "param": {
                     "query": "搜尋歌曲（支援自動完成）"
@@ -2478,23 +2547,77 @@
                     "query": "關鍵字"
                 }
             },
+            "seek": {
+                "desc": "跳到目前歌曲的指定時間",
+                "name": "快轉",
+                "param": {
+                    "position": "時間，例如 1:30、90，或用 +15 / -10 前後移動"
+                },
+                "param_name": {
+                    "position": "時間"
+                }
+            },
+            "session": {
+                "claim": {
+                    "desc": "擁有者不在時接手工作階段",
+                    "name": "接手"
+                },
+                "info": {
+                    "desc": "查看擁有者、設定與權限",
+                    "name": "資訊"
+                },
+                "lock": {
+                    "desc": "只讓擁有者與管理員加歌",
+                    "name": "鎖定",
+                    "param": {
+                        "enabled": "開或關（留空切換）"
+                    },
+                    "param_name": {
+                        "enabled": "開關"
+                    }
+                },
+                "root": {
+                    "desc": "管理音樂工作階段與擁有者",
+                    "name": "工作階段"
+                },
+                "transfer": {
+                    "desc": "把工作階段轉交給其他聽眾",
+                    "name": "轉交",
+                    "param": {
+                        "member": "新的擁有者（必須在語音頻道裡）"
+                    },
+                    "param_name": {
+                        "member": "成員"
+                    }
+                }
+            },
             "shuffle": {
                 "desc": "隨機打亂隊列",
                 "name": "隨機"
             },
             "skip": {
-                "desc": "跳過當前歌曲",
+                "desc": "跳過目前的歌曲（或投票跳過）",
                 "name": "跳過"
+            },
+            "skip_to": {
+                "desc": "直接跳到隊列中的某首歌",
+                "name": "跳到",
+                "param": {
+                    "position": "隊列位置（支援自動完成）"
+                },
+                "param_name": {
+                    "position": "位置"
+                }
             },
             "stop": {
                 "desc": "停止播放並斷開連接",
                 "name": "停止"
             },
             "volume": {
-                "desc": "調整音量",
+                "desc": "查看或調整音量",
                 "name": "音量",
                 "param": {
-                    "level": "音量等級 (0-100)"
+                    "level": "音量（0-100），留空查看目前音量"
                 },
                 "param_name": {
                     "level": "等級"

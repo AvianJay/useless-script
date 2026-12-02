@@ -240,7 +240,7 @@
             "title": "🛡️ 管理工具"
         },
         "music": {
-            "desc": "在語音頻道中播放音樂。\n\n▶️ {music_play} `<歌曲>` — 播放歌曲或將歌曲加入隊列\n⏸️ {music_pause} — 暫停播放\n⏯️ {music_resume} — 繼續播放\n⏹️ {music_stop} — 停止播放並離開語音頻道\n⏭️ {music_skip} — 跳過目前歌曲\n📜 {music_queue} — 查看播放隊列\n🎶 {music_now_playing} — 顯示正在播放的歌曲\n🔀 {music_shuffle} — 隨機播放隊列\n🔊 {music_volume} `<音量>` — 調整音量\n💡 {music_recommend} — 根據目前歌曲推薦\n",
+            "desc": "在語音頻道中播放音樂。播放時會有一個播放面板，可以直接用按鈕控制；第一位點歌的人是擁有者，其他人可以投票跳過。\n\n▶️ {music_play} `<歌曲>` — 播放歌曲或將歌曲加入隊列\n⏸️ {music_pause} — 暫停播放\n⏯️ {music_resume} — 繼續播放\n⏹️ {music_stop} — 停止播放並離開語音頻道\n⏭️ {music_skip} — 跳過目前歌曲（不是擁有者時改為投票）\n📜 {music_queue} — 查看與管理播放隊列\n🎶 {music_now_playing} — 把播放面板移到最下方\n🔀 {music_shuffle} — 隨機播放隊列\n🔊 {music_volume} `<音量>` — 調整音量\n💡 {music_recommend} — 根據目前歌曲推薦\n",
             "title": "🎵 音樂播放"
         },
         "page_footer": "頁面 {page} / {total} • 使用教學",
