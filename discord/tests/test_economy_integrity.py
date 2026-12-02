@@ -531,5 +531,179 @@ class EconomyIntegrityTests(unittest.TestCase):
         self.assertEqual(self.get_config(economy.FLOW_BLACKLIST_KEY)["source"], "automatic")
 
 
+class RedPacketTests(unittest.TestCase):
+    """紅包（red packet）結算測試。"""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tempdir.name) / "economy.db")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE user_data (
+                    user_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    data_key TEXT NOT NULL,
+                    data_value TEXT NOT NULL,
+                    UNIQUE(user_id, guild_id, data_key)
+                );
+                CREATE TABLE server_configs (
+                    guild_id INTEGER NOT NULL,
+                    config_key TEXT NOT NULL,
+                    config_value TEXT NOT NULL,
+                    UNIQUE(guild_id, config_key)
+                );
+                """
+            )
+        self.guild_id = 123
+        self.set_config("economy_exchange_rate", 1.0)
+        self.set_config("economy_total_supply", 1000.0)
+        self.set_balance(self.guild_id, 1, 1000.0)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def set_config(self, key, value):
+        raw = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO server_configs VALUES (?, ?, ?)",
+                (self.guild_id, key, raw),
+            )
+            conn.commit()
+
+    def get_config(self, key):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT config_value FROM server_configs WHERE guild_id = ? AND config_key = ?",
+                (self.guild_id, key),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except json.JSONDecodeError:
+            return row[0]
+
+    def set_balance(self, guild_id, user_id, value):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_data VALUES (?, ?, 'economy_balance', ?)",
+                (user_id, guild_id, str(value)),
+            )
+            conn.commit()
+
+    def balance(self, guild_id, user_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT data_value FROM user_data WHERE user_id = ? AND guild_id = ? AND data_key = 'economy_balance'",
+                (user_id, guild_id),
+            ).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def _create(self, total, count, mode="equal", *, guild_id=None, creator=1, minutes=60):
+        from datetime import timedelta
+        gid = self.guild_id if guild_id is None else guild_id
+        now = datetime.now(timezone.utc)
+        return economy.create_redpacket(
+            self.db_path, gid, creator, total, count, "幣", mode,
+            now, now + timedelta(minutes=minutes),
+        )
+
+    def supply(self, guild_id=None):
+        gid = self.guild_id if guild_id is None else guild_id
+        return float(self.get_config("economy_total_supply")) if gid == self.guild_id else None
+
+    def test_equal_split_conserves_total_and_supply(self):
+        res = self._create(100, 4, "equal")
+        self.assertEqual(res.balance_after, 900.0)
+        self.assertEqual(res.packet.remaining, 100.0)
+        now = datetime.now(timezone.utc)
+        claimed = 0.0
+        for uid in (2, 3, 4, 5):
+            c = economy.claim_redpacket(self.db_path, res.packet.packet_id, uid, now)
+            self.assertEqual(c.amount, 25.0)
+            claimed += c.amount
+        self.assertAlmostEqual(claimed, 100.0, places=2)
+        final = economy.get_redpacket(self.db_path, res.packet.packet_id)
+        self.assertEqual(final.status, "finished")
+        self.assertEqual(final.remaining, 0.0)
+        self.assertEqual(final.shares_left, 0)
+        # 供給不變（錢只是在託管與使用者之間移動）
+        self.assertEqual(self.supply(), 1000.0)
+
+    def test_lucky_all_claimed_conserves_total(self):
+        res = self._create(100, 3, "lucky")
+        now = datetime.now(timezone.utc)
+        claimed = 0.0
+        for uid in (10, 11, 12):
+            c = economy.claim_redpacket(self.db_path, res.packet.packet_id, uid, now)
+            self.assertGreaterEqual(c.amount, 0.01)
+            claimed += c.amount
+        self.assertAlmostEqual(claimed, 100.0, places=2)
+        final = economy.get_redpacket(self.db_path, res.packet.packet_id)
+        self.assertEqual(final.status, "finished")
+        self.assertEqual(final.remaining, 0.0)
+        self.assertEqual(self.supply(), 1000.0)
+
+    def test_duplicate_and_creator_claims_blocked(self):
+        res = self._create(50, 2, "equal")
+        now = datetime.now(timezone.utc)
+        economy.claim_redpacket(self.db_path, res.packet.packet_id, 7, now)
+        with self.assertRaises(economy.EconomyIntegrityError):
+            economy.claim_redpacket(self.db_path, res.packet.packet_id, 7, now)
+        with self.assertRaises(economy.EconomyIntegrityError):
+            economy.claim_redpacket(self.db_path, res.packet.packet_id, 1, now)
+        # 失敗的領取不應扣款或改動狀態
+        self.assertEqual(economy.get_redpacket(self.db_path, res.packet.packet_id).shares_left, 1)
+
+    def test_expired_refund_returns_remaining(self):
+        from datetime import timedelta
+        now = datetime.now(timezone.utc)
+        res = self._create(60, 6, "equal", minutes=1)
+        economy.claim_redpacket(self.db_path, res.packet.packet_id, 2, now)
+        # 未過期不可退款（仍為 active，且仍有剩餘份數）
+        from datetime import timedelta
+        still_fresh = now + timedelta(seconds=30)
+        self.assertIsNone(economy.refund_redpacket(self.db_path, res.packet.packet_id, still_fresh))
+        later = now + timedelta(minutes=2)
+        expired = economy.list_expired_redpackets(self.db_path, later)
+        self.assertIn(res.packet.packet_id, [p.packet_id for p in expired])
+        refund = economy.refund_redpacket(self.db_path, res.packet.packet_id, later)
+        self.assertIsNotNone(refund)
+        self.assertEqual(refund.refunded, 50.0)  # 60 - 10
+        self.assertEqual(refund.packet.status, "refunded")
+        # 發起人：1000 - 60 + 50 = 990
+        self.assertEqual(self.balance(self.guild_id, 1), 990.0)
+        self.assertEqual(self.supply(), 1000.0)
+
+    def test_too_small_share_rejected(self):
+        with self.assertRaises(economy.EconomyIntegrityError):
+            self._create(0.05, 10, "equal")
+
+    def test_insufficient_balance_rejected(self):
+        with self.assertRaises(economy.EconomyInsufficientFunds):
+            self._create(2000, 2, "equal")
+
+    def test_global_scope_conserves_balance(self):
+        from datetime import timedelta
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_data VALUES (1, 0, 'economy_balance', '500.0')"
+            )
+            conn.commit()
+        now = datetime.now(timezone.utc)
+        res = economy.create_redpacket(
+            self.db_path, 0, 1, 100, 2, "全域幣", "equal", now, now + timedelta(hours=1),
+        )
+        self.assertEqual(res.balance_after, 400.0)
+        for uid in (20, 21):
+            economy.claim_redpacket(self.db_path, res.packet.packet_id, uid, now)
+        self.assertEqual(self.balance(0, 20), 50.0)
+        self.assertEqual(self.balance(0, 21), 50.0)
+        # 全域幣沒有 supply 概念；總量守恆
+        self.assertEqual(self.balance(0, 1), 400.0)
+
+
 if __name__ == "__main__":
     unittest.main()

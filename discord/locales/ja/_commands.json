@@ -1368,6 +1368,31 @@
                     "request_money": "希望金額",
                     "user": "ユーザー"
                 }
+            },
+            "redpacket": {
+                "name": "お年玉",
+                "desc": "みんなが搶えるお年玉を送る",
+                "param": {
+                    "amount": "お年玉の合計金額",
+                    "count": "何口に分けるか",
+                    "mode": "均等割りかラッキー抽選",
+                    "scope": "使用する通貨（既定はこのサーバー）",
+                    "expires_minutes": "未受取分が返金されるまでの分数"
+                },
+                "param_name": {
+                    "amount": "金額",
+                    "count": "口数",
+                    "mode": "モード",
+                    "scope": "通貨",
+                    "expires_minutes": "有効分"
+                },
+                "choice": {
+                    "equal": "均等割り",
+                    "lucky": "ラッキー抽選",
+                    "auto": "自動（サーバーかグローバル）",
+                    "server": "サーバー通貨",
+                    "global": "グローバル通貨"
+                }
             }
         },
         "economymod": {

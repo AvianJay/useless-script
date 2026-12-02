@@ -268,5 +268,30 @@
         "global_footer": "グローバルユーザーウォレット",
         "global_title": "💰 {user} のグローバルウォレット",
         "title": "💰 {user} のウォレット"
+    },
+    "redpacket": {
+        "title": "🧧 お年玉",
+        "title_finished": "🧧 お年玉は配り終わりました",
+        "title_refunded": "🧧 お年玉は期限切れで返金されました",
+        "desc": "{creator} からのお年玉です。下のボタンで受け取りましょう！",
+        "desc_finished": "このお年玉（合計 {total} {currency}、{count} 口）は配り終わりました。",
+        "desc_refunded": "お年玉は期限切れです。残りの {remaining} {currency} は発起人に返金されました。",
+        "field_total": "合計金額",
+        "field_mode": "モード",
+        "field_left": "残り口数",
+        "field_left_value": "{left} / {total} 口",
+        "field_remaining": "残り金額",
+        "mode_equal": "均等割り",
+        "mode_lucky": "ラッキー抽選",
+        "footer_expires": "有効期限: {time}",
+        "btn_claim": "受け取る",
+        "claim_success": "🧧 **{amount}** {currency} を受け取りました！",
+        "err_bounds": "❌ お年玉の金額または口数が正しくありません（金額は 0 より大きく、口数は正の整数）。",
+        "err_too_small": "❌ 1 口あたり最低 0.01 必要です。金額を増やすか口数を減らしてください。",
+        "err_already": "❌ このお年玉はすでに受け取り済みです。",
+        "err_creator": "❌ 自分が発起したお年玉は受け取れません。",
+        "err_expired": "❌ このお年玉は期限切れです。",
+        "err_empty": "❌ このお年玉はすでに配り終わっています。",
+        "err_invalid": "❌ お年玉データが異常なため受け取れません。"
     }
 }

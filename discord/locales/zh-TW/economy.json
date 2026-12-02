@@ -268,5 +268,30 @@
         "global_footer": "全域用戶錢包",
         "global_title": "💰 {user} 的全域錢包",
         "title": "💰 {user} 的錢包"
+    },
+    "redpacket": {
+        "title": "🧧 紅包",
+        "title_finished": "🧧 紅包已領完",
+        "title_refunded": "🧧 紅包已過期退款",
+        "desc": "由 {creator} 發的紅包，快點下方按鈕搶一份！",
+        "desc_finished": "這個紅包（共 {total} {currency}，{count} 份）已經被領完了。",
+        "desc_refunded": "紅包已過期，剩餘的 {remaining} {currency} 已退回發起人。",
+        "field_total": "總金額",
+        "field_mode": "模式",
+        "field_left": "剩餘份數",
+        "field_left_value": "{left} / {total} 份",
+        "field_remaining": "剩餘金額",
+        "mode_equal": "定額均分",
+        "mode_lucky": "拼手氣",
+        "footer_expires": "有效期限：{time}",
+        "btn_claim": "搶紅包",
+        "claim_success": "🧧 你搶到了 **{amount}** {currency}！",
+        "err_bounds": "❌ 紅包金額或份數不正確（金額需大於 0，份數需為正整數）。",
+        "err_too_small": "❌ 每份至少需要 0.01，請增加金額或減少份數。",
+        "err_already": "❌ 你已經搶過這個紅包了。",
+        "err_creator": "❌ 你不能搶自己發的紅包。",
+        "err_expired": "❌ 這個紅包已經過期了。",
+        "err_empty": "❌ 這個紅包已經被搶光了。",
+        "err_invalid": "❌ 紅包資料異常，無法領取。"
     }
 }

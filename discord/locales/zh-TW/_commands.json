@@ -1368,6 +1368,31 @@
                     "request_money": "要求金額",
                     "user": "用戶"
                 }
+            },
+            "redpacket": {
+                "name": "紅包",
+                "desc": "發送一個讓大家搶的紅包",
+                "param": {
+                    "amount": "紅包總金額",
+                    "count": "分成幾份",
+                    "mode": "定額均分或拼手氣隨機",
+                    "scope": "使用哪種貨幣（預設本伺服器）",
+                    "expires_minutes": "未領完自動退回的分鐘數"
+                },
+                "param_name": {
+                    "amount": "金額",
+                    "count": "份數",
+                    "mode": "模式",
+                    "scope": "貨幣",
+                    "expires_minutes": "有效分鐘"
+                },
+                "choice": {
+                    "equal": "定額均分",
+                    "lucky": "拼手氣",
+                    "auto": "自動（伺服或全域）",
+                    "server": "伺服幣",
+                    "global": "全域幣"
+                }
             }
         },
         "economymod": {

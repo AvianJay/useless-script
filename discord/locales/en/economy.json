@@ -268,5 +268,30 @@
         "global_footer": "Global user wallet",
         "global_title": "💰 {user}'s global wallet",
         "title": "💰 {user}'s wallet"
+    },
+    "redpacket": {
+        "title": "🧧 Red packet",
+        "title_finished": "🧧 Red packet fully claimed",
+        "title_refunded": "🧧 Red packet expired & refunded",
+        "desc": "A red packet from {creator}. Grab a share with the button below!",
+        "desc_finished": "This red packet ({total} {currency}, {count} shares) has been fully claimed.",
+        "desc_refunded": "This red packet expired. The remaining {remaining} {currency} was refunded to the creator.",
+        "field_total": "Total",
+        "field_mode": "Mode",
+        "field_left": "Shares left",
+        "field_left_value": "{left} / {total}",
+        "field_remaining": "Remaining",
+        "mode_equal": "Equal shares",
+        "mode_lucky": "Lucky draw",
+        "footer_expires": "Expires: {time}",
+        "btn_claim": "Grab",
+        "claim_success": "🧧 You grabbed **{amount}** {currency}!",
+        "err_bounds": "❌ Invalid red packet amount or share count (amount must be > 0, shares a positive integer).",
+        "err_too_small": "❌ Each share needs at least 0.01; increase the amount or reduce the share count.",
+        "err_already": "❌ You already grabbed this red packet.",
+        "err_creator": "❌ You can't grab your own red packet.",
+        "err_expired": "❌ This red packet has expired.",
+        "err_empty": "❌ This red packet has already been emptied.",
+        "err_invalid": "❌ Red packet data is invalid; cannot claim."
     }
 }

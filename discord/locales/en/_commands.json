@@ -1368,6 +1368,31 @@
                     "request_money": "request_money",
                     "user": "user"
                 }
+            },
+            "redpacket": {
+                "name": "redpacket",
+                "desc": "Send a red packet that others can grab",
+                "param": {
+                    "amount": "Total amount to put in the red packet",
+                    "count": "How many shares to split it into",
+                    "mode": "Equal shares or lucky random amounts",
+                    "scope": "Which currency to use (default: this server's)",
+                    "expires_minutes": "Minutes before unclaimed money is refunded"
+                },
+                "param_name": {
+                    "amount": "amount",
+                    "count": "count",
+                    "mode": "mode",
+                    "scope": "scope",
+                    "expires_minutes": "expires_minutes"
+                },
+                "choice": {
+                    "equal": "Equal shares",
+                    "lucky": "Lucky draw",
+                    "auto": "Auto (server or global)",
+                    "server": "Server currency",
+                    "global": "Global currency"
+                }
             }
         },
         "economymod": {

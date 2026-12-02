@@ -1398,3 +1398,377 @@ def claim_hourly(
             conn.rollback()
             raise
     return RewardResult(False, before, after, base, 0.0, support_bonus, 0)
+
+
+# ==================== Red packets (紅包) ====================
+# 紅包的金額在使用者與「託管」之間移動，錢仍留在系統內，因此所有結算都
+# 以 update_supply=False 呼叫 mutate_balance_in：伺服器的 economy_total_supply
+# 不變（供給守恆），也不會觸發 settlement supply invariant 風控。
+
+REDPACKET_TABLE = "economy_redpackets"
+REDPACKET_CLAIM_TABLE = "economy_redpacket_claims"
+
+REDPACKET_MODE_EQUAL = "equal"
+REDPACKET_MODE_LUCKY = "lucky"
+REDPACKET_MODES = (REDPACKET_MODE_EQUAL, REDPACKET_MODE_LUCKY)
+
+
+def ensure_redpacket_tables(conn: sqlite3.Connection) -> None:
+    """建立紅包相關資料表（idempotent）。"""
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {REDPACKET_TABLE} (
+            packet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            creator_id INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            total REAL NOT NULL,
+            remaining REAL NOT NULL,
+            shares_total INTEGER NOT NULL,
+            shares_left INTEGER NOT NULL,
+            per_share REAL NOT NULL,
+            message_id INTEGER,
+            channel_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {REDPACKET_CLAIM_TABLE} (
+            packet_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            claimed_at TEXT NOT NULL,
+            PRIMARY KEY (packet_id, user_id)
+        )
+        """
+    )
+
+
+def _redpacket_row(conn: sqlite3.Connection, packet_id: int):
+    return conn.execute(
+        f"SELECT packet_id, guild_id, creator_id, currency, mode, total, remaining, "
+        f"shares_total, shares_left, per_share, message_id, channel_id, status, created_at, expires_at "
+        f"FROM {REDPACKET_TABLE} WHERE packet_id = ?",
+        (int(packet_id),),
+    ).fetchone()
+
+
+def _redpacket_to_dict(row) -> dict[str, Any]:
+    keys = (
+        "packet_id", "guild_id", "creator_id", "currency", "mode", "total", "remaining",
+        "shares_total", "shares_left", "per_share", "message_id", "channel_id", "status",
+        "created_at", "expires_at",
+    )
+    return dict(zip(keys, row))
+
+
+@dataclass(frozen=True)
+class RedPacket:
+    packet_id: int
+    guild_id: int
+    creator_id: int
+    currency: str
+    mode: str
+    total: float
+    remaining: float
+    shares_total: int
+    shares_left: int
+    per_share: float
+    message_id: int | None
+    channel_id: int | None
+    status: str
+    created_at: str
+    expires_at: str
+
+
+def get_redpacket(db_path: str, packet_id: int) -> RedPacket | None:
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        ensure_redpacket_tables(conn)
+        conn.commit()
+        row = _redpacket_row(conn, packet_id)
+    return RedPacket(*row) if row else None
+
+
+def list_expired_redpackets(db_path: str, now: datetime) -> list[RedPacket]:
+    cutoff = now.isoformat()
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        ensure_redpacket_tables(conn)
+        conn.commit()
+        rows = conn.execute(
+            f"SELECT packet_id, guild_id, creator_id, currency, mode, total, remaining, "
+            f"shares_total, shares_left, per_share, message_id, channel_id, status, created_at, expires_at "
+            f"FROM {REDPACKET_TABLE} WHERE status = 'active' AND shares_left > 0 AND expires_at <= ?",
+            (cutoff,),
+        ).fetchall()
+    return [RedPacket(*row) for row in rows]
+
+
+def set_redpacket_message(db_path: str, packet_id: int, message_id: int, channel_id: int) -> None:
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_redpacket_tables(conn)
+        conn.execute(
+            f"UPDATE {REDPACKET_TABLE} SET message_id = ?, channel_id = ? WHERE packet_id = ?",
+            (int(message_id), int(channel_id), int(packet_id)),
+        )
+        conn.commit()
+
+
+@dataclass(frozen=True)
+class RedPacketCreateResult:
+    packet: RedPacket
+    balance_before: float
+    balance_after: float
+
+
+def create_redpacket(
+    db_path: str,
+    guild_id: int,
+    creator_id: int,
+    total: Any,
+    count: Any,
+    currency: str,
+    mode: str,
+    created_at: datetime,
+    expires_at: datetime,
+) -> RedPacketCreateResult:
+    total = money(total, field="red packet total")
+    count = positive_item_quantity(count, field="red packet shares")
+    if mode not in REDPACKET_MODES:
+        raise EconomyIntegrityError("invalid red packet mode")
+    per_share = round(total / count, 2)
+    if per_share < 0.01 or total < round(count * 0.01, 2):
+        raise EconomyIntegrityError("red packet share is below the minimum amount")
+    guild_id = int(guild_id or GLOBAL_GUILD_ID)
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_redpacket_tables(conn)
+        is_server = guild_id != GLOBAL_GUILD_ID
+        if is_server:
+            conn.execute("SAVEPOINT economy_settlement")
+        try:
+            before = balance_in(conn, guild_id, creator_id)
+            success, _, after = mutate_balance_in(
+                conn, guild_id, creator_id, -total, update_supply=False,
+            )
+            if not success:
+                raise EconomyInsufficientFunds("insufficient balance for red packet")
+            cur = conn.execute(
+                f"INSERT INTO {REDPACKET_TABLE} "
+                f"(guild_id, creator_id, currency, mode, total, remaining, shares_total, shares_left, per_share, status, created_at, expires_at) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                (
+                    guild_id, int(creator_id), currency, mode, total, total,
+                    count, count, per_share, created_at.isoformat(), expires_at.isoformat(),
+                ),
+            )
+            packet_id = int(cur.lastrowid)
+            if is_server:
+                conn.execute("RELEASE economy_settlement")
+            conn.commit()
+            row = _redpacket_row(conn, packet_id)
+        except EconomyRiskError as exc:
+            if is_server:
+                _raise_risk_with_blacklist(conn, guild_id, exc)
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            raise
+    return RedPacketCreateResult(RedPacket(*row), before, after)
+
+
+@dataclass(frozen=True)
+class RedPacketClaimResult:
+    packet: RedPacket
+    amount: float
+    balance_before: float
+    balance_after: float
+    last_claim: bool
+
+
+def _lucky_share(remaining: float, shares_left: int, rng: Any = None) -> float:
+    """拼手氣金額：2 倍均值隨機，並保留剩餘份數各至少 0.01。"""
+    import random as _random
+    rand = rng or _random
+    remaining = round(remaining, 2)
+    if shares_left <= 1:
+        return remaining
+    reserve = round((shares_left - 1) * 0.01, 2)
+    upper = round(remaining - reserve, 2)
+    if upper < 0.01:
+        return 0.01
+    mean = remaining / shares_left
+    hi = min(upper, round(mean * 2, 2))
+    if hi < 0.01:
+        hi = min(upper, 0.01)
+    amount = round(rand.uniform(0.01, hi), 2)
+    if amount < 0.01:
+        amount = 0.01
+    if amount > upper:
+        amount = upper
+    return amount
+
+
+def claim_redpacket(
+    db_path: str,
+    packet_id: int,
+    user_id: int,
+    now: datetime,
+    *,
+    rng: Any = None,
+) -> RedPacketClaimResult:
+    user_id = int(user_id)
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_redpacket_tables(conn)
+        try:
+            row = _redpacket_row(conn, packet_id)
+            if row is None:
+                raise EconomyIntegrityError("red packet not found")
+            packet = _redpacket_to_dict(row)
+            guild_id = int(packet["guild_id"])
+            is_server = guild_id != GLOBAL_GUILD_ID
+            if is_server:
+                conn.execute("SAVEPOINT economy_settlement")
+            if packet["status"] != "active":
+                conn.rollback()
+                raise EconomyIntegrityError("red packet is not active")
+            if int(packet["creator_id"]) == user_id:
+                conn.rollback()
+                raise EconomyIntegrityError("red packet creator cannot claim")
+            if datetime.fromisoformat(str(packet["expires_at"])) <= now:
+                conn.rollback()
+                raise EconomyIntegrityError("red packet has expired")
+            if int(packet["shares_left"]) <= 0:
+                conn.rollback()
+                raise EconomyIntegrityError("red packet is empty")
+            already = conn.execute(
+                f"SELECT 1 FROM {REDPACKET_CLAIM_TABLE} WHERE packet_id = ? AND user_id = ?",
+                (int(packet_id), user_id),
+            ).fetchone()
+            if already:
+                conn.rollback()
+                raise EconomyIntegrityError("red packet already claimed")
+
+            remaining = round(float(packet["remaining"]), 2)
+            shares_left = int(packet["shares_left"])
+            if packet["mode"] == REDPACKET_MODE_LUCKY:
+                amount = _lucky_share(remaining, shares_left, rng)
+            else:
+                amount = round(float(packet["per_share"]), 2)
+                if amount > remaining:
+                    amount = remaining
+            amount = round(amount, 2)
+            if amount < 0.01:
+                amount = round(min(remaining, 0.01), 2)
+            if amount <= 0:
+                conn.rollback()
+                raise EconomyIntegrityError("invalid red packet share")
+
+            before = balance_in(conn, guild_id, user_id)
+            success, _, after = mutate_balance_in(
+                conn, guild_id, user_id, amount, update_supply=False,
+            )
+            if not success:
+                conn.rollback()
+                raise EconomyIntegrityError("invalid red packet claim")
+            new_remaining = round(remaining - amount, 2)
+            new_shares_left = shares_left - 1
+            last_claim = new_shares_left <= 0 or new_remaining <= 0
+            if last_claim:
+                # 收尾：把任何分不掉的零頭一併給最後一位，並把託管歸零
+                if new_remaining > 0:
+                    success, _, after2 = mutate_balance_in(
+                        conn, guild_id, user_id, new_remaining, update_supply=False,
+                    )
+                    if success:
+                        amount = round(amount + new_remaining, 2)
+                        after = after2
+                new_remaining = 0.0
+                new_shares_left = 0
+            conn.execute(
+                f"INSERT INTO {REDPACKET_CLAIM_TABLE} (packet_id, user_id, amount, claimed_at) VALUES (?, ?, ?, ?)",
+                (int(packet_id), user_id, amount, now.isoformat()),
+            )
+            conn.execute(
+                f"UPDATE {REDPACKET_TABLE} SET remaining = ?, shares_left = ?, status = ? WHERE packet_id = ?",
+                (new_remaining, new_shares_left, "finished" if last_claim else "active", int(packet_id)),
+            )
+            if is_server:
+                conn.execute("RELEASE economy_settlement")
+            conn.commit()
+            updated = _redpacket_row(conn, packet_id)
+        except EconomyRiskError as exc:
+            if is_server:
+                _raise_risk_with_blacklist(conn, guild_id, exc)
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            raise
+    return RedPacketClaimResult(RedPacket(*updated), amount, before, after, last_claim)
+
+
+@dataclass(frozen=True)
+class RedPacketRefundResult:
+    packet: RedPacket
+    refunded: float
+    balance_before: float
+    balance_after: float
+
+
+def refund_redpacket(db_path: str, packet_id: int, now: datetime) -> RedPacketRefundResult | None:
+    """把過期紅包剩下的金額退回發起人；回傳 None 表示沒有需要退的。"""
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_redpacket_tables(conn)
+        try:
+            row = _redpacket_row(conn, packet_id)
+            if row is None:
+                conn.rollback()
+                return None
+            packet = _redpacket_to_dict(row)
+            guild_id = int(packet["guild_id"])
+            is_server = guild_id != GLOBAL_GUILD_ID
+            if is_server:
+                conn.execute("SAVEPOINT economy_settlement")
+            if packet["status"] != "active":
+                conn.rollback()
+                return None
+            if datetime.fromisoformat(str(packet["expires_at"])) > now:
+                conn.rollback()
+                return None
+            remaining = round(float(packet["remaining"]), 2)
+            creator_id = int(packet["creator_id"])
+            before = balance_in(conn, guild_id, creator_id)
+            after = before
+            if remaining > 0:
+                success, _, after = mutate_balance_in(
+                    conn, guild_id, creator_id, remaining, update_supply=False,
+                )
+                if not success:
+                    conn.rollback()
+                    raise EconomyIntegrityError("red packet refund failed")
+            conn.execute(
+                f"UPDATE {REDPACKET_TABLE} SET remaining = 0, shares_left = 0, status = 'refunded' WHERE packet_id = ?",
+                (int(packet_id),),
+            )
+            if is_server:
+                conn.execute("RELEASE economy_settlement")
+            conn.commit()
+            updated = _redpacket_row(conn, packet_id)
+        except EconomyRiskError as exc:
+            if is_server:
+                _raise_risk_with_blacklist(conn, guild_id, exc)
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            raise
+    return RedPacketRefundResult(RedPacket(*updated), remaining, before, after)

@@ -4,15 +4,16 @@
     get_all_user_data, get_all_server_config_key, interaction_uses_guild_scope, ECONOMY_GLOBAL_MODE_CONFIG_KEY, db,
 )
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 from logger import log
 import logging
 import asyncio
+import re
 import time
 import math
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from ItemSystem import (
     items, give_item_to_user, remove_item_from_user, get_user_items,
     all_items_autocomplete, get_user_items_autocomplete,
@@ -1597,13 +1598,215 @@ class PurchaseModal(discord.ui.Modal):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+# ==================== Red Packet (紅包) ====================
+
+REDPACKET_DEFAULT_EXPIRY_MINUTES = 1440  # 24 小時
+REDPACKET_MIN_EXPIRY_MINUTES = 1
+REDPACKET_MAX_EXPIRY_MINUTES = 10080  # 7 天
+
+
+def _redpacket_scope(interaction: discord.Interaction, scope: str | None) -> tuple[int, str]:
+    """依上下文與 scope 參數決定 guild_id 與貨幣名稱。
+
+    scope=None：伺服器上下文用伺服幣，非伺服器（DM）用全域幣。
+    scope="global"：強制全域幣；scope="server"：強制伺服幣（需在伺服器內）。
+    回傳 (guild_id, currency_name)；不合法時 guild_id 為 None。
+    """
+    in_server = interaction_uses_server_scope(interaction) and interaction.guild is not None
+    if scope == "auto":
+        scope = None
+    if scope == "global" or (scope is None and not in_server):
+        return GLOBAL_GUILD_ID, GLOBAL_CURRENCY_NAME
+    if scope == "server" or scope is None:
+        if not in_server:
+            return None, None
+        return interaction.guild.id, get_currency_name(interaction.guild.id)
+    return None, None
+
+
+def build_redpacket_embed(packet: economy_db.RedPacket) -> discord.Embed:
+    """依紅包狀態組出訊息 embed（領取時會重新呼叫以更新剩餘）。"""
+    currency = display_currency(packet.currency)
+    if packet.status == "finished":
+        embed = discord.Embed(title=t("economy.redpacket.title_finished"), color=0x95a5a6)
+        embed.description = t(
+            "economy.redpacket.desc_finished",
+            total=i18n.fmt_num(packet.total, decimals=2),
+            currency=currency,
+            count=packet.shares_total,
+        )
+    elif packet.status == "refunded":
+        embed = discord.Embed(title=t("economy.redpacket.title_refunded"), color=0xe67e22)
+        embed.description = t(
+            "economy.redpacket.desc_refunded",
+            remaining=i18n.fmt_num(packet.remaining, decimals=2),
+            currency=currency,
+        )
+    else:
+        embed = discord.Embed(title=t("economy.redpacket.title"), color=0xe74c3c)
+        mode_label = (
+            t("economy.redpacket.mode_lucky")
+            if packet.mode == economy_db.REDPACKET_MODE_LUCKY
+            else t("economy.redpacket.mode_equal")
+        )
+        embed.description = t("economy.redpacket.desc", creator=f"<@{packet.creator_id}>")
+        embed.add_field(name=t("economy.redpacket.field_total"), value=f"{i18n.fmt_num(packet.total, decimals=2)} {currency}", inline=True)
+        embed.add_field(name=t("economy.redpacket.field_mode"), value=mode_label, inline=True)
+        embed.add_field(name=t("economy.redpacket.field_left"), value=t("economy.redpacket.field_left_value", left=packet.shares_left, total=packet.shares_total), inline=True)
+        embed.add_field(name=t("economy.redpacket.field_remaining"), value=f"{i18n.fmt_num(packet.remaining, decimals=2)} {currency}", inline=True)
+        try:
+            exp = datetime.fromisoformat(packet.expires_at)
+            embed.set_footer(text=t("economy.redpacket.footer_expires", time=i18n.fmt_ts(exp, "f")))
+        except Exception:
+            pass
+    return embed
+
+
+def build_redpacket_view(packet: economy_db.RedPacket) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    if packet.status == "active" and packet.shares_left > 0:
+        view.add_item(RedPacketClaimButton(packet.packet_id))
+    return view
+
+
+class RedPacketClaimButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"redpacket:(?P<packet_id>[0-9]+)",
+):
+    """紅包領取按鈕；packet_id 編碼在 custom_id 中，重啟後仍可領。"""
+
+    def __init__(self, packet_id: int):
+        super().__init__(discord.ui.Button(
+            label=t("economy.redpacket.btn_claim"),
+            style=discord.ButtonStyle.danger,
+            emoji="🧧",
+            custom_id=f"redpacket:{int(packet_id)}",
+        ))
+        self.packet_id = int(packet_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match):
+        return cls(int(match.group("packet_id")))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        now = datetime.now(timezone.utc)
+        try:
+            result = economy_db.claim_redpacket(db.db_path, self.packet_id, interaction.user.id, now)
+        except economy_db.EconomyIntegrityError as exc:
+            message = str(exc)
+            if "already claimed" in message:
+                key = "economy.redpacket.err_already"
+            elif "creator cannot claim" in message:
+                key = "economy.redpacket.err_creator"
+            elif "expired" in message:
+                key = "economy.redpacket.err_expired"
+            elif "empty" in message or "not active" in message:
+                key = "economy.redpacket.err_empty"
+            else:
+                key = "economy.redpacket.err_invalid"
+            await interaction.followup.send(t(key), ephemeral=True)
+            return
+        except economy_db.EconomyRiskError as exc:
+            pkt = economy_db.get_redpacket(db.db_path, self.packet_id)
+            risk_guild = pkt.guild_id if pkt else 0
+            queue_economy_risk_log(
+                risk_guild, exc, actor=interaction.user, interaction=interaction,
+            )
+            await interaction.followup.send(build_flow_blacklist_notice(risk_guild), ephemeral=True)
+            return
+
+        currency = display_currency(result.packet.currency)
+        await interaction.followup.send(
+            t("economy.redpacket.claim_success", amount=i18n.fmt_num(result.amount, decimals=2), currency=currency),
+            ephemeral=True,
+        )
+        # 更新原紅包訊息上的剩餘份數/金額
+        try:
+            embed = build_redpacket_embed(result.packet)
+            view = build_redpacket_view(result.packet)
+            if interaction.message is not None:
+                await interaction.message.edit(embed=embed, view=view)
+        except discord.HTTPException:
+            pass
+        queue_economy_audit_log(
+            "redpacket_claim",
+            guild_id=result.packet.guild_id,
+            actor=interaction.user,
+            interaction=interaction,
+            currency=result.packet.currency,
+            amount=result.amount,
+            balance_before=result.balance_before,
+            balance_after=result.balance_after,
+            detail=f"Red packet #{self.packet_id} claimed; last={result.last_claim}",
+            color=0xE74C3C,
+        )
+
+
+bot.add_dynamic_items(RedPacketClaimButton)
+
+
 # ==================== Economy Cog ====================
 
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_key="cmd.economy.economy.root.name"), description=app_commands.locale_str("Economy system commands", i18n_key="cmd.economy.economy.root.desc")):
-    def __init__(self):
+    def __init__(self, bot: commands.Bot = None):
         super().__init__()
+        self.bot = bot
+
+    async def cog_load(self):
+        if self.bot is not None and self.bot.is_ready() and not self.redpacket_expiry_task.is_running():
+            self.redpacket_expiry_task.start()
+
+    async def cog_unload(self):
+        if self.redpacket_expiry_task.is_running():
+            self.redpacket_expiry_task.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self.redpacket_expiry_task.is_running():
+            self.redpacket_expiry_task.start()
+
+    @tasks.loop(minutes=1)
+    async def redpacket_expiry_task(self):
+        now = datetime.now(timezone.utc)
+        try:
+            expired = economy_db.list_expired_redpackets(db.db_path, now)
+        except Exception:
+            log("red packet expiry scan failed", module_name="Economy", level=logging.ERROR)
+            return
+        for packet in expired:
+            try:
+                result = economy_db.refund_redpacket(db.db_path, packet.packet_id, now)
+            except Exception:
+                log(f"red packet #{packet.packet_id} refund failed", module_name="Economy", level=logging.ERROR)
+                continue
+            if result is None:
+                continue
+            if packet.channel_id and packet.message_id:
+                try:
+                    channel = bot.get_channel(packet.channel_id) or await bot.fetch_channel(packet.channel_id)
+                    message = await channel.fetch_message(packet.message_id)
+                    await message.edit(embed=build_redpacket_embed(result.packet), view=build_redpacket_view(result.packet))
+                except Exception:
+                    pass
+            queue_economy_audit_log(
+                "redpacket_refund",
+                guild_id=packet.guild_id,
+                actor=None,
+                interaction=None,
+                currency=packet.currency,
+                amount=result.refunded,
+                balance_before=result.balance_before,
+                balance_after=result.balance_after,
+                detail=f"Red packet #{packet.packet_id} expired; refunded remaining to creator {packet.creator_id}",
+                color=0xE67E22,
+            )
+
+    @redpacket_expiry_task.before_loop
+    async def before_redpacket_expiry_task(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(name=app_commands.locale_str("balance", i18n_key="cmd.economy.economy.balance.name"), description=app_commands.locale_str("Check your balance", i18n_key="cmd.economy.economy.balance.desc"))
     @app_commands.describe(user=app_commands.locale_str("Check another user's balance", i18n_key="cmd.economy.economy.balance.param.user"))
@@ -1955,6 +2158,85 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
             )
         except Exception:
             pass
+
+    @app_commands.command(name=app_commands.locale_str("redpacket", i18n_key="cmd.economy.economy.redpacket.name"), description=app_commands.locale_str("Send a red packet that others can grab", i18n_key="cmd.economy.economy.redpacket.desc"))
+    @app_commands.describe(
+        amount=app_commands.locale_str("Total amount to put in the red packet", i18n_key="cmd.economy.economy.redpacket.param.amount"),
+        count=app_commands.locale_str("How many shares to split it into", i18n_key="cmd.economy.economy.redpacket.param.count"),
+        mode=app_commands.locale_str("Equal shares or lucky random amounts", i18n_key="cmd.economy.economy.redpacket.param.mode"),
+        scope=app_commands.locale_str("Which currency to use (default: this server's)", i18n_key="cmd.economy.economy.redpacket.param.scope"),
+        expires_minutes=app_commands.locale_str("Minutes before unclaimed money is refunded", i18n_key="cmd.economy.economy.redpacket.param.expires_minutes"),
+    )
+    @app_commands.choices(mode=[
+        app_commands.Choice(name=app_commands.locale_str("Equal shares", i18n_key="cmd.economy.economy.redpacket.choice.equal"), value="equal"),
+        app_commands.Choice(name=app_commands.locale_str("Lucky draw", i18n_key="cmd.economy.economy.redpacket.choice.lucky"), value="lucky"),
+    ])
+    @app_commands.choices(scope=[
+        app_commands.Choice(name=app_commands.locale_str("Auto (server or global)", i18n_key="cmd.economy.economy.redpacket.choice.auto"), value="auto"),
+        app_commands.Choice(name=app_commands.locale_str("Server currency", i18n_key="cmd.economy.economy.redpacket.choice.server"), value="server"),
+        app_commands.Choice(name=app_commands.locale_str("Global currency", i18n_key="cmd.economy.economy.redpacket.choice.global"), value="global"),
+    ])
+    async def redpacket(self, interaction: discord.Interaction, amount: float, count: int, mode: str = "equal", scope: str = "auto", expires_minutes: int = REDPACKET_DEFAULT_EXPIRY_MINUTES):
+        guild_id, currency_name = _redpacket_scope(interaction, scope)
+        if guild_id is None:
+            await interaction.response.send_message(t("common.err.guild_only"), ephemeral=True)
+            return
+        try:
+            amount = economy_db.money(amount)
+            count = economy_db.positive_item_quantity(count)
+        except economy_db.EconomyIntegrityError:
+            await interaction.response.send_message(t("economy.redpacket.err_bounds"), ephemeral=True)
+            return
+        if count * 0.01 > amount:
+            await interaction.response.send_message(t("economy.redpacket.err_too_small"), ephemeral=True)
+            return
+        try:
+            expires_minutes = int(expires_minutes)
+        except (TypeError, ValueError):
+            expires_minutes = REDPACKET_DEFAULT_EXPIRY_MINUTES
+        expires_minutes = max(REDPACKET_MIN_EXPIRY_MINUTES, min(REDPACKET_MAX_EXPIRY_MINUTES, expires_minutes))
+
+        await interaction.response.defer()
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(minutes=expires_minutes)
+        try:
+            result = economy_db.create_redpacket(
+                db.db_path, guild_id, interaction.user.id, amount, count,
+                currency_name, mode, now, expires_at,
+            )
+        except economy_db.EconomyInsufficientFunds:
+            available = get_balance(guild_id, interaction.user.id)
+            await interaction.followup.send(
+                t("economy.err.insufficient_balance", needed=i18n.fmt_num(amount, decimals=2), currency=display_currency(currency_name), available=i18n.fmt_num(available, decimals=2)),
+                ephemeral=True,
+            )
+            return
+        except economy_db.EconomyRiskError as exc:
+            queue_economy_risk_log(guild_id, exc, actor=interaction.user, interaction=interaction)
+            await interaction.followup.send(build_flow_blacklist_notice(guild_id), ephemeral=True)
+            return
+        except economy_db.EconomyIntegrityError:
+            await interaction.followup.send(t("economy.redpacket.err_bounds"), ephemeral=True)
+            return
+
+        embed = build_redpacket_embed(result.packet)
+        message = await interaction.followup.send(embed=embed, view=build_redpacket_view(result.packet))
+        try:
+            economy_db.set_redpacket_message(db.db_path, result.packet.packet_id, message.id, message.channel.id)
+        except Exception:
+            pass
+        queue_economy_audit_log(
+            "redpacket_create",
+            guild_id=guild_id,
+            actor=interaction.user,
+            interaction=interaction,
+            currency=currency_name,
+            amount=amount,
+            balance_before=result.balance_before,
+            balance_after=result.balance_after,
+            detail=f"Red packet #{result.packet.packet_id} created. mode={mode} count={count} expires={expires_at.isoformat()}",
+            color=0xE74C3C,
+        )
 
     @app_commands.command(name=app_commands.locale_str("exchange", i18n_key="cmd.economy.economy.exchange.name"), description=app_commands.locale_str("Exchange between server and global currency", i18n_key="cmd.economy.economy.exchange.desc"))
     @app_commands.guild_only()
@@ -2938,7 +3220,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-asyncio.run(bot.add_cog(Economy()))
+asyncio.run(bot.add_cog(Economy(bot)))
 
 
 # ==================== Economy Mod Cog ====================
