@@ -21,6 +21,7 @@ from discord import app_commands
 from discord.ext import commands
 import asyncio
 import uuid
+import secrets
 
 # ============= Settings alias =============
 # The canonical dict lives in globalenv so any module can register before GuildPanel loads.
@@ -371,17 +372,20 @@ _guild_cache: dict[str, list[dict]] = {}
 DISCORD_API = "https://discord.com/api/v10"
 OAUTH2_CLIENT_SECRET = config("client_secret", "")
 OAUTH2_REDIRECT_URI = config("website_url", "http://localhost:8080").rstrip("/") + "/panel/callback"
+# 從 Discord 等外部連結進入面板時要先經過 /panel/auth，由伺服器產生 OAuth2 state 後再跳轉
+PANEL_AUTH_URL = config("website_url", "http://localhost:8080").rstrip("/") + "/panel/auth"
 OAUTH2_SCOPES = "identify guilds"
 MANAGE_GUILD = 0x20
 
 
-def _get_oauth2_url():
+def _get_oauth2_url(state: str):
     params = urllib.parse.urlencode({
         "client_id": str(bot.user.id),
         "redirect_uri": OAUTH2_REDIRECT_URI,
         "response_type": "code",
         "scope": OAUTH2_SCOPES,
         "prompt": "none",
+        "state": state,
     })
     return f"{DISCORD_API}/oauth2/authorize?{params}"
 
@@ -479,13 +483,17 @@ def panel_login():
 
 @app.route("/panel/auth")
 def panel_auth():
-    return redirect(_get_oauth2_url())
+    # OAuth2 state：防止登入 CSRF（攻擊者把自己的 code 塞給受害者，讓受害者登入成攻擊者帳號）
+    state = secrets.token_urlsafe(32)
+    session["panel_oauth_state"] = state
+    return redirect(_get_oauth2_url(state))
 
 
 @app.route("/panel/callback")
 def panel_callback():
     code = request.args.get("code")
-    if not code:
+    expected_state = session.pop("panel_oauth_state", None)
+    if not code or not expected_state or not secrets.compare_digest(request.args.get("state", ""), expected_state):
         return redirect(url_for("panel_login"))
     try:
         token_data = _exchange_code(code)
@@ -1465,7 +1473,7 @@ class GuildPanel(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.command(name=app_commands.locale_str("panel", i18n_key="cmd.guildpanel.panel.name"), description=app_commands.locale_str("Open the server panel", i18n_key="cmd.guildpanel.panel.desc"))
     async def panel(self, interaction: discord.Interaction):
-        button = discord.ui.Button(label="打開面板", style=discord.ButtonStyle.link, url=_get_oauth2_url())
+        button = discord.ui.Button(label="打開面板", style=discord.ButtonStyle.link, url=PANEL_AUTH_URL)
         view = discord.ui.View()
         view.add_item(button)
         await interaction.response.send_message("請前往網站面板進行設定：", view=view, ephemeral=True)
