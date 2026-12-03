@@ -6,11 +6,9 @@ async def identify(self):
         'd': {
             'token': self.token,
             'properties': {
-                '$os': '',
-                '$browser': 'Discord iOS',
-                '$device': 'Discord iOS',
-                '$referrer': '',
-                '$referring_domain': ''
+                'os': 'android',
+                'browser': 'Discord VR',
+                'device': 'Discord VR',
             },
             'compress': True,
             'large_threshold': 250,
