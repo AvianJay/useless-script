@@ -158,6 +158,53 @@ class AIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("output_format", self.request.await_args.kwargs)
         self.assertNotIn("extra_body", self.request.await_args.kwargs)
 
+    async def test_seedream_requests_inline_image_bytes_and_defaults_to_2k(self):
+        model = "seedream-5.5-uncensored"
+        self.rates.return_value[model] = 100.0
+        for size_arg in ({}, {"size": "2k"}):
+            with self.subTest(size_arg=size_arg):
+                self.context.pop("pending_image_attachments", None)
+                result = await self.cog._tool_generate_image({
+                    "model": model, "prompt": "Draw a cat", **size_arg,
+                }, self.context)
+                self.assertEqual(result["size"], "2K")
+                self.assertEqual(result["delivered_count"], 1)
+                self.assertEqual(self.request.await_args.kwargs, {
+                    "model": model, "prompt": "Draw a cat", "n": 1, "size": "2K",
+                    "extra_body": {"response_format": "b64_json"},
+                })
+                self.assertEqual(self.context["pending_image_attachments"][0]["content"], self.png)
+        self.refund.assert_not_called()
+
+    async def test_2k_does_not_change_other_models_size_validation(self):
+        result = await self.cog._tool_generate_image({"prompt": "Draw a cat", "size": "2K"}, self.context)
+        self.assertIn("unsupported image size", result["error"])
+        self.request.assert_not_awaited()
+        self.charge.assert_not_called()
+
+    async def test_inline_base64_is_delivered_even_if_item_also_has_a_url(self):
+        self.response.data[0]["url"] = "https://images.example.test/generated.png"
+        result = await self.cog._tool_generate_image({"prompt": "Draw a cat"}, self.context)
+        self.assertEqual(result["delivered_count"], 1)
+        self.assertEqual(self.context["pending_image_attachments"][0]["content"], self.png)
+        self.refund.assert_not_called()
+
+    async def test_inline_image_data_url_is_delivered_as_an_attachment(self):
+        encoded = base64.b64encode(self.png).decode("ascii")
+        self.response.data = [{"url": f"data:image/png;base64,{encoded}"}]
+        result = await self.cog._tool_generate_image({"prompt": "Draw a cat"}, self.context)
+        self.assertEqual(result["delivered_count"], 1)
+        self.assertEqual(self.context["pending_image_attachments"][0]["content"], self.png)
+        self.refund.assert_not_called()
+
+    async def test_external_url_only_is_refunded_without_returning_url(self):
+        self.response.data = [{"url": "https://images.example.test/generated.png?signature=private"}]
+        result = await self.cog._tool_generate_image({"prompt": "Draw a cat"}, self.context)
+        self.assertIn("URL-only", result["error"])
+        self.assertNotIn("signature", result["error"])
+        self.assertFalse(self.context.get("pending_image_attachments"))
+        self.refund.assert_called_once_with(1, 250.0)
+
     def _enable_gif_models(self):
         self.rates.return_value.update({model: 250.0 for model in ai_provider.AI_GIF_IMAGE_MODELS})
         self.input_models.return_value = ["gpt-image-2", *ai_provider.AI_GIF_IMAGE_MODELS]

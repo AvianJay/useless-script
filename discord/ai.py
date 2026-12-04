@@ -2030,6 +2030,8 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
     VIDEO_TOOL_MAX_URLS = 4
     IMAGE_TOOL_MAX_PROMPT_CHARS = 900
     IMAGE_TOOL_DEFAULT_SIZE = "1024x1024"
+    IMAGE_TOOL_SEEDREAM_MODEL = "seedream-5.5-uncensored"
+    IMAGE_TOOL_SEEDREAM_SIZE = "2K"
     IMAGE_TOOL_ALLOWED_SIZES = {"auto", "1024x1024", "1536x1024", "1024x1536", "256x256", "512x512", "1792x1024", "1024x1792"}
     IMAGE_TOOL_ALLOWED_QUALITIES = {"auto", "low", "medium", "high", "standard", "hd"}
     IMAGE_TOOL_ALLOWED_OUTPUT_FORMATS = {"png", "jpeg", "webp", "gif"}
@@ -7840,7 +7842,11 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                             },
                             "size": {
                                 "type": "string",
-                                "description": "GIF: auto (default), or WIDTHxHEIGHT per frame with positive multiples of 16; model pixel limits still apply. Other formats default to 1024x1024.",
+                                "description": (
+                                    "GIF: auto (default), or WIDTHxHEIGHT per frame with positive multiples of 16. "
+                                    f"{self.IMAGE_TOOL_SEEDREAM_MODEL} defaults to {self.IMAGE_TOOL_SEEDREAM_SIZE}; "
+                                    "other still images default to 1024x1024. Model pixel limits still apply."
+                                ),
                             },
                             "quality": {"type": "string"},
                             "output_format": {
@@ -10505,15 +10511,22 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 "note": "Configure a GPT Image 2.6 model with ai-config image-model-rate before requesting GIF output.",
             }
 
-        size = str(args.get("size") or ("auto" if is_gif else self.IMAGE_TOOL_DEFAULT_SIZE)).strip()
+        is_seedream = model.rsplit("/", 1)[-1].lower() == self.IMAGE_TOOL_SEEDREAM_MODEL
+        default_size = self.IMAGE_TOOL_SEEDREAM_SIZE if is_seedream else self.IMAGE_TOOL_DEFAULT_SIZE
+        size = str(args.get("size") or ("auto" if is_gif else default_size)).strip()
+        allowed_sizes = self.IMAGE_TOOL_ALLOWED_SIZES
+        if is_seedream:
+            allowed_sizes = allowed_sizes | {self.IMAGE_TOOL_SEEDREAM_SIZE}
+            if size.upper() == self.IMAGE_TOOL_SEEDREAM_SIZE:
+                size = self.IMAGE_TOOL_SEEDREAM_SIZE
         if is_gif and size != "auto":
             dimensions = re.fullmatch(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})", size)
             if not dimensions or any(int(edge) % 16 for edge in dimensions.groups()):
                 return {"error": "GIF size must be auto or WIDTHxHEIGHT with positive dimensions divisible by 16"}
-        elif not is_gif and size not in self.IMAGE_TOOL_ALLOWED_SIZES:
+        elif not is_gif and size not in allowed_sizes:
             return {
                 "error": f"unsupported image size: {size}",
-                "available_sizes": sorted(self.IMAGE_TOOL_ALLOWED_SIZES),
+                "available_sizes": sorted(allowed_sizes),
             }
 
         quality = str(args.get("quality") or "").strip().lower()
@@ -10628,6 +10641,9 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 "n": image_count,
                 "size": size,
             }
+            if is_seedream:
+                # Seedream may return a URL by default, but Discord delivery needs attachment bytes.
+                request_kwargs["extra_body"] = {"response_format": "b64_json"}
             if quality:
                 request_kwargs["quality"] = quality
             if output_format:
@@ -10647,7 +10663,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
 
             elapsed = round(time.perf_counter() - start_time, 2)
             data = getattr(response, "data", None) or []
-            image_urls: list[str] = []
+            has_external_url = False
             attachments: list[dict] = []
             revised_prompts: list[str] = []
 
@@ -10656,12 +10672,14 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 if revised_prompt:
                     revised_prompts.append(str(revised_prompt))
 
-                url = self._image_response_item_value(item, "url")
-                if url:
-                    image_urls.append(str(url))
-                    continue
-
                 b64_json = self._image_response_item_value(item, "b64_json")
+                if not b64_json:
+                    url = str(self._image_response_item_value(item, "url") or "").strip()
+                    # A data URL already contains the image; never fetch arbitrary response URLs.
+                    if re.match(r"^data:image/(?:png|jpeg|webp|gif);base64,", url, flags=re.IGNORECASE):
+                        b64_json = url
+                    elif url:
+                        has_external_url = True
                 if b64_json:
                     image_bytes = self._decode_generated_image_b64(str(b64_json))
                     if len(image_bytes) > self.IMAGE_TOOL_MAX_B64_BYTES:
@@ -10681,7 +10699,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     )
 
             if not attachments:
-                if image_urls:
+                if has_external_url:
                     raise RuntimeError("image provider returned URL-only results; attachment data is required")
                 raise RuntimeError("image provider did not return any base64 image data")
 
