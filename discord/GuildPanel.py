@@ -1461,10 +1461,14 @@ def _register_all():
             {"display": "主題欄位名稱", "description": "表單中主題欄位的標題（最多 45 字）", "database_key": "ticket_modal_subject_label", "type": "string", "default": None, "default_i18n_key": "ticket.modal.subject"},
             {"display": "主題欄位提示文字", "description": "主題輸入框內的灰色提示文字（最多 100 字），留空不顯示", "database_key": "ticket_modal_subject_placeholder", "type": "string", "default": None},
             {"display": "主題欄位必填", "database_key": "ticket_modal_subject_required", "type": "boolean", "default": True},
+            {"display": "主題最少字數", "description": "主題欄位至少要輸入的字數，0 表示不限制；非必填時仍可留空，大於最多字數時以最多字數為準", "database_key": "ticket_modal_subject_min_length", "type": "number", "default": 0, "min": 0, "max": 1024},
+            {"display": "主題最多字數", "description": "主題欄位最多可輸入的字數（1–1024）", "database_key": "ticket_modal_subject_max_length", "type": "number", "default": 100, "min": 1, "max": 1024},
             {"display": "顯示描述欄位", "database_key": "ticket_modal_detail_enabled", "type": "boolean", "default": True},
             {"display": "描述欄位名稱", "description": "表單中描述欄位的標題（最多 45 字）", "database_key": "ticket_modal_detail_label", "type": "string", "default": None, "default_i18n_key": "ticket.modal.detail"},
             {"display": "描述欄位提示文字", "description": "描述輸入框內的灰色提示文字（最多 100 字），留空不顯示", "database_key": "ticket_modal_detail_placeholder", "type": "string", "default": None},
             {"display": "描述欄位必填", "database_key": "ticket_modal_detail_required", "type": "boolean", "default": False},
+            {"display": "描述最少字數", "description": "描述欄位至少要輸入的字數，0 表示不限制；非必填時仍可留空，大於最多字數時以最多字數為準", "database_key": "ticket_modal_detail_min_length", "type": "number", "default": 0, "min": 0, "max": 4000},
+            {"display": "描述最多字數", "description": "描述欄位最多可輸入的字數（1–4000）", "database_key": "ticket_modal_detail_max_length", "type": "number", "default": 1000, "min": 1, "max": 4000},
         ], description="私人客服票口：開票、認領、關閉與 HTML 逐字稿", icon="🎫")
 
 

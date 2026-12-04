@@ -320,6 +320,14 @@
             "desc": "フォーム内の説明欄のラベル（最大 45 文字）",
             "display": "説明欄のラベル"
         },
+        "ticket_modal_detail_max_length": {
+            "desc": "説明欄に入力できる最大文字数（1〜4000）",
+            "display": "説明の最大文字数"
+        },
+        "ticket_modal_detail_min_length": {
+            "desc": "説明欄に入力が必要な最小文字数。0 で制限なし。必須でない場合は空欄のまま送信でき、最大文字数を超える値は最大文字数に合わせます",
+            "display": "説明の最小文字数"
+        },
         "ticket_modal_detail_placeholder": {
             "desc": "説明欄が空のときに表示されるヒント（最大 100 文字）。空欄で非表示",
             "display": "説明欄のプレースホルダー"
@@ -334,6 +342,14 @@
         "ticket_modal_subject_label": {
             "desc": "フォーム内の件名欄のラベル（最大 45 文字）",
             "display": "件名欄のラベル"
+        },
+        "ticket_modal_subject_max_length": {
+            "desc": "件名欄に入力できる最大文字数（1〜1024）",
+            "display": "件名の最大文字数"
+        },
+        "ticket_modal_subject_min_length": {
+            "desc": "件名欄に入力が必要な最小文字数。0 で制限なし。必須でない場合は空欄のまま送信でき、最大文字数を超える値は最大文字数に合わせます",
+            "display": "件名の最小文字数"
         },
         "ticket_modal_subject_placeholder": {
             "desc": "件名欄が空のときに表示されるヒント（最大 100 文字）。空欄で非表示",

@@ -320,6 +320,14 @@
             "desc": "Label of the description field in the form (max 45 characters)",
             "display": "Description field label"
         },
+        "ticket_modal_detail_max_length": {
+            "desc": "Maximum number of characters for the description (1–4000)",
+            "display": "Description maximum length"
+        },
+        "ticket_modal_detail_min_length": {
+            "desc": "Minimum number of characters for the description; 0 for no minimum. An optional field can still be left empty; values above the maximum are capped to it",
+            "display": "Description minimum length"
+        },
         "ticket_modal_detail_placeholder": {
             "desc": "Hint text shown inside the empty description box (max 100 characters); leave empty for none",
             "display": "Description field placeholder"
@@ -334,6 +342,14 @@
         "ticket_modal_subject_label": {
             "desc": "Label of the subject field in the form (max 45 characters)",
             "display": "Subject field label"
+        },
+        "ticket_modal_subject_max_length": {
+            "desc": "Maximum number of characters for the subject (1–1024)",
+            "display": "Subject maximum length"
+        },
+        "ticket_modal_subject_min_length": {
+            "desc": "Minimum number of characters for the subject; 0 for no minimum. An optional field can still be left empty; values above the maximum are capped to it",
+            "display": "Subject minimum length"
         },
         "ticket_modal_subject_placeholder": {
             "desc": "Hint text shown inside the empty subject box (max 100 characters); leave empty for none",

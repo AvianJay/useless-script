@@ -124,6 +124,53 @@ class TicketOpenModalConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(modal.subject.label), Ticket.MODAL_LABEL_MAX)
         self.assertEqual(len(modal.subject.placeholder), Ticket.MODAL_PLACEHOLDER_MAX)
 
+    async def test_default_length_limits(self):
+        with patch.object(Ticket, "get_server_config", side_effect=_config_getter({})):
+            modal = Ticket.TicketOpenModal(1)
+
+        self.assertIsNone(modal.subject.min_length)
+        self.assertEqual(modal.subject.max_length, 100)
+        self.assertIsNone(modal.detail.min_length)
+        self.assertEqual(modal.detail.max_length, 1000)
+
+    async def test_custom_length_limits(self):
+        values = {
+            "ticket_modal_subject_min_length": 3,
+            "ticket_modal_subject_max_length": 32,
+            "ticket_modal_detail_min_length": "50",
+            "ticket_modal_detail_max_length": "4000",
+        }
+        with patch.object(Ticket, "get_server_config", side_effect=_config_getter(values)):
+            modal = Ticket.TicketOpenModal(1)
+
+        self.assertEqual(modal.subject.min_length, 3)
+        self.assertEqual(modal.subject.max_length, 32)
+        self.assertEqual(modal.detail.min_length, 50)
+        self.assertEqual(modal.detail.max_length, 4000)
+
+    async def test_length_limits_are_clamped(self):
+        values = {
+            # 最少字數大於最多字數 → 以最多字數為準
+            "ticket_modal_subject_min_length": 500,
+            "ticket_modal_subject_max_length": 20,
+            # 超出 Discord / embed 上限與負數
+            "ticket_modal_detail_min_length": -5,
+            "ticket_modal_detail_max_length": 99999,
+        }
+        with patch.object(Ticket, "get_server_config", side_effect=_config_getter(values)):
+            modal = Ticket.TicketOpenModal(1)
+
+        self.assertEqual(modal.subject.min_length, 20)
+        self.assertEqual(modal.subject.max_length, 20)
+        self.assertIsNone(modal.detail.min_length)
+        self.assertEqual(modal.detail.max_length, Ticket.DETAIL_LENGTH_CEILING)
+
+        values = {"ticket_modal_subject_max_length": 5000, "ticket_modal_detail_max_length": "abc"}
+        with patch.object(Ticket, "get_server_config", side_effect=_config_getter(values)):
+            form = Ticket.get_modal_config(1)
+        self.assertEqual(form["subject_max_length"], Ticket.SUBJECT_LENGTH_CEILING)
+        self.assertEqual(form["detail_max_length"], Ticket.DETAIL_MAX_LENGTH_DEFAULT)
+
     async def test_detail_field_can_be_hidden(self):
         values = {"ticket_modal_detail_enabled": False}
         with patch.object(Ticket, "get_server_config", side_effect=_config_getter(values)):
@@ -305,6 +352,34 @@ class TicketThreadModeTests(unittest.IsolatedAsyncioTestCase):
             await Ticket.create_ticket(guild, SimpleNamespace(id=2, name="a", mention="<@2>"), "", "")
 
         self.assertEqual(thread.send.await_count, 1)
+
+    async def test_long_detail_is_split_across_embed_fields(self):
+        parent, me = _fake_parent()
+        guild = self._guild(parent, me)
+        thread = _fake_thread(guild)
+        parent.create_thread = AsyncMock(return_value=thread)
+        config = {"ticket_mode": "thread", "ticket_thread_channel": parent.id, "ticket_thread_mention_staff": False}
+        detail = "a" * 1024 + "b" * 1024 + "c" * 500
+        with (
+            patch.object(Ticket, "get_server_config", side_effect=_config_getter(config)),
+            patch.object(Ticket, "set_server_config"),
+            patch.object(Ticket, "get_server_config_i18n", return_value="Hi {subject}"),
+            patch.object(Ticket, "get_active_tickets", return_value=[]),
+            patch.object(Ticket, "save_active_tickets"),
+            patch.object(Ticket, "log"),
+            patch.object(i18n, "resolve_locale", return_value="en"),
+        ):
+            await Ticket.create_ticket(guild, SimpleNamespace(id=2, name="a", mention="<@2>"), "s" * 3000, detail)
+
+        kwargs = thread.send.await_args_list[0].kwargs
+        self.assertLessEqual(len(kwargs["content"]), 2000)
+        fields = kwargs["embed"].fields
+        detail_fields = [f for f in fields if f.inline is False]
+        self.assertEqual([f.value for f in detail_fields], ["a" * 1024, "b" * 1024, "c" * 500])
+        self.assertEqual(detail_fields[0].name, "Description")
+        self.assertTrue(all(f.name == "\N{ZERO WIDTH SPACE}" for f in detail_fields[1:]))
+        subject_field = next(f for f in fields if f.name == "Subject")
+        self.assertEqual(len(subject_field.value), Ticket.EMBED_FIELD_VALUE_MAX)
 
     async def test_thread_is_removed_when_opener_cannot_be_added(self):
         parent, me = _fake_parent()

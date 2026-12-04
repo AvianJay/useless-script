@@ -27,6 +27,12 @@ MAX_TICKET_TYPES = 10
 MODAL_TITLE_MAX = 45
 MODAL_LABEL_MAX = 45
 MODAL_PLACEHOLDER_MAX = 100
+# 表單欄位字數：Discord TextInput 上限 4000；主題會整段放進 embed 欄位，受欄位值 1024 字限制
+EMBED_FIELD_VALUE_MAX = 1024
+SUBJECT_LENGTH_CEILING = EMBED_FIELD_VALUE_MAX
+DETAIL_LENGTH_CEILING = 4000
+SUBJECT_MAX_LENGTH_DEFAULT = 100
+DETAIL_MAX_LENGTH_DEFAULT = 1000
 TICKET_MODES = ("channel", "thread")
 THREAD_AUTO_ARCHIVE_MINUTES = 10080  # Discord 允許的最長值（7 天）
 
@@ -145,21 +151,41 @@ def is_modal_enabled(guild_id: int) -> bool:
     return bool(get_server_config(guild_id, "ticket_modal_enabled", True))
 
 
+def _config_int(guild_id: int, key: str, default: int) -> int:
+    value = get_server_config(guild_id, key, default)
+    try:
+        return default if value is None or value == "" else int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def get_modal_config(guild_id: int) -> dict:
     """開票表單設定；文字欄位空字串代表使用預設（由呼叫端以語言檔補上）。"""
     def text(key: str, limit: int) -> str:
         return str(get_server_config(guild_id, key, "") or "").strip()[:limit]
 
+    def length_range(field: str, default_max: int, ceiling: int) -> tuple[int, int]:
+        # 面板不會擋 min > max，這裡夾住，否則 Discord 會拒絕整個表單
+        max_length = max(1, min(ceiling, _config_int(guild_id, f"ticket_modal_{field}_max_length", default_max)))
+        min_length = max(0, min(max_length, _config_int(guild_id, f"ticket_modal_{field}_min_length", 0)))
+        return min_length, max_length
+
+    subject_min, subject_max = length_range("subject", SUBJECT_MAX_LENGTH_DEFAULT, SUBJECT_LENGTH_CEILING)
+    detail_min, detail_max = length_range("detail", DETAIL_MAX_LENGTH_DEFAULT, DETAIL_LENGTH_CEILING)
     return {
         # title 在套用 {type} 後才截斷
         "title": str(get_server_config(guild_id, "ticket_modal_title", "") or "").strip(),
         "subject_label": text("ticket_modal_subject_label", MODAL_LABEL_MAX),
         "subject_placeholder": text("ticket_modal_subject_placeholder", MODAL_PLACEHOLDER_MAX),
         "subject_required": bool(get_server_config(guild_id, "ticket_modal_subject_required", True)),
+        "subject_min_length": subject_min,
+        "subject_max_length": subject_max,
         "detail_enabled": bool(get_server_config(guild_id, "ticket_modal_detail_enabled", True)),
         "detail_label": text("ticket_modal_detail_label", MODAL_LABEL_MAX),
         "detail_placeholder": text("ticket_modal_detail_placeholder", MODAL_PLACEHOLDER_MAX),
         "detail_required": bool(get_server_config(guild_id, "ticket_modal_detail_required", False)),
+        "detail_min_length": detail_min,
+        "detail_max_length": detail_max,
     }
 
 
@@ -441,13 +467,19 @@ async def create_ticket(guild: discord.Guild, opener: discord.Member,
     embed.add_field(name=t("ticket.field.opener", locale=guild_loc), value=opener.mention, inline=True)
     if ticket_type:
         embed.add_field(name=t("ticket.field.type", locale=guild_loc), value=ticket_type.get("label", "?"), inline=True)
-    embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=display_subject, inline=True)
-    if detail:
-        embed.add_field(name=t("ticket.field.detail", locale=guild_loc), value=detail[:1024], inline=False)
+    embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=display_subject[:EMBED_FIELD_VALUE_MAX], inline=True)
+    # 描述上限可調到 4000 字，超過單一欄位上限時拆成多個欄位，後續欄位不重複標題
+    detail = detail[:DETAIL_LENGTH_CEILING]
+    for start in range(0, len(detail), EMBED_FIELD_VALUE_MAX):
+        embed.add_field(
+            name=t("ticket.field.detail", locale=guild_loc) if start == 0 else "\N{ZERO WIDTH SPACE}",
+            value=detail[start:start + EMBED_FIELD_VALUE_MAX], inline=False,
+        )
     embed.add_field(name=t("ticket.field.opened_at", locale=guild_loc), value=discord.utils.format_dt(discord.utils.utcnow(), "f"), inline=True)
 
     welcome = effective_welcome(guild_id, ticket_type)
-    welcome = welcome.replace("{user}", opener.mention).replace("{subject}", display_subject)
+    # 主題字數可調高，套進自訂歡迎訊息後可能超過訊息 2000 字上限
+    welcome = welcome.replace("{user}", opener.mention).replace("{subject}", display_subject)[:2000]
 
     message = None
     try:
@@ -553,7 +585,7 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
             embed.add_field(name=t("ticket.field.claimer", locale=guild_loc), value=f"<@{claimed_by}>" if claimed_by else t("ticket.msg.unclaimed", locale=guild_loc), inline=True)
             embed.add_field(name=t("ticket.field.closer", locale=guild_loc), value=closer.mention, inline=True)
             if entry.get("subject"):
-                embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=entry["subject"], inline=True)
+                embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=entry["subject"][:EMBED_FIELD_VALUE_MAX], inline=True)
             embed.add_field(name=t("ticket.field.message_count", locale=guild_loc), value=str(message_count), inline=True)
             if reason:
                 embed.add_field(name=t("ticket.field.close_reason", locale=guild_loc), value=reason[:1024], inline=False)
@@ -746,7 +778,9 @@ class TicketOpenModal(i18n.I18nModal, title=i18n.K("ticket.modal.open_title")):
         self.subject = discord.ui.TextInput(
             label=form["subject_label"] or t("ticket.modal.subject"),
             placeholder=form["subject_placeholder"] or None,
-            required=form["subject_required"], max_length=100,
+            required=form["subject_required"],
+            min_length=form["subject_min_length"] or None,
+            max_length=form["subject_max_length"],
         )
         self.add_item(self.subject)
         self.detail = None
@@ -755,7 +789,9 @@ class TicketOpenModal(i18n.I18nModal, title=i18n.K("ticket.modal.open_title")):
                 label=form["detail_label"] or t("ticket.modal.detail"),
                 style=discord.TextStyle.paragraph,
                 placeholder=form["detail_placeholder"] or None,
-                required=form["detail_required"], max_length=1000,
+                required=form["detail_required"],
+                min_length=form["detail_min_length"] or None,
+                max_length=form["detail_max_length"],
             )
             self.add_item(self.detail)
 
