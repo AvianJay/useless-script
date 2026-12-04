@@ -73,7 +73,10 @@
         "panel_refreshed": "面板已更新。",
         "panel_republish_hint": "請用 /ticket panel 重新發布面板。",
         "no_types": "尚未建立任何票口類別，面板會顯示單一預設按鈕。用 /ticket types add 新增。",
-        "opener_left": "⚠️ 開票者已離開伺服器。"
+        "opener_left": "⚠️ 開票者已離開伺服器。",
+        "close_confirm_thread_archive": "確定要關閉此票口嗎？關閉後討論串將被封存並鎖定，逐字稿會保存到紀錄頻道。",
+        "close_confirm_thread_delete": "確定要關閉此票口嗎？關閉後討論串將被刪除，逐字稿會保存到紀錄頻道。",
+        "thread_closed": "🔒 {user} 已關閉此票口，討論串已封存。"
     },
     "err": {
         "disabled": "票口系統目前未啟用。",
@@ -105,6 +108,14 @@
         "cannot_remove_opener": "無法移除開票者。",
         "type_limit": "最多只能建立 {limit} 個票口類別。",
         "type_not_found": "找不到該票口類別。",
-        "transcript_unavailable": "暫時無法讀取逐字稿，請稍後再試。"
+        "transcript_unavailable": "暫時無法讀取逐字稿，請稍後再試。",
+        "no_thread_channel": "管理員尚未設定票口討論串所在的頻道，或該頻道已不存在。",
+        "bot_thread_perms": "機器人在 {channel} 缺少「建立私人討論串」、「在討論串中傳送訊息」、「管理討論串」或「嵌入連結」權限，請通知管理員調整。",
+        "member_thread_perms": "你在 {channel} 沒有查看頻道或在討論串中發言的權限，無法開啟票口，請通知管理員調整。",
+        "thread_create_failed": "建立票口討論串時發生錯誤，請稍後再試。",
+        "thread_close_no_permission": "⚠️ 機器人缺少「管理討論串」權限，無法關閉此討論串，請手動封存或刪除。",
+        "saved_but_thread_not_closed": "逐字稿已保存，但機器人無法封存或刪除此討論串，請手動處理。",
+        "member_cannot_view_parent": "{member} 看不到 {channel}，加入後也無法查看此討論串，請先調整頻道權限。",
+        "bot_thread_members": "機器人無法修改此討論串的成員，請確認機器人擁有「管理討論串」權限。"
     }
 }

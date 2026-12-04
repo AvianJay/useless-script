@@ -296,7 +296,7 @@
             "display": "黑名單身分組"
         },
         "ticket_category": {
-            "desc": "新票口頻道會建立在此分類下",
+            "desc": "頻道模式下，新票口頻道會建立在此分類下",
             "display": "票口分類"
         },
         "ticket_enabled": {
@@ -346,6 +346,14 @@
             "desc": "開票表單的視窗標題（最多 45 字），可用 {type} 佔位符代表開票類別名稱",
             "display": "表單標題"
         },
+        "ticket_mode": {
+            "desc": "獨立頻道：每張票口建立一個新頻道；私人討論串：在指定頻道下開私人討論串，不佔頻道數量",
+            "display": "票口模式",
+            "option": {
+                "channel": "獨立頻道",
+                "thread": "私人討論串"
+            }
+        },
         "ticket_name_template": {
             "desc": "可用 {number}、{user} 佔位符",
             "display": "頻道名稱範本"
@@ -373,6 +381,18 @@
         "ticket_staff_roles": {
             "desc": "可查看、認領與關閉票口的身分組",
             "display": "客服身分組"
+        },
+        "ticket_thread_archive_on_close": {
+            "desc": "討論串模式關閉票口時封存並鎖定討論串（保留紀錄）；關閉此選項則直接刪除討論串",
+            "display": "關閉時封存討論串"
+        },
+        "ticket_thread_channel": {
+            "desc": "討論串模式下私人討論串會開在此頻道，留空則使用面板頻道；開票者與客服都需要能查看此頻道並在討論串中發言",
+            "display": "討論串所在頻道"
+        },
+        "ticket_thread_mention_staff": {
+            "desc": "開票時在討論串中提及客服身分組，把客服成員加入私人討論串（成員過多的身分組 Discord 不會自動加入；擁有「管理討論串」權限者不需提及即可看到）",
+            "display": "討論串模式提及客服"
         },
         "ticket_welcome_message": {
             "default": "{user} 你好，感謝開啟票口！請詳細描述你的問題。",

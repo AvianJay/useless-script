@@ -27,6 +27,8 @@ MAX_TICKET_TYPES = 10
 MODAL_TITLE_MAX = 45
 MODAL_LABEL_MAX = 45
 MODAL_PLACEHOLDER_MAX = 100
+TICKET_MODES = ("channel", "thread")
+THREAD_AUTO_ARCHIVE_MINUTES = 10080  # Discord 允許的最長值（7 天）
 
 BUTTON_STYLES = {
     "primary": discord.ButtonStyle.primary,
@@ -202,22 +204,65 @@ def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
     return any(role.id in blacklist_ids for role in member.roles)
 
 
+def get_ticket_mode(guild_id: int) -> str:
+    """channel：每張票口一個新頻道；thread：在指定頻道下開私人討論串。"""
+    mode = str(get_server_config(guild_id, "ticket_mode", "channel") or "channel")
+    return mode if mode in TICKET_MODES else "channel"
+
+
+def get_thread_parent(guild: discord.Guild) -> discord.TextChannel | None:
+    """討論串模式的父頻道；未設定時沿用面板頻道。"""
+    channel_id = (get_server_config(guild.id, "ticket_thread_channel", None)
+                  or get_server_config(guild.id, "ticket_panel_channel", None))
+    try:
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+    except (TypeError, ValueError):
+        return None
+    return channel if isinstance(channel, discord.TextChannel) else None
+
+
+def archive_threads_on_close(guild_id: int) -> bool:
+    return bool(get_server_config(guild_id, "ticket_thread_archive_on_close", True))
+
+
+def ticket_exists(guild: discord.Guild, entry: dict) -> bool:
+    channel_id = int(entry.get("channel_id", 0) or 0)
+    if guild.get_channel_or_thread(channel_id):
+        return True
+    # 封存的討論串不在快取中；父頻道還在就視為存在，
+    # 真正被刪除的由 on_raw_thread_delete / 啟動時的 API 檢查清掉
+    if entry.get("kind") == "thread":
+        return guild.get_channel(int(entry.get("parent_id", 0) or 0)) is not None
+    return False
+
+
 def count_open_tickets(guild: discord.Guild, user_id: int) -> tuple[int, list[int]]:
     """Count tickets owned by user whose channel still exists. Returns (count, channel_ids)."""
     channel_ids = [
         int(entry["channel_id"])
         for entry in get_active_tickets(guild.id)
-        if int(entry.get("owner_id", 0)) == user_id and guild.get_channel(int(entry.get("channel_id", 0)))
+        if int(entry.get("owner_id", 0)) == user_id and ticket_exists(guild, entry)
     ]
     return len(channel_ids), channel_ids
 
 
-def precheck_open(guild: discord.Guild, member: discord.Member, ticket_type: dict | None = None) -> str | None:
-    """Return an error message if the user cannot open a ticket, else None."""
-    if not get_server_config(guild.id, "ticket_enabled", False):
-        return t("ticket.err.disabled")
-    if is_blacklisted(member, guild.id):
-        return t("ticket.err.blacklisted")
+def _precheck_thread_parent(guild: discord.Guild, member: discord.Member) -> str | None:
+    parent = get_thread_parent(guild)
+    if parent is None:
+        return t("ticket.err.no_thread_channel")
+    bot_perms = parent.permissions_for(guild.me)
+    if not (bot_perms.view_channel and bot_perms.create_private_threads
+            and bot_perms.send_messages_in_threads and bot_perms.manage_threads
+            and bot_perms.embed_links):
+        return t("ticket.err.bot_thread_perms", channel=parent.mention)
+    # 私人討論串的可見性與發言權都繼承自父頻道
+    member_perms = parent.permissions_for(member)
+    if not (member_perms.view_channel and member_perms.send_messages_in_threads):
+        return t("ticket.err.member_thread_perms", channel=parent.mention)
+    return None
+
+
+def _precheck_category(guild: discord.Guild, ticket_type: dict | None) -> str | None:
     category_id = effective_category_id(guild.id, ticket_type)
     if not category_id:
         return t("ticket.err.no_category")
@@ -229,6 +274,21 @@ def precheck_open(guild: discord.Guild, member: discord.Member, ticket_type: dic
         return t("ticket.err.bot_category_perms")
     if len(category.channels) >= 50:
         return t("ticket.err.category_full")
+    return None
+
+
+def precheck_open(guild: discord.Guild, member: discord.Member, ticket_type: dict | None = None) -> str | None:
+    """Return an error message if the user cannot open a ticket, else None."""
+    if not get_server_config(guild.id, "ticket_enabled", False):
+        return t("ticket.err.disabled")
+    if is_blacklisted(member, guild.id):
+        return t("ticket.err.blacklisted")
+    if get_ticket_mode(guild.id) == "thread":
+        error = _precheck_thread_parent(guild, member)
+    else:
+        error = _precheck_category(guild, ticket_type)
+    if error:
+        return error
     limit = get_max_per_user(guild.id)
     count, channel_ids = count_open_tickets(guild, member.id)
     if count >= limit:
@@ -247,20 +307,18 @@ def sanitize_channel_name(name: str, number: int) -> str:
     return name[:100]
 
 
+def sanitize_thread_name(name: str, number: int) -> str:
+    # 討論串名稱沒有頻道的字元限制，只需去掉換行並限制長度
+    name = re.sub(r"\s+", " ", name).strip()
+    return (name or f"ticket-{number}")[:100]
+
+
 # ============= Ticket creation =============
 
-async def create_ticket(guild: discord.Guild, opener: discord.Member,
-                        subject: str, detail: str,
-                        ticket_type: dict | None = None) -> discord.TextChannel:
-    """Create a ticket channel. Raises TicketError with a user-facing message on failure."""
+async def _create_ticket_channel(guild: discord.Guild, category: discord.CategoryChannel,
+                                 opener: discord.Member, ticket_type: dict | None,
+                                 number: int, name: str, topic: str) -> discord.TextChannel:
     guild_id = guild.id
-    category = guild.get_channel(effective_category_id(guild_id, ticket_type) or 0)
-    if not isinstance(category, discord.CategoryChannel):
-        raise TicketError(t("ticket.err.category_gone"))
-
-    number = int(get_server_config(guild_id, COUNTER_KEY, 0) or 0) + 1
-    set_server_config(guild_id, COUNTER_KEY, number)
-
     member_perms = discord.PermissionOverwrite(
         view_channel=True, send_messages=True, read_message_history=True,
         attach_files=True, embed_links=True,
@@ -286,20 +344,9 @@ async def create_ticket(guild: discord.Guild, opener: discord.Member,
         if role:
             overwrites[role] = staff_perms
 
-    template = str(get_server_config(guild_id, "ticket_name_template", "ticket-{number}") or "ticket-{number}")
-    channel_name = sanitize_channel_name(
-        template.replace("{number}", str(number)).replace("{user}", opener.name),
-        number,
-    )
-    guild_loc = i18n.resolve_locale(guild_id=guild_id)
-    # 表單關閉或主題非必填時 subject 可能為空
-    display_subject = subject or t("ticket.msg.no_subject", locale=guild_loc)
-    # topic 開頭是機器格式（resolve_ticket 解析用），其後才是顯示文字
-    topic = f"[t:{number}:{opener.id}] " + t("ticket.topic.display", locale=guild_loc, number=number, subject=display_subject[:60])
-
     try:
-        channel = await guild.create_text_channel(
-            name=channel_name,
+        return await guild.create_text_channel(
+            name=sanitize_channel_name(name, number),
             category=category,
             overwrites=overwrites,
             topic=topic,
@@ -310,6 +357,85 @@ async def create_ticket(guild: discord.Guild, opener: discord.Member,
     except discord.HTTPException as e:
         log(f"Failed to create ticket channel: {e}", module_name="Ticket", level=logging.ERROR)
         raise TicketError(t("ticket.err.create_failed"))
+
+
+async def _create_ticket_thread(parent: discord.TextChannel, opener: discord.Member,
+                                number: int, name: str) -> discord.Thread:
+    try:
+        # invitable=False：只有擁有「管理討論串」的人能再拉人進來
+        thread = await parent.create_thread(
+            name=sanitize_thread_name(name, number),
+            type=discord.ChannelType.private_thread,
+            invitable=False,
+            auto_archive_duration=THREAD_AUTO_ARCHIVE_MINUTES,
+            reason=f"Ticket #{number} - {opener}",
+        )
+    except discord.Forbidden:
+        raise TicketError(t("ticket.err.bot_thread_perms", channel=parent.mention))
+    except discord.HTTPException as e:
+        log(f"Failed to create ticket thread: {e}", module_name="Ticket", level=logging.ERROR)
+        raise TicketError(t("ticket.err.thread_create_failed"))
+
+    try:
+        await thread.add_user(opener)
+    except discord.HTTPException as e:
+        # 開票者進不去的票口沒有意義，直接收掉
+        log(f"Failed to add opener to ticket thread: {e}", module_name="Ticket", level=logging.ERROR)
+        try:
+            await thread.delete(reason=f"Ticket #{number} - opener could not be added")
+        except discord.HTTPException:
+            pass
+        raise TicketError(t("ticket.err.thread_create_failed"))
+    return thread
+
+
+async def _mention_thread_staff(thread: discord.Thread, role_ids: list[int]):
+    """在私人討論串提及客服身分組，Discord 會把（人數不多的）身分組成員加進討論串。"""
+    if not get_server_config(thread.guild.id, "ticket_thread_mention_staff", True):
+        return
+    roles = [role for role in (thread.guild.get_role(role_id) for role_id in role_ids) if role]
+    if not roles:
+        return
+    try:
+        await thread.send(
+            " ".join(role.mention for role in roles)[:2000],
+            allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=roles),
+        )
+    except discord.HTTPException as e:
+        log(f"Failed to mention staff roles in ticket thread: {e}", module_name="Ticket", level=logging.WARNING)
+
+
+async def create_ticket(guild: discord.Guild, opener: discord.Member,
+                        subject: str, detail: str,
+                        ticket_type: dict | None = None) -> discord.TextChannel | discord.Thread:
+    """Create a ticket channel or private thread. Raises TicketError with a user-facing message on failure."""
+    guild_id = guild.id
+    thread_mode = get_ticket_mode(guild_id) == "thread"
+    parent = category = None
+    if thread_mode:
+        parent = get_thread_parent(guild)
+        if parent is None:
+            raise TicketError(t("ticket.err.no_thread_channel"))
+    else:
+        category = guild.get_channel(effective_category_id(guild_id, ticket_type) or 0)
+        if not isinstance(category, discord.CategoryChannel):
+            raise TicketError(t("ticket.err.category_gone"))
+
+    number = int(get_server_config(guild_id, COUNTER_KEY, 0) or 0) + 1
+    set_server_config(guild_id, COUNTER_KEY, number)
+
+    template = str(get_server_config(guild_id, "ticket_name_template", "ticket-{number}") or "ticket-{number}")
+    name = template.replace("{number}", str(number)).replace("{user}", opener.name)
+    guild_loc = i18n.resolve_locale(guild_id=guild_id)
+    # 表單關閉或主題非必填時 subject 可能為空
+    display_subject = subject or t("ticket.msg.no_subject", locale=guild_loc)
+
+    if thread_mode:
+        channel = await _create_ticket_thread(parent, opener, number, name)
+    else:
+        # topic 開頭是機器格式（resolve_ticket 解析用），其後才是顯示文字
+        topic = f"[t:{number}:{opener.id}] " + t("ticket.topic.display", locale=guild_loc, number=number, subject=display_subject[:60])
+        channel = await _create_ticket_channel(guild, category, opener, ticket_type, number, name, topic)
 
     embed = discord.Embed(title=t("ticket.embed.title", locale=guild_loc, number=number), color=discord.Color.blurple())
     embed.add_field(name=t("ticket.field.opener", locale=guild_loc), value=opener.mention, inline=True)
@@ -331,8 +457,10 @@ async def create_ticket(guild: discord.Guild, opener: discord.Member,
     except discord.HTTPException as e:
         log(f"Failed to send ticket opening message: {e}", module_name="Ticket", level=logging.ERROR)
 
-    tickets = get_active_tickets(guild_id)
-    tickets.append({
+    if thread_mode:
+        await _mention_thread_staff(channel, effective_staff_role_ids(guild_id, ticket_type))
+
+    entry = {
         "channel_id": channel.id,
         "owner_id": opener.id,
         "claimed_by": None,
@@ -341,7 +469,12 @@ async def create_ticket(guild: discord.Guild, opener: discord.Member,
         "number": number,
         "message_id": message.id if message else None,
         "type_id": ticket_type.get("id") if ticket_type else None,
-    })
+    }
+    if thread_mode:
+        entry["kind"] = "thread"
+        entry["parent_id"] = parent.id
+    tickets = get_active_tickets(guild_id)
+    tickets.append(entry)
     save_active_tickets(guild_id, tickets)
     log(f"Ticket #{number} created (Guild: {guild_id}, User: {opener.id})", module_name="Ticket")
     return channel
@@ -353,7 +486,7 @@ class TicketError(Exception):
 
 # ============= Ticket closing =============
 
-async def build_transcript_file(channel: discord.TextChannel, entry: dict) -> tuple[discord.File | None, int]:
+async def build_transcript_file(channel: discord.TextChannel | discord.Thread, entry: dict) -> tuple[discord.File | None, int]:
     """Export channel history. Returns (file, message_count). File may be a .txt fallback."""
     messages = [m async for m in channel.history(limit=TRANSCRIPT_MESSAGE_LIMIT)]
     count = len(messages)
@@ -383,7 +516,7 @@ async def build_transcript_file(channel: discord.TextChannel, entry: dict) -> tu
     return discord.File(io.BytesIO(text.encode("utf-8")), filename=f"ticket-{number}.txt"), count
 
 
-async def close_ticket(channel: discord.TextChannel, closer: discord.Member, reason: str = None) -> str | None:
+async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: discord.Member, reason: str = None) -> str | None:
     """Close a ticket channel. Returns an error message, or None on success."""
     guild = channel.guild
     entry = resolve_ticket(guild.id, channel)
@@ -455,6 +588,12 @@ async def close_ticket(channel: discord.TextChannel, closer: discord.Member, rea
         tickets = [t for t in get_active_tickets(guild.id) if int(t.get("channel_id", 0)) != channel.id]
         save_active_tickets(guild.id, tickets)
 
+        if isinstance(channel, discord.Thread):
+            error = await _close_ticket_thread(channel, entry, closer)
+            if error is None:
+                log(f"Ticket #{number} closed by {closer.id} (Guild: {guild.id})", module_name="Ticket")
+            return error
+
         try:
             await channel.delete(reason=f"Ticket #{number} closed by {closer}")
         except discord.Forbidden:
@@ -469,6 +608,53 @@ async def close_ticket(channel: discord.TextChannel, closer: discord.Member, rea
         return None
     finally:
         _closing_channels.discard(channel.id)
+
+
+async def _ensure_unarchived(thread: discord.Thread):
+    """新增/移除討論串成員與修改設定都要求討論串未封存（閒置過久會被自動封存）。"""
+    if thread.archived:
+        await thread.edit(archived=False)
+
+
+async def _close_ticket_thread(thread: discord.Thread, entry: dict, closer: discord.Member) -> str | None:
+    guild = thread.guild
+    guild_loc = i18n.resolve_locale(guild_id=guild.id)
+    reason = f"Ticket #{entry.get('number', '?')} closed by {closer}"
+    try:
+        if not archive_threads_on_close(guild.id):
+            await thread.delete(reason=reason)
+            return None
+        await _ensure_unarchived(thread)
+        # 封存後首訊息的按鈕已無作用，先拿掉避免誤按
+        if entry.get("message_id"):
+            try:
+                await thread.get_partial_message(int(entry["message_id"])).edit(view=None)
+            except discord.HTTPException:
+                pass
+        try:
+            await thread.send(t("ticket.msg.thread_closed", locale=guild_loc, user=closer.mention))
+        except discord.HTTPException:
+            pass
+        await thread.edit(archived=True, locked=True, reason=reason)
+        return None
+    except discord.Forbidden:
+        try:
+            await thread.send(t("ticket.err.thread_close_no_permission", locale=guild_loc))
+        except discord.HTTPException:
+            pass
+        log(f"Could not close ticket thread {thread.id} (missing permission)", module_name="Ticket", level=logging.WARNING)
+        return t("ticket.err.saved_but_thread_not_closed")
+    except discord.HTTPException as e:
+        log(f"Failed to close ticket thread {thread.id}: {e}", module_name="Ticket", level=logging.WARNING)
+        return t("ticket.err.saved_but_thread_not_closed")
+
+
+def close_confirm_text(channel) -> str:
+    if isinstance(channel, discord.Thread):
+        if archive_threads_on_close(channel.guild.id):
+            return t("ticket.msg.close_confirm_thread_archive")
+        return t("ticket.msg.close_confirm_thread_delete")
+    return t("ticket.msg.close_confirm")
 
 
 # ============= Claiming =============
@@ -704,7 +890,7 @@ class TicketControlView(i18n.I18nView):
             await interaction.response.send_message(t("ticket.err.close_permission"), ephemeral=True)
             return
         await interaction.response.send_message(
-            t("ticket.msg.close_confirm"),
+            close_confirm_text(interaction.channel),
             view=TicketCloseConfirmView(interaction.user),
             ephemeral=True,
         )
@@ -784,6 +970,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
     def __init__(self, bot):
         self.bot = bot
         self.persistent_views_registered = False
+        self._prune_task: asyncio.Task | None = None
 
     @app_commands.command(name=app_commands.locale_str("panel", i18n_key="cmd.ticket.ticket.panel.name"), description=app_commands.locale_str("Publish the ticket panel message", i18n_key="cmd.ticket.ticket.panel.desc"))
     @app_commands.describe(channel=app_commands.locale_str("Channel to publish the panel in (defaults to the configured panel channel)", i18n_key="cmd.ticket.ticket.panel.param.channel"))
@@ -876,7 +1063,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
             await interaction.response.send_message(t("ticket.err.close_permission"), ephemeral=True)
             return
         await interaction.response.send_message(
-            t("ticket.msg.close_confirm"),
+            close_confirm_text(interaction.channel),
             view=TicketCloseConfirmView(interaction.user, reason=reason),
             ephemeral=True,
         )
@@ -899,15 +1086,31 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         if not is_staff(interaction.user, interaction.guild.id):
             await interaction.response.send_message(t("ticket.err.staff_only_members"), ephemeral=True)
             return
-        try:
-            await interaction.channel.set_permissions(
-                member,
-                view_channel=True, send_messages=True,
-                read_message_history=True, attach_files=True, embed_links=True,
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message(t("ticket.err.bot_perms_edit"), ephemeral=True)
-            return
+        channel = interaction.channel
+        if isinstance(channel, discord.Thread):
+            # 看不到父頻道的人即使被加入私人討論串也看不到內容
+            if channel.parent is not None and not channel.parent.permissions_for(member).view_channel:
+                await interaction.response.send_message(
+                    t("ticket.err.member_cannot_view_parent", member=member.mention, channel=channel.parent.mention),
+                    ephemeral=True,
+                )
+                return
+            try:
+                await _ensure_unarchived(channel)
+                await channel.add_user(member)
+            except discord.HTTPException:
+                await interaction.response.send_message(t("ticket.err.bot_thread_members"), ephemeral=True)
+                return
+        else:
+            try:
+                await channel.set_permissions(
+                    member,
+                    view_channel=True, send_messages=True,
+                    read_message_history=True, attach_files=True, embed_links=True,
+                )
+            except discord.Forbidden:
+                await interaction.response.send_message(t("ticket.err.bot_perms_edit"), ephemeral=True)
+                return
         await interaction.response.send_message(t("ticket.msg.member_added", member=member.mention))
 
     @app_commands.command(name=app_commands.locale_str("remove", i18n_key="cmd.ticket.ticket.remove.name"), description=app_commands.locale_str("Remove a user from the current ticket", i18n_key="cmd.ticket.ticket.remove.desc"))
@@ -923,11 +1126,20 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         if member.id == int(entry.get("owner_id", 0)):
             await interaction.response.send_message(t("ticket.err.cannot_remove_opener"), ephemeral=True)
             return
-        try:
-            await interaction.channel.set_permissions(member, overwrite=None)
-        except discord.Forbidden:
-            await interaction.response.send_message(t("ticket.err.bot_perms_edit"), ephemeral=True)
-            return
+        channel = interaction.channel
+        if isinstance(channel, discord.Thread):
+            try:
+                await _ensure_unarchived(channel)
+                await channel.remove_user(member)
+            except discord.HTTPException:
+                await interaction.response.send_message(t("ticket.err.bot_thread_members"), ephemeral=True)
+                return
+        else:
+            try:
+                await channel.set_permissions(member, overwrite=None)
+            except discord.Forbidden:
+                await interaction.response.send_message(t("ticket.err.bot_perms_edit"), ephemeral=True)
+                return
         await interaction.response.send_message(t("ticket.msg.member_removed", member=member.mention))
 
     # ============= Ticket types =============
@@ -1085,6 +1297,8 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
             bot.add_view(TicketControlView())
             bot.add_dynamic_items(TicketOpenButton)
             self.persistent_views_registered = True
+            # 離線期間被刪除的封存討論串只能靠 API 確認，每個 process 檢查一次即可
+            self._prune_task = asyncio.create_task(self._prune_deleted_threads())
 
         # 清除頻道已不存在的票口紀錄
         for guild_id, tickets in get_all_server_config_key(ACTIVE_TICKETS_KEY).items():
@@ -1093,24 +1307,60 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
             guild = bot.get_guild(int(guild_id))
             if guild is None:
                 continue
-            remaining = [t for t in tickets if guild.get_channel(int(t.get("channel_id", 0)))]
+            remaining = [t for t in tickets if ticket_exists(guild, t)]
             if len(remaining) != len(tickets):
                 save_active_tickets(int(guild_id), remaining)
                 log(f"Cleaned {len(tickets) - len(remaining)} stale ticket entries (Guild: {guild_id})", module_name="Ticket")
 
+    async def _prune_deleted_threads(self):
+        for guild_id, tickets in get_all_server_config_key(ACTIVE_TICKETS_KEY).items():
+            if not isinstance(tickets, list):
+                continue
+            guild = bot.get_guild(int(guild_id))
+            if guild is None:
+                continue
+            deleted = set()
+            for entry in tickets:
+                channel_id = int(entry.get("channel_id", 0) or 0)
+                if entry.get("kind") != "thread" or guild.get_channel_or_thread(channel_id):
+                    continue
+                try:
+                    await guild.fetch_channel(channel_id)
+                except discord.NotFound:
+                    deleted.add(channel_id)
+                except discord.HTTPException:
+                    continue
+            if deleted:
+                # 重新讀取，避免覆蓋 await 期間其他地方寫入的變更
+                current = get_active_tickets(guild.id)
+                save_active_tickets(guild.id, [e for e in current if int(e.get("channel_id", 0) or 0) not in deleted])
+                log(f"Cleaned {len(deleted)} deleted ticket threads (Guild: {guild.id})", module_name="Ticket")
+
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel):
+        # 父頻道被刪除時底下的討論串也會一起消失
         tickets = get_active_tickets(channel.guild.id)
-        remaining = [t for t in tickets if int(t.get("channel_id", 0)) != channel.id]
+        remaining = [
+            t for t in tickets
+            if int(t.get("channel_id", 0)) != channel.id and int(t.get("parent_id", 0) or 0) != channel.id
+        ]
         if len(remaining) != len(tickets):
             save_active_tickets(channel.guild.id, remaining)
+
+    @commands.Cog.listener()
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent):
+        tickets = get_active_tickets(payload.guild_id)
+        remaining = [t for t in tickets if int(t.get("channel_id", 0)) != payload.thread_id]
+        if len(remaining) != len(tickets):
+            save_active_tickets(payload.guild_id, remaining)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member):
         for entry in get_active_tickets(member.guild.id):
             if int(entry.get("owner_id", 0)) != member.id:
                 continue
-            channel = member.guild.get_channel(int(entry.get("channel_id", 0)))
+            # 封存中的討論串不在快取，略過即可（發訊息反而會把它解除封存）
+            channel = member.guild.get_channel_or_thread(int(entry.get("channel_id", 0)))
             if channel:
                 try:
                     await channel.send(t("ticket.msg.opener_left", locale=i18n.resolve_locale(guild_id=member.guild.id)))

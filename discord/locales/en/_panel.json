@@ -296,7 +296,7 @@
             "display": "Blacklist roles"
         },
         "ticket_category": {
-            "desc": "New ticket channels are created under this category",
+            "desc": "In channel mode, new ticket channels are created under this category",
             "display": "Ticket category"
         },
         "ticket_enabled": {
@@ -346,6 +346,14 @@
             "desc": "Title of the ticket form window (max 45 characters); {type} placeholder inserts the ticket type name",
             "display": "Form title"
         },
+        "ticket_mode": {
+            "desc": "Channel: each ticket gets its own new channel; Private thread: tickets open as private threads in a chosen channel and don't use up channel slots",
+            "display": "Ticket mode",
+            "option": {
+                "channel": "Channel",
+                "thread": "Private thread"
+            }
+        },
         "ticket_name_template": {
             "desc": "{number} and {user} placeholders supported",
             "display": "Channel name template"
@@ -373,6 +381,18 @@
         "ticket_staff_roles": {
             "desc": "Roles that can view, claim, and close tickets",
             "display": "Staff roles"
+        },
+        "ticket_thread_archive_on_close": {
+            "desc": "In thread mode, closing a ticket archives and locks the thread (keeping its history); turn off to delete the thread instead",
+            "display": "Archive threads on close"
+        },
+        "ticket_thread_channel": {
+            "desc": "In thread mode, private threads are created in this channel (defaults to the panel channel); openers and staff must be able to view it and send messages in threads",
+            "display": "Thread channel"
+        },
+        "ticket_thread_mention_staff": {
+            "desc": "Mention the staff roles in new ticket threads so their members are added to the private thread (Discord won't auto-add members of very large roles; anyone with Manage Threads can see it without a mention)",
+            "display": "Mention staff in thread mode"
         },
         "ticket_welcome_message": {
             "default": "Hi {user}, thanks for opening a ticket! Please describe your issue in detail.",

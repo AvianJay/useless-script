@@ -1439,7 +1439,12 @@ def _register_all():
         register_settings("Ticket", "票口系統", [
             {"display": "啟用票口系統", "database_key": "ticket_enabled", "type": "boolean", "default": False},
             {"display": "面板頻道", "description": "開票按鈕面板所在的頻道（設定後請用 /ticket panel 發布面板）", "database_key": "ticket_panel_channel", "type": "channel", "default": None},
-            {"display": "票口分類", "description": "新票口頻道會建立在此分類下", "database_key": "ticket_category", "type": "category", "default": None},
+            {"display": "票口模式", "description": "獨立頻道：每張票口建立一個新頻道；私人討論串：在指定頻道下開私人討論串，不佔頻道數量", "database_key": "ticket_mode", "type": "select", "default": "channel",
+             "options": [{"label": "獨立頻道", "value": "channel"}, {"label": "私人討論串", "value": "thread"}]},
+            {"display": "討論串所在頻道", "description": "討論串模式下私人討論串會開在此頻道，留空則使用面板頻道；開票者與客服都需要能查看此頻道並在討論串中發言", "database_key": "ticket_thread_channel", "type": "channel", "default": None},
+            {"display": "討論串模式提及客服", "description": "開票時在討論串中提及客服身分組，把客服成員加入私人討論串（成員過多的身分組 Discord 不會自動加入；擁有「管理討論串」權限者不需提及即可看到）", "database_key": "ticket_thread_mention_staff", "type": "boolean", "default": True},
+            {"display": "關閉時封存討論串", "description": "討論串模式關閉票口時封存並鎖定討論串（保留紀錄）；關閉此選項則直接刪除討論串", "database_key": "ticket_thread_archive_on_close", "type": "boolean", "default": True},
+            {"display": "票口分類", "description": "頻道模式下，新票口頻道會建立在此分類下", "database_key": "ticket_category", "type": "category", "default": None},
             {"display": "沿用分類權限", "description": "開啟時票口頻道會繼承分類的權限設定並疊加開票者/客服權限；關閉時票口完全私人", "database_key": "ticket_inherit_category_permissions", "type": "boolean", "default": False},
             {"display": "客服身分組", "description": "可查看、認領與關閉票口的身分組", "database_key": "ticket_staff_roles", "type": "role_list", "default": []},
             {"display": "黑名單身分組", "description": "擁有這些身分組的用戶無法開啟票口", "database_key": "ticket_blacklist_roles", "type": "role_list", "default": []},

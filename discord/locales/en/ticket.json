@@ -73,7 +73,10 @@
         "panel_refreshed": "Panel updated.",
         "panel_republish_hint": "Republish the panel with /ticket panel.",
         "no_types": "No ticket types configured; the panel shows a single default button. Add one with /ticket types add.",
-        "opener_left": "⚠️ The ticket opener has left the server."
+        "opener_left": "⚠️ The ticket opener has left the server.",
+        "close_confirm_thread_archive": "Close this ticket? The thread will be archived and locked, and the transcript saved to the log channel.",
+        "close_confirm_thread_delete": "Close this ticket? The thread will be deleted and the transcript saved to the log channel.",
+        "thread_closed": "🔒 {user} closed this ticket. The thread has been archived."
     },
     "err": {
         "disabled": "The ticket system is not enabled.",
@@ -105,6 +108,14 @@
         "cannot_remove_opener": "The ticket opener cannot be removed.",
         "type_limit": "At most {limit} ticket types can be created.",
         "type_not_found": "Ticket type not found.",
-        "transcript_unavailable": "The transcript is temporarily unavailable. Please try again later."
+        "transcript_unavailable": "The transcript is temporarily unavailable. Please try again later.",
+        "no_thread_channel": "An administrator has not configured the channel for ticket threads, or it no longer exists.",
+        "bot_thread_perms": "The bot is missing Create Private Threads, Send Messages in Threads, Manage Threads or Embed Links in {channel}. Please ask an administrator to fix this.",
+        "member_thread_perms": "You can't view {channel} or send messages in its threads, so you can't open a ticket. Please ask an administrator to fix this.",
+        "thread_create_failed": "An error occurred while creating the ticket thread. Please try again later.",
+        "thread_close_no_permission": "⚠️ The bot lacks Manage Threads and can't close this thread. Please archive or delete it manually.",
+        "saved_but_thread_not_closed": "The transcript was saved, but the bot couldn't archive or delete this thread. Please handle it manually.",
+        "member_cannot_view_parent": "{member} can't see {channel}, so they won't be able to view this thread even if added. Please adjust the channel permissions first.",
+        "bot_thread_members": "The bot can't change this thread's members. Make sure it has Manage Threads."
     }
 }
