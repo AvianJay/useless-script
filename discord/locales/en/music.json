@@ -269,6 +269,10 @@
     },
     "presence": {
         "activity": {
+            "listeners": {
+                "one": "{count} person listening",
+                "other": "{count} people listening"
+            },
             "paused": "⏸️ Paused · {state}",
             "paused_plain": "⏸️ Paused",
             "radio": "{artist} · 📻 {station}",

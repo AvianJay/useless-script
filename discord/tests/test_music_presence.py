@@ -278,10 +278,24 @@ def make_snapshot(guild_id, listeners, **overrides):
     return mp.PlaybackSnapshot(**values)
 
 
+BOT_AVATAR_URL = "https://cdn.discordapp.com/avatars/42/abc.png?size=256"
+
+
+class FakeAvatar:
+    def __init__(self, url=BOT_AVATAR_URL):
+        self.url = url
+
+    def with_size(self, size):
+        return self
+
+    def with_static_format(self, fmt):
+        return self
+
+
 def make_bot(application_id=APP_ID):
     bot = MagicMock()
     bot.application_id = application_id
-    bot.user = SimpleNamespace(id=BOT_ID, name="Yee")
+    bot.user = SimpleNamespace(id=BOT_ID, name="Yee", discriminator="1234", display_avatar=FakeAvatar())
     bot.get_user = MagicMock(return_value=None)
     bot.fetch_user = AsyncMock(side_effect=RuntimeError("no such user"))
     return bot
@@ -653,10 +667,37 @@ class ActivityTests(ManagerTestCase):
         self.assertEqual((activity["details"], activity["state"]), ("Song", "Artist"))
         self.assertEqual(activity["status_display_type"], 2)
         self.assertEqual(activity["details_url"], snapshot.url)
-        self.assertEqual(activity["assets"], {"large_image": snapshot.artwork, "large_text": "YouTube"})
+        self.assertEqual(activity["assets"], {
+            "large_image": snapshot.artwork,
+            "large_text": "1 person listening",
+            "small_image": BOT_AVATAR_URL,
+            "small_text": "Yee#1234",
+        })
         timestamps = activity["timestamps"]
         self.assertEqual(timestamps["end"] - timestamps["start"], 200_000)
         self.assertAlmostEqual(timestamps["start"], int(snapshot.captured_at * 1000) - 50_000, delta=1)
+
+    async def test_listener_count_and_bot_avatar_fallback(self):
+        self.link(self.manager, 1)
+        self.manager.update_guild(100, make_snapshot(100, {1, 2, 3}, artwork=None))
+        await self.manager.wait_idle()
+        self.assertEqual(
+            self.fake.last_activity()["assets"],
+            {"large_image": BOT_AVATAR_URL, "large_text": "3 people listening"},
+            "without artwork the bot avatar becomes the large image (no duplicate small image)",
+        )
+
+        # 有人離開語音頻道：人數變了就更新
+        self.manager.update_guild(100, make_snapshot(100, {1, 2}, artwork=None))
+        await self.manager.wait_idle()
+        self.assertEqual(self.fake.last_activity()["assets"]["large_text"], "2 people listening")
+
+    async def test_bot_without_legacy_tag_shows_only_its_name(self):
+        self.bot.user.discriminator = "0"
+        self.link(self.manager, 1)
+        self.manager.update_guild(100, make_snapshot(100, {1}))
+        await self.manager.wait_idle()
+        self.assertEqual(self.fake.last_activity()["assets"]["small_text"], "Yee")
 
     async def test_paused_live_and_radio_activities_have_no_misleading_countdown(self):
         self.link(self.manager, 1)

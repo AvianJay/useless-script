@@ -729,10 +729,17 @@ class ActivityPlan:
     details_url: Optional[str] = None
     large_image: Optional[str] = None
     large_text: str = ""
+    small_image: Optional[str] = None
+    small_text: str = ""
 
 
-def plan_activity(snapshot: PlaybackSnapshot, *, locale: str) -> Optional[ActivityPlan]:
-    """把播放狀態轉成活動內容。暫停時不給時間戳；直播與電台不顯示會誤導人的倒數。"""
+def plan_activity(snapshot: PlaybackSnapshot, *, locale: str, bot_image: Optional[str] = None,
+                  bot_text: str = "") -> Optional[ActivityPlan]:
+    """把播放狀態轉成活動內容。暫停時不給時間戳；直播與電台不顯示會誤導人的倒數。
+
+    大圖是歌曲封面、滑過去顯示收聽人數；小圖是 Bot 頭像與 ``名稱#標籤``。
+    沒有封面時改用 Bot 頭像當大圖（只有小圖時 Discord 不會顯示）。
+    """
     if not snapshot.active:
         return None
     paused = snapshot.state == STATE_PAUSED
@@ -752,6 +759,8 @@ def plan_activity(snapshot: PlaybackSnapshot, *, locale: str) -> Optional[Activi
             state = artist or clip_text(snapshot.source or "")
         if paused:
             state = t("music.presence.activity.paused", state=state) if state else t("music.presence.activity.paused_plain")
+        listeners = len(snapshot.listeners)
+        listening = t("music.presence.activity.listeners", count=listeners) if listeners else ""
     state = clip_text(state)
 
     timestamps = None
@@ -769,9 +778,17 @@ def plan_activity(snapshot: PlaybackSnapshot, *, locale: str) -> Optional[Activi
             timestamps = (start, int(start + snapshot.length_ms / rate))
 
     details_url = presence_url(snapshot.url, ACTIVITY_URL_LIMIT)
-    large_image = presence_url(snapshot.artwork, ACTIVITY_IMAGE_LIMIT)
-    large_text = clip_text(snapshot.album or snapshot.source or (station if radio else ""))
-    key = (details, state, details_url, large_image, large_text, paused, radio)
+    artwork = presence_url(snapshot.artwork, ACTIVITY_IMAGE_LIMIT)
+    bot_image = presence_url(bot_image, ACTIVITY_IMAGE_LIMIT)
+    large_text = clip_text(listening or snapshot.album or snapshot.source or (station if radio else ""))
+    small_image, small_text = None, ""
+    if artwork:
+        large_image = artwork
+        if bot_image:
+            small_image, small_text = bot_image, clip_text(bot_text)
+    else:
+        large_image = bot_image
+    key = (details, state, details_url, large_image, large_text, small_image, small_text, paused, radio)
     return ActivityPlan(
         guild_id=snapshot.guild_id,
         key=key,
@@ -781,6 +798,8 @@ def plan_activity(snapshot: PlaybackSnapshot, *, locale: str) -> Optional[Activi
         details_url=details_url,
         large_image=large_image,
         large_text=large_text,
+        small_image=small_image,
+        small_text=small_text,
     )
 
 
@@ -804,6 +823,10 @@ def render_activity(plan: ActivityPlan, *, level: int, application_id: Any, name
         assets = {"large_image": plan.large_image}
         if plan.large_text:
             assets["large_text"] = _pad(plan.large_text)
+        if plan.small_image:
+            assets["small_image"] = plan.small_image
+            if plan.small_text:
+                assets["small_text"] = _pad(plan.small_text)
         activity["assets"] = assets
     if level < 1:
         activity["status_display_type"] = STATUS_DISPLAY_DETAILS
@@ -1237,6 +1260,23 @@ class PresenceManager:
         name = getattr(getattr(self.bot, "user", None), "name", None)
         return name if isinstance(name, str) and name else "Bot"
 
+    def _bot_tag(self) -> str:
+        """活動小圖的文字：``名稱#1234``；沒有舊式標籤（discriminator 為 0）時只顯示名稱。"""
+        discriminator = getattr(getattr(self.bot, "user", None), "discriminator", None)
+        if isinstance(discriminator, str) and discriminator.strip("0"):
+            return f"{self._bot_name()}#{discriminator}"
+        return self._bot_name()
+
+    def _bot_avatar_url(self) -> Optional[str]:
+        avatar = getattr(getattr(self.bot, "user", None), "display_avatar", None)
+        if avatar is None:
+            return None
+        try:
+            url = avatar.with_size(256).with_static_format("png").url
+        except Exception:
+            return None
+        return url if isinstance(url, str) else None
+
     def _activity_name(self) -> str:
         name = self._cfg("music_presence_activity_name", "")
         if isinstance(name, str) and name.strip():
@@ -1542,7 +1582,12 @@ class PresenceManager:
         snapshot = self._attributed_snapshot(user_id)
         if snapshot is None or not snapshot.active:
             return None
-        return plan_activity(snapshot, locale=self._user_locale(user_id))
+        return plan_activity(
+            snapshot,
+            locale=self._user_locale(user_id),
+            bot_image=self._bot_avatar_url(),
+            bot_text=self._bot_tag(),
+        )
 
     def _up_to_date(self, st: _UserRuntime, plan: ActivityPlan, now: float) -> bool:
         return (

@@ -257,6 +257,9 @@
     },
     "presence": {
         "activity": {
+            "listeners": {
+                "other": "{count} 人が聴いています"
+            },
             "paused": "⏸️ 一時停止中 · {state}",
             "paused_plain": "⏸️ 一時停止中",
             "radio": "{artist} · 📻 {station}",

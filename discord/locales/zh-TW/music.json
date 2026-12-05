@@ -254,6 +254,9 @@
     },
     "presence": {
         "activity": {
+            "listeners": {
+                "other": "{count} 人正在收聽"
+            },
             "paused": "⏸️ 已暫停 · {state}",
             "paused_plain": "⏸️ 已暫停",
             "radio": "{artist} · 📻 {station}",
