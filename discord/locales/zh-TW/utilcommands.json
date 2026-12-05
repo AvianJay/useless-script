@@ -49,6 +49,7 @@
         "page_footer": "頁數：{page}/{total}",
         "title": "更新日誌",
         "title_versioned": "更新日誌 - {version}",
+        "truncated": "……內容過長，[前往 GitHub 查看完整更新日誌]({url})",
         "unavailable": "無法取得更新日誌。"
     },
     "commits": {

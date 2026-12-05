@@ -49,6 +49,7 @@
         "page_footer": "Page {page}/{total}",
         "title": "Changelog",
         "title_versioned": "Changelog - {version}",
+        "truncated": "…Too long to show here. [View the full changelog on GitHub]({url})",
         "unavailable": "Couldn't load the changelog."
     },
     "commits": {

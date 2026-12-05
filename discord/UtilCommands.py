@@ -199,15 +199,51 @@ def get_commit_logs(limit=10) -> str:
         return [t("utilcommands.err.no_commit_log")]
 
 
+CHANGELOG_GITHUB_URL = "https://github.com/AvianJay/useless-script/blob/main/discord/{filename}"
+# embed 描述上限 4096 字；保留餘裕給表情替換與 Discord 的字數計算差異
+CHANGELOG_EMBED_CHARS = 3500
+
+
+def _changelog_path(locale: str | None = None) -> str:
+    """locale 指定時優先用 changelog.<locale>.md，整檔不存在時 fallback 回原文 changelog.md。"""
+    locale = locale or i18n.current_locale()
+    base_dir = os.path.dirname(__file__)
+    if locale and locale != i18n.SOURCE_LOCALE:
+        localized_path = os.path.join(base_dir, f"changelog.{locale}.md")
+        if os.path.exists(localized_path):
+            return localized_path
+    return os.path.join(base_dir, "changelog.md")
+
+
+def changelog_github_url(version: str | None = None, locale: str | None = None) -> str:
+    """GitHub 上對應語言的完整更新日誌；指定 version 時直接連到該版本的標題。"""
+    url = CHANGELOG_GITHUB_URL.format(filename=os.path.basename(_changelog_path(locale)))
+    if version:
+        # GitHub 標題錨點會轉小寫並去掉標點，例如「## 0.25.0」→ #0250
+        anchor = re.sub(r"[^\w\- ]", "", version.strip().lower()).replace(" ", "-")
+        if anchor:
+            url += f"#{anchor}"
+    return url
+
+
+def truncate_changelog_content(content: str, more_text: str, limit: int = CHANGELOG_EMBED_CHARS) -> str:
+    """內容超過 limit 時在完整項目的邊界截斷，並在最後附上 more_text（完整日誌連結）。"""
+    if len(content) <= limit:
+        return content
+    cut = content[:max(0, limit - len(more_text) - 2)]
+    # 優先切在頂層項目前，其次切在換行處，避免把一句話切一半
+    boundary = cut.rfind("\n* ")
+    if boundary <= 0:
+        boundary = cut.rfind("\n")
+    if boundary > 0:
+        cut = cut[:boundary]
+    return f"{cut.rstrip()}\n\n{more_text}"
+
+
 def parse_changelog(locale: str | None = None) -> list[dict]:
     """解析 changelog.md 並返回版本列表；locale 指定時優先讀 changelog.<locale>.md，
     整檔不存在時 fallback 回 changelog.md（原文 zh-TW，逐版本翻譯不可行，僅支援整檔切換）。"""
-    locale = locale or i18n.current_locale()
-    changelog_path = os.path.join(os.path.dirname(__file__), "changelog.md")
-    if locale and locale != i18n.SOURCE_LOCALE:
-        localized_path = os.path.join(os.path.dirname(__file__), f"changelog.{locale}.md")
-        if os.path.exists(localized_path):
-            changelog_path = localized_path
+    changelog_path = _changelog_path(locale)
     try:
         with open(changelog_path, "r", encoding="utf-8") as f:
             content = f.read()
@@ -681,6 +717,8 @@ class ChangeLogView(discord.ui.View):
         self.versions = versions
         self.current_page = current_page
         self.interaction = interaction
+        # 內容讀自發起者語言的檔案，連結也要指向同一份，不隨按按鈕的人改變
+        self.changelog_locale = i18n.current_locale()
         self.time = datetime.now(timezone.utc)
         self.update_buttons()
 
@@ -703,9 +741,15 @@ class ChangeLogView(discord.ui.View):
             return discord.Embed(title=t("utilcommands.changelog.title"), description=t("utilcommands.changelog.unavailable"), color=0xff0000)
 
         version_data = self.versions[self.current_page]
+        content = version_data["content"]
+        if content:
+            url = changelog_github_url(version_data["version"], locale=self.changelog_locale)
+            description = truncate_changelog_content(content, t("utilcommands.changelog.truncated", url=url))
+        else:
+            description = t("utilcommands.changelog.no_content")
         embed = discord.Embed(
             title=t("utilcommands.changelog.title_versioned", version=version_data["version"]),
-            description=version_data["content"][:4096] if version_data["content"] else t("utilcommands.changelog.no_content"),
+            description=description[:4096],
             color=0x00ff00
         )
         embed.set_footer(text=t("utilcommands.changelog.page_footer", page=self.current_page + 1, total=len(self.versions)))

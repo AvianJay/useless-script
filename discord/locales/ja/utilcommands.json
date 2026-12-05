@@ -49,6 +49,7 @@
         "page_footer": "ページ {page}/{total}",
         "title": "変更履歴",
         "title_versioned": "変更ログ - {version}",
+        "truncated": "……長すぎるため一部のみ表示しています。[GitHub で全文を見る]({url})",
         "unavailable": "変更ログをロードできませんでした。"
     },
     "commits": {
