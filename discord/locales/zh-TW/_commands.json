@@ -2648,6 +2648,32 @@
                     "level": "等級"
                 }
             }
+        },
+        "music_presence": {
+            "disable": {
+                "desc": "暫停顯示正在聽的歌（保留連結）",
+                "name": "停用"
+            },
+            "disconnect": {
+                "desc": "解除連結並刪除保存的授權",
+                "name": "解除連結"
+            },
+            "enable": {
+                "desc": "重新開啟正在聽的歌的顯示",
+                "name": "啟用"
+            },
+            "link": {
+                "desc": "了解 Rich Presence 的用途並連結",
+                "name": "連結"
+            },
+            "root": {
+                "desc": "在 Discord 個人檔案顯示你正在聽的歌（實驗性）",
+                "name": "音樂動態"
+            },
+            "status": {
+                "desc": "查看 Rich Presence 的連結狀態",
+                "name": "狀態"
+            }
         }
     },
     "muteleaderboard": {

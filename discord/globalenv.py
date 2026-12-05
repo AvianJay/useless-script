@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 # Global configuration for backward compatibility
-config_version = 36
+config_version = 37
 config_path = 'config.json'
 
 default_config = {
@@ -91,6 +91,19 @@ default_config = {
     "poe_api_key": "",
     "restart_command": "python all.py",
     "support_guild_id": 0,
+    # 音樂 Rich Presence（實驗性，使用 Discord 未公開的 Headless Session API），詳見 README.MusicPresence.md。
+    # 關閉時完全不影響音樂播放。
+    "music_presence_enabled": False,
+    "music_presence_application_id": 0,  # 0 = 使用 Bot 本身的 application
+    "music_presence_client_secret": "",  # 留空且 application 與 Bot 相同時沿用 client_secret
+    # 32 bytes 的 urlsafe base64 金鑰，用來加密保存的 OAuth2 權杖；也可用環境變數 MUSIC_PRESENCE_ENCRYPTION_KEY
+    "music_presence_encryption_key": "",
+    "music_presence_activity_type": 2,  # 2 = Listening；正式啟用前先用測試帳號確認 Discord 接受
+    "music_presence_activity_name": "",  # 留空 = Bot 名稱
+    "music_presence_keepalive_seconds": 600,  # Headless Session 約 20 分鐘過期，範圍 60–1080
+    "music_presence_max_concurrency": 4,
+    # separate_app_only：只有 Presence 用獨立 application 時，解除連結才撤銷 Discord 授權（避免登出網站／Activity）
+    "music_presence_revoke_mode": "separate_app_only",
 }
 _config = None
 _runtime_logging_configured = False

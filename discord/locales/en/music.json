@@ -267,6 +267,96 @@
         "up_next": "Up next",
         "votes": "Skip votes {votes}/{required}"
     },
+    "presence": {
+        "activity": {
+            "paused": "⏸️ Paused · {state}",
+            "paused_plain": "⏸️ Paused",
+            "radio": "{artist} · 📻 {station}",
+            "radio_plain": "📻 {station}"
+        },
+        "btn": {
+            "authorize": "Agree and get a code",
+            "link": "Link Rich Presence",
+            "open_discord": "Open Discord authorization",
+            "reconnect": "Reconnect",
+            "retry": "Try again"
+        },
+        "consent": {
+            "already_linked": "You're already linked; continuing replaces the current link with a new authorization.",
+            "control": "Use {disable} to pause it, or {disconnect} to unlink and delete the tokens {bot} stores. You can also remove the authorization in Discord under User Settings › Authorized Apps.",
+            "control_heading": "You can turn it off at any time",
+            "experimental": "Experimental: this uses an undocumented Discord API that Discord may change or disable at any time. If that happens, this feature stops on its own and music playback is not affected.",
+            "never": "It never reads or changes your friends or relationships, sends invites or messages, or uses any other social features.",
+            "never_heading": "What {bot} never does",
+            "title": "Music Rich Presence (experimental)",
+            "uses": "Only your identity (to confirm it's really you) and activity status updates.",
+            "uses_heading": "What {bot} actually uses",
+            "what": "While you listen to music played by {bot} in a voice channel, {bot} updates your Discord activity status to show the song, artist, artwork and progress. It's cleared when you stop listening.",
+            "what_heading": "What happens",
+            "why": "Discord currently only grants activity updates as part of a bundle of social permissions (sdk.social_layer_presence), so the authorization page lists more social permissions than {bot} actually needs.",
+            "why_heading": "Why Discord asks for extra social permissions"
+        },
+        "device": {
+            "code": "Your authorization code",
+            "expires": "The code expires {time}",
+            "private": "This code is only for you, so don't share it",
+            "steps": "1. Open the Discord authorization page with the button below (or go to {url} and enter the code)\n2. Check that the code matches and that you're signed in to your own account\n3. Approve the request; this message updates automatically when you're done",
+            "title": "Finish authorizing on Discord",
+            "waiting": "⏳ Waiting for authorization…"
+        },
+        "disconnect": {
+            "done": "✅ Unlinked: the tokens {bot} stored have been deleted and your current activity status has been cleared.",
+            "kept_grant": "The app authorization on Discord was not revoked automatically because this bot also uses it for other features. To remove it as well, go to Discord User Settings › Authorized Apps.",
+            "not_linked": "You haven't linked Rich Presence.",
+            "revoked": "The authorization on Discord has been revoked as well."
+        },
+        "err": {
+            "busy": "❌ There are too many authorization requests right now. Please try again later.",
+            "disabled": "❌ Music Rich Presence isn't enabled on this bot.",
+            "not_yours": "❌ This authorization isn't yours.",
+            "start_failed": "❌ Couldn't get an authorization code from Discord. Please try again later.",
+            "unavailable": "❌ Music Rich Presence is unavailable right now. Please try again later."
+        },
+        "intro": {
+            "body": "Link Rich Presence to show the song you're listening to on your Discord profile while {bot} plays music for you. It's optional, and nothing changes if you don't link it.",
+            "footer": "This tip only appears once. You can read about it any time with {command}.",
+            "listeners": "For: {users}",
+            "title": "Show what you're listening to on your profile"
+        },
+        "reconnect": {
+            "body": "Your Rich Presence authorization for {bot} has expired or been revoked, so your activity status can't be updated. Reconnect to restore it, or ignore this and use {disconnect} to remove it.",
+            "title": "Rich Presence needs to be reconnected"
+        },
+        "result": {
+            "app_mismatch": "❌ The authorization was for a different app, so it has been cancelled.",
+            "cancelled": "Authorization cancelled. Nothing was changed.",
+            "denied": "You declined the authorization on Discord. Nothing was changed.",
+            "error": "❌ Authorization failed. Please try again later.",
+            "expired": "⌛ The code has expired. Please start again.",
+            "mismatch": "❌ A different Discord account completed the authorization, so it has been rejected. Sign in to your own account and try again.",
+            "scope_missing": "❌ Discord didn't grant the permission needed to update your activity status, so the authorization has been cancelled.",
+            "success": "✅ Linked! From now on, your profile shows the song you're listening to while {bot} plays music for you.",
+            "success_hint": "Use {status} to check the status or {disable} to pause it."
+        },
+        "status": {
+            "active": "Currently showing: {title}",
+            "disabled": "⏸️ Paused ({enable} turns it back on)",
+            "enabled": "▶️ Shown automatically while you listen",
+            "feature_off": "⚠️ Music Rich Presence isn't enabled on this bot.",
+            "feature_unavailable": "⚠️ Music Rich Presence is unavailable right now.",
+            "hint": "{link} · {enable} · {disable} · {disconnect}",
+            "idle": "Nothing is being shown right now.",
+            "linked": "✅ Linked",
+            "needs_reconnect": "🔌 The authorization expired and needs to be reconnected",
+            "title": "Music Rich Presence",
+            "unlinked": "Not linked"
+        },
+        "toggle": {
+            "disabled": "⏸️ Paused. Any activity status currently shown is cleared too.",
+            "enabled": "▶️ Turned back on. The song you're listening to will be shown.",
+            "not_linked": "❌ Link Rich Presence first with {command}."
+        }
+    },
     "queue": {
         "empty_hint": "The queue is empty",
         "now_playing": "Now playing",

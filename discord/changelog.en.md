@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.25.1
+* Added music Rich Presence (experimental) | /music-presence
+  * While the bot plays music for you, your Discord profile can show what you're listening to, with the song, artist, cover art and progress. Pausing, seeking, speed changes and radio track changes stay in sync, and it clears when you leave the voice channel or deafen.
+  * The first time you listen, you get a short introduction once. Its button starts a private Discord authorization whose code only you can see. Use `/music-presence` later to check the status, disable, enable or disconnect.
+  * Only your account identity and listening activity are used. Your friends list is never read or changed and no invites are sent, and stored tokens are encrypted. If the authorization stops working, you're notified once and can reconnect right away.
+  * Uses an experimental, undocumented Discord feature. It's off by default and enabled by the bot owner, and music playback is unaffected if it stops working.
 * Redesigned the music player | /music
   * The player panel now uses the new component layout: cover art, a progress bar with the end time, the next three songs, the owner and listener count, plus buttons for previous, pause, skip, stop, loop, shuffle, volume, queue and lyrics. It moves to the bottom of the channel when the track changes and turns into a summary when the session ends.
   * Added session owners: whoever queues the first song owns the session. The owner and admins (or anyone listening alone) can pause, stop, change the volume and manage the queue; everyone else can vote to skip (majority) and remove songs they queued. If the owner is gone for over a minute, ownership passes to the listener who queued the most songs. Use `/music session` to view, claim, transfer or lock requests.

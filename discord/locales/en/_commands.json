@@ -2648,6 +2648,32 @@
                     "level": "level"
                 }
             }
+        },
+        "music_presence": {
+            "disable": {
+                "desc": "Stop showing what you listen to (keeps the link)",
+                "name": "disable"
+            },
+            "disconnect": {
+                "desc": "Unlink Rich Presence and delete the stored authorization",
+                "name": "disconnect"
+            },
+            "enable": {
+                "desc": "Show what you listen to again",
+                "name": "enable"
+            },
+            "link": {
+                "desc": "Learn what Rich Presence does and link it",
+                "name": "link"
+            },
+            "root": {
+                "desc": "Show the music you listen to on your Discord profile (experimental)",
+                "name": "music-presence"
+            },
+            "status": {
+                "desc": "Show your Rich Presence link status",
+                "name": "status"
+            }
         }
     },
     "muteleaderboard": {

@@ -255,6 +255,96 @@
         "up_next": "次の曲",
         "votes": "スキップ投票 {votes}/{required}"
     },
+    "presence": {
+        "activity": {
+            "paused": "⏸️ 一時停止中 · {state}",
+            "paused_plain": "⏸️ 一時停止中",
+            "radio": "{artist} · 📻 {station}",
+            "radio_plain": "📻 {station}"
+        },
+        "btn": {
+            "authorize": "同意してコードを取得",
+            "link": "Rich Presence を連携",
+            "open_discord": "Discord の認可ページを開く",
+            "reconnect": "再連携",
+            "retry": "もう一度試す"
+        },
+        "consent": {
+            "already_linked": "すでに連携済みです。続けると現在の連携は新しい認可に置き換えられます。",
+            "control": "{disable} で表示を一時停止、{disconnect} で連携を解除して {bot} が保存しているトークンを削除できます。Discord の「ユーザー設定 › 認可済みアプリ」から認可を取り消すこともできます。",
+            "control_heading": "いつでもオフにできます",
+            "experimental": "実験的な機能です。Discord の非公開 API を使用しているため、Discord によっていつでも変更・停止される可能性があります。その場合この機能は自動的に停止し、音楽の再生には影響しません。",
+            "never": "フレンドや関係の閲覧・変更、招待やメッセージの送信、その他のソーシャル機能の利用は一切行いません。",
+            "never_heading": "{bot} が行わないこと",
+            "title": "音楽 Rich Presence（実験的）",
+            "uses": "あなたの本人確認（認可したのが本人であることの確認）とアクティビティの更新のみに使用します。",
+            "uses_heading": "{bot} が実際に使用する権限",
+            "what": "ボイスチャンネルで {bot} が再生する音楽を聴いている間、{bot} があなたの Discord アクティビティを更新し、曲名・アーティスト・ジャケット・再生位置を表示します。聴くのをやめると消去されます。",
+            "what_heading": "何が起こるか",
+            "why": "Discord は現在、アクティビティの更新をソーシャル権限のセット（sdk.social_layer_presence）の一部としてのみ許可しているため、認可ページには {bot} が実際に必要とするより多くのソーシャル権限が表示されます。",
+            "why_heading": "Discord が追加のソーシャル権限を求める理由"
+        },
+        "device": {
+            "code": "あなたの認可コード",
+            "expires": "コードの有効期限：{time}",
+            "private": "このコードはあなた専用です。他の人と共有しないでください",
+            "steps": "1. 下のボタンで Discord の認可ページを開きます（または {url} でコードを入力）\n2. コードが一致していること、自分のアカウントでログインしていることを確認します\n3. 認可を承認すると、このメッセージが自動的に更新されます",
+            "title": "Discord で認可を完了してください",
+            "waiting": "⏳ 認可を待っています…"
+        },
+        "disconnect": {
+            "done": "✅ 連携を解除しました。{bot} が保存していたトークンを削除し、現在のアクティビティも消去しました。",
+            "kept_grant": "このボットの他の機能でも使用しているため、Discord 上のアプリ認可は自動的には取り消していません。あわせて削除したい場合は、Discord の「ユーザー設定 › 認可済みアプリ」から取り消してください。",
+            "not_linked": "Rich Presence は連携されていません。",
+            "revoked": "Discord 上の認可も取り消しました。"
+        },
+        "err": {
+            "busy": "❌ 現在、認可リクエストが多すぎます。しばらくしてからもう一度お試しください。",
+            "disabled": "❌ このボットでは音楽 Rich Presence が有効になっていません。",
+            "not_yours": "❌ これはあなたの認可フローではありません。",
+            "start_failed": "❌ Discord から認可コードを取得できませんでした。しばらくしてからもう一度お試しください。",
+            "unavailable": "❌ 音楽 Rich Presence は現在利用できません。しばらくしてからもう一度お試しください。"
+        },
+        "intro": {
+            "body": "Rich Presence を連携すると、{bot} が再生する曲を聴いている間、Discord のプロフィールに聴いている曲が表示されます。任意の機能で、連携しなくても何も変わりません。",
+            "footer": "このお知らせは一度だけ表示されます。{command} でいつでも説明を確認できます。",
+            "listeners": "対象：{users}",
+            "title": "聴いている曲をプロフィールに表示"
+        },
+        "reconnect": {
+            "body": "{bot} の Rich Presence の認可が失効したか取り消されたため、アクティビティを更新できません。再連携すると元に戻ります。不要な場合は無視するか、{disconnect} で削除してください。",
+            "title": "Rich Presence の再連携が必要です"
+        },
+        "result": {
+            "app_mismatch": "❌ 認可されたアプリが一致しないため、この認可をキャンセルしました。",
+            "cancelled": "認可をキャンセルしました。何も変更されていません。",
+            "denied": "Discord で認可が拒否されました。何も変更されていません。",
+            "error": "❌ 認可に失敗しました。しばらくしてからもう一度お試しください。",
+            "expired": "⌛ コードの有効期限が切れました。最初からやり直してください。",
+            "mismatch": "❌ 認可を完了した Discord アカウントがあなたではないため、この認可を拒否しました。自分のアカウントでログインしてからもう一度お試しください。",
+            "scope_missing": "❌ アクティビティの更新に必要な権限が Discord から付与されなかったため、この認可をキャンセルしました。",
+            "success": "✅ 連携が完了しました！これからは {bot} が再生する曲を聴いている間、プロフィールに聴いている曲が表示されます。",
+            "success_hint": "{status} で状態を確認、{disable} で表示を一時停止できます。"
+        },
+        "status": {
+            "active": "表示中：{title}",
+            "disabled": "⏸️ 表示を一時停止中（{enable} で再開）",
+            "enabled": "▶️ 聴いている間は自動で表示されます",
+            "feature_off": "⚠️ このボットでは音楽 Rich Presence が有効になっていません。",
+            "feature_unavailable": "⚠️ 音楽 Rich Presence は現在利用できません。",
+            "hint": "{link} · {enable} · {disable} · {disconnect}",
+            "idle": "現在表示しているアクティビティはありません。",
+            "linked": "✅ 連携済み",
+            "needs_reconnect": "🔌 認可が失効しました。再連携が必要です",
+            "title": "音楽 Rich Presence",
+            "unlinked": "未連携"
+        },
+        "toggle": {
+            "disabled": "⏸️ 表示を一時停止しました。現在表示中のアクティビティも消去されます。",
+            "enabled": "▶️ 表示を再開しました。聴いている曲が表示されます。",
+            "not_linked": "❌ まず {command} で Rich Presence を連携してください。"
+        }
+    },
     "queue": {
         "empty_hint": "キューは空です",
         "now_playing": "再生中",

@@ -2648,6 +2648,32 @@
                     "level": "レベル"
                 }
             }
+        },
+        "music_presence": {
+            "disable": {
+                "desc": "聴いている曲の表示を一時停止する（連携は維持）",
+                "name": "無効化"
+            },
+            "disconnect": {
+                "desc": "連携を解除して保存されている認可を削除する",
+                "name": "連携解除"
+            },
+            "enable": {
+                "desc": "聴いている曲の表示を再開する",
+                "name": "有効化"
+            },
+            "link": {
+                "desc": "Rich Presence の説明を見て連携する",
+                "name": "連携"
+            },
+            "root": {
+                "desc": "聴いている曲を Discord のプロフィールに表示する（実験的）",
+                "name": "音楽ステータス"
+            },
+            "status": {
+                "desc": "Rich Presence の連携状態を表示する",
+                "name": "状態"
+            }
         }
     },
     "muteleaderboard": {

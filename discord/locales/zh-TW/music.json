@@ -252,6 +252,96 @@
         "up_next": "接下來",
         "votes": "跳過投票 {votes}/{required}"
     },
+    "presence": {
+        "activity": {
+            "paused": "⏸️ 已暫停 · {state}",
+            "paused_plain": "⏸️ 已暫停",
+            "radio": "{artist} · 📻 {station}",
+            "radio_plain": "📻 {station}"
+        },
+        "btn": {
+            "authorize": "同意並取得授權碼",
+            "link": "連結 Rich Presence",
+            "open_discord": "開啟 Discord 授權頁",
+            "reconnect": "重新連結",
+            "retry": "再試一次"
+        },
+        "consent": {
+            "already_linked": "你已經連結過了；繼續授權會以新的授權取代目前的連結。",
+            "control": "隨時可以用 {disable} 暫停顯示，或用 {disconnect} 解除連結並刪除 {bot} 保存的權杖；也可以到 Discord「使用者設定 › 授權的應用程式」移除授權。",
+            "control_heading": "隨時可以關閉",
+            "experimental": "實驗性功能：使用 Discord 尚未公開的 API，Discord 可能隨時變更或停用；屆時這個功能會自動停止，播放音樂不受影響。",
+            "never": "不會讀取或修改你的好友與關係、不會傳送邀請或訊息，也不會使用其他社交功能。",
+            "never_heading": "{bot} 不會做的事",
+            "title": "音樂 Rich Presence（實驗性）",
+            "uses": "只使用你的身分（確認授權的是你本人）與活動狀態更新。",
+            "uses_heading": "{bot} 實際使用的權限",
+            "what": "你在語音頻道聽 {bot} 播放的音樂時，{bot} 會更新你的 Discord 活動狀態，顯示正在聆聽的歌名、歌手、封面與進度；停止收聽後就會清除。",
+            "what_heading": "會發生什麼事",
+            "why": "Discord 目前只把「更新活動狀態」包在一組社交權限（sdk.social_layer_presence）裡一起授權，所以授權頁列出的社交權限會比 {bot} 實際需要的多。",
+            "why_heading": "為什麼 Discord 會要求額外的社交權限"
+        },
+        "device": {
+            "code": "你的授權碼",
+            "expires": "授權碼將在 {time}失效",
+            "private": "這組授權碼只屬於你，請不要分享給別人",
+            "steps": "1. 點下方按鈕開啟 Discord 授權頁（或前往 {url} 輸入授權碼）\n2. 確認授權碼相同，並確認登入的是你自己的帳號\n3. 按下授權；完成後這則訊息會自動更新",
+            "title": "在 Discord 完成授權",
+            "waiting": "⏳ 等待授權中…"
+        },
+        "disconnect": {
+            "done": "✅ 已解除連結：{bot} 保存的權杖已刪除，目前顯示的活動狀態也已清除。",
+            "kept_grant": "Discord 上的應用程式授權沒有自動撤銷，因為它也用於這個 Bot 的其他功能；如果想一併移除，請到 Discord「使用者設定 › 授權的應用程式」。",
+            "not_linked": "你目前沒有連結 Rich Presence。",
+            "revoked": "Discord 上的授權也已撤銷。"
+        },
+        "err": {
+            "busy": "❌ 目前有太多授權請求，請稍後再試。",
+            "disabled": "❌ 這個 Bot 沒有啟用音樂 Rich Presence。",
+            "not_yours": "❌ 這不是你的授權流程。",
+            "start_failed": "❌ 無法向 Discord 取得授權碼，請稍後再試。",
+            "unavailable": "❌ 音樂 Rich Presence 目前無法使用，請稍後再試。"
+        },
+        "intro": {
+            "body": "連結 Rich Presence 後，你聽 {bot} 播放的歌時，Discord 個人檔案會顯示正在聆聽的歌曲。這是選用功能，不連結也不會有任何影響。",
+            "footer": "這則提示只會出現一次，之後隨時可以用 {command} 查看說明。",
+            "listeners": "給：{users}",
+            "title": "把正在聽的歌顯示在個人檔案上"
+        },
+        "reconnect": {
+            "body": "{bot} 的 Rich Presence 授權已失效或被撤銷，暫時無法更新你的活動狀態。重新連結即可恢復；不需要的話可以忽略，或用 {disconnect} 移除。",
+            "title": "Rich Presence 需要重新連結"
+        },
+        "result": {
+            "app_mismatch": "❌ 授權的應用程式不符，已取消這次授權。",
+            "cancelled": "已取消授權，沒有做任何變更。",
+            "denied": "你在 Discord 拒絕了授權，沒有做任何變更。",
+            "error": "❌ 授權失敗，請稍後再試。",
+            "expired": "⌛ 授權碼已過期，請重新開始。",
+            "mismatch": "❌ 完成授權的 Discord 帳號不是你本人，已拒絕這次授權。請登入自己的帳號後再試一次。",
+            "scope_missing": "❌ Discord 沒有給予更新活動狀態所需的權限，已取消這次授權。",
+            "success": "✅ 連結完成！之後你聽 {bot} 播放的歌時，個人檔案會顯示正在聆聽的歌曲。",
+            "success_hint": "可以用 {status} 查看狀態，或用 {disable} 暫停顯示。"
+        },
+        "status": {
+            "active": "目前顯示：{title}",
+            "disabled": "⏸️ 已暫停顯示（{enable} 可重新開啟）",
+            "enabled": "▶️ 收聽時會自動顯示",
+            "feature_off": "⚠️ 這個 Bot 目前沒有啟用音樂 Rich Presence。",
+            "feature_unavailable": "⚠️ 音樂 Rich Presence 目前無法使用。",
+            "hint": "{link} · {enable} · {disable} · {disconnect}",
+            "idle": "目前沒有顯示任何活動。",
+            "linked": "✅ 已連結",
+            "needs_reconnect": "🔌 授權已失效，需要重新連結",
+            "title": "音樂 Rich Presence",
+            "unlinked": "尚未連結"
+        },
+        "toggle": {
+            "disabled": "⏸️ 已暫停顯示，目前顯示的活動狀態也會清除。",
+            "enabled": "▶️ 已重新開啟，收聽時會顯示正在聽的歌。",
+            "not_linked": "❌ 請先用 {command} 連結 Rich Presence。"
+        }
+    },
     "queue": {
         "empty_hint": "隊列是空的",
         "now_playing": "正在播放",

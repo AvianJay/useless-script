@@ -24,6 +24,7 @@ from functools import partial
 from urllib.parse import urlparse, quote
 import i18n
 from i18n import t
+import music_presence
 
 ALLOWED_DOMAINS = [
     "youtube.com",
@@ -73,6 +74,10 @@ LRCLIB_BASE_URL = "https://lrclib.net/api"
 LRCLIB_CLIENT_NAME = "discord-music-bot"
 LYRICS_TIMEOUT_SECONDS = 10
 LYRICS_PAGE_CHARS = 1800
+
+# Rich Presence：換歌、seek、暫停後 player.position 要等 Lavalink 下一次回報（約 5 秒）才準，
+# 這段時間改用操作當下記下的位置推算
+PRESENCE_ANCHOR_TRUST_SECONDS = 6.0
 
 NO_PINGS = discord.AllowedMentions.none()
 
@@ -958,6 +963,15 @@ class Music(commands.GroupCog,
         self._shutdown_started = False
         self._locks: dict[int, asyncio.Lock] = {}
         self._autocomplete_cache: OrderedDict[str, tuple[float, list]] = OrderedDict()
+        # (歌曲物件, 位置毫秒, time.monotonic(), 是否暫停)
+        self._presence_anchors: dict[int, tuple[Any, int, float, bool]] = {}
+        self._presence = music_presence.PresenceManager(
+            bot=bot,
+            config=config,
+            snapshot_provider=self._presence_snapshot,
+            channel_provider=self._presence_channel,
+        )
+        music_presence.set_manager(self._presence)
 
     # ========== 共用小工具 ==========
 
@@ -997,6 +1011,144 @@ class Music(commands.GroupCog,
             self._spawn(emit(guild_id))
         except Exception:
             pass
+
+    # ========== Rich Presence（實驗性，見 music_presence.py） ==========
+    # 這裡只擷取播放狀態交給 music_presence；掛鉤都是同步的，不會在伺服器鎖內等待網路，
+    # 任何錯誤都吞掉，不影響播放。
+
+    def _presence_ready(self) -> bool:
+        try:
+            return self._presence.ready()
+        except Exception:
+            return False
+
+    def _presence_anchor(self, guild_id: int, track, position: Any = 0, *, paused: bool = False) -> None:
+        if track is None:
+            self._presence_anchors.pop(guild_id, None)
+            return
+        try:
+            position = max(0, int(position or 0))
+        except (TypeError, ValueError):
+            position = 0
+        self._presence_anchors[guild_id] = (track, position, time.monotonic(), paused)
+
+    def _presence_position(self, guild_id: int, player, track, *, paused: bool) -> int:
+        """目前播放位置；剛換歌、seek 或暫停時優先用操作當下記下的位置。"""
+        anchor = self._presence_anchors.get(guild_id)
+        if anchor is not None and anchor[0] is track:
+            _, position, anchored_at, anchor_paused = anchor
+            length = _track_length(track)
+            if paused and anchor_paused:
+                return min(position, length) if length else position
+            age = time.monotonic() - anchored_at
+            if not paused and not anchor_paused and age < PRESENCE_ANCHOR_TRUST_SECONDS:
+                estimate = int(position + age * 1000 * _player_rate(player))
+                return min(estimate, length) if length else estimate
+        return _player_position(player, track)
+
+    def _presence_snapshot(self, guild_id: int, *, channel=None) -> Optional["music_presence.PlaybackSnapshot"]:
+        guild = self.bot.get_guild(guild_id)
+        session = get_session(guild_id)
+        player = getattr(guild, "voice_client", None) if guild is not None else None
+        if session is None or session.closing or player is None:
+            return None
+        voice_channel = channel if channel is not None else getattr(player, "channel", None)
+        if voice_channel is None:
+            return None
+        listeners = frozenset(self._listener_ids(voice_channel))
+        snapshot_cls = music_presence.PlaybackSnapshot
+        station = self._get_station(session.radio_station)
+        track = getattr(player, "current", None)
+        if station is None and track is None:
+            return snapshot_cls(guild_id=guild_id, listeners=listeners)
+        paused = bool(getattr(player, "is_paused", False))
+        state = music_presence.STATE_PAUSED if paused else music_presence.STATE_PLAYING
+        if station is not None:
+            info = self._get_radio_info(station.key)
+            try:
+                duration = max(0, int(info.get("duration") or 0))
+            except (TypeError, ValueError):
+                duration = 0
+            return snapshot_cls(
+                guild_id=guild_id,
+                listeners=listeners,
+                state=state,
+                title=str(info.get("title") or info.get("display") or ""),
+                artist=str(info.get("artist") or ""),
+                album=str(info.get("album") or ""),
+                url=info.get("url") or station.website,
+                artwork=_media_url(info.get("thumbnail")) or _media_url(station.image),
+                station=station.display_name,
+                length_ms=duration,
+                radio_started_at_ms=music_presence.parse_iso_ms(info.get("start_time")),
+                is_stream=True,
+            )
+        # _track_title / _track_author 會跳脫 Markdown（給訊息用），活動文字要用純文字版本
+        return snapshot_cls(
+            guild_id=guild_id,
+            listeners=listeners,
+            state=state,
+            title=_plain_title(track, music_presence.ACTIVITY_TEXT_LIMIT),
+            artist=str(getattr(track, "author", None) or ""),
+            url=getattr(track, "uri", None),
+            artwork=_artwork(track),
+            source=_source_label(track),
+            length_ms=_track_length(track),
+            position_ms=self._presence_position(guild_id, player, track, paused=paused),
+            rate=_player_rate(player),
+            is_stream=_is_stream(track),
+        )
+
+    def _presence_channel(self, guild_id: int):
+        """沒有互動可回覆時（例如有人加入語音頻道），提示與通知改發在這個工作階段的音樂頻道。"""
+        guild = self.bot.get_guild(guild_id)
+        session = get_session(guild_id)
+        if guild is None or session is None or session.closing:
+            return None
+        channel = session.text_channel
+        return channel if self._can_post(channel, guild) else None
+
+    def _presence_sync(self, guild_id: int, *, channel=None, settle: bool = False) -> None:
+        if not self._presence_ready():
+            return
+        try:
+            snapshot = self._presence_snapshot(guild_id, channel=channel)
+            self._presence.update_guild(guild_id, snapshot, settle=settle)
+        except Exception as e:
+            log(f"Rich Presence sync failed: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
+
+    def _presence_offer_intro(self, guild_id: int, user_ids=None) -> None:
+        if not self._presence_ready():
+            return
+        try:
+            self._presence.offer_intro(guild_id, user_ids)
+        except Exception as e:
+            log(f"Rich Presence introduction failed: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
+
+    def _presence_note_voice(self, member, after) -> None:
+        if getattr(member, "bot", False) or not self._presence_ready():
+            return
+        try:
+            self._presence.note_voice_state(member.id, member.guild.id, getattr(after, "channel", None) is not None)
+        except Exception as e:
+            log(f"Rich Presence voice tracking failed: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
+
+    async def _presence_after_interaction(self, interaction: discord.Interaction) -> None:
+        """斜線指令之後：同步狀態，第一次收聽的人直接收到私人的介紹（不在頻道洗版）。"""
+        guild = getattr(interaction, "guild", None)
+        if guild is None or not self._presence_ready():
+            return
+        try:
+            self._presence_sync(guild.id)
+            await self._presence.offer_intro_ephemeral(interaction)
+        except Exception as e:
+            log(f"Rich Presence introduction failed: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
+
+    async def _presence_shutdown(self) -> None:
+        try:
+            await self._presence.shutdown()
+        except Exception as e:
+            log(f"Rich Presence shutdown failed: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
 
     # ========== 播放狀態保存與還原 ==========
 
@@ -1499,6 +1651,7 @@ class Music(commands.GroupCog,
                     )
                     await player.play(track_to_play, start=start_position)
                     session.track_started_at = time.time()
+                    self._presence_anchor(guild.id, track_to_play, start_position)
                     self._start_restore_confirmation_timeout(guild, pending)
                     if saved.get("paused"):
                         await player.set_pause(True)
@@ -1574,8 +1727,12 @@ class Music(commands.GroupCog,
 
     def _vote_pool(self, player) -> set[int]:
         """可以投票跳過的人：頻道內沒有拒聽的真人。"""
+        return self._listener_ids(getattr(player, "channel", None))
+
+    def _listener_ids(self, channel) -> set[int]:
+        """頻道內沒有拒聽的真人（投票跳過與 Rich Presence 共用）。"""
         pool: set[int] = set()
-        for member in self._human_members(getattr(player, "channel", None)):
+        for member in self._human_members(channel):
             voice = getattr(member, "voice", None)
             if voice is not None and (getattr(voice, "self_deaf", False) or getattr(voice, "deaf", False)):
                 continue
@@ -1743,6 +1900,8 @@ class Music(commands.GroupCog,
             session.idle_deadline = time.time() + IDLE_TIMEOUT_SECONDS
             session.idle_task = self._spawn(self._idle_timeout(guild.id))
         self._schedule_panel(guild.id, repost=session.halted)
+        # 隊列播完或連續失敗（_halt）：清除聽眾的活動狀態
+        self._presence_sync(guild.id)
 
     @staticmethod
     def _leave_idle(session: MusicSession) -> None:
@@ -1814,6 +1973,9 @@ class Music(commands.GroupCog,
             session = registered
         if registered is session and session is not None:
             sessions.pop(guild_id, None)
+            self._presence_anchors.pop(guild_id, None)
+        # 以目前登記的工作階段重新同步：被拆掉的就清除；已經有新的工作階段接手則不會誤刪它的狀態
+        self._presence_sync(guild_id)
         radio_station = session.radio_station if session else None
         if session is not None:
             session.closing = True
@@ -2043,6 +2205,7 @@ class Music(commands.GroupCog,
         session.halted = False
         session.skip_votes.clear()
         session.track_started_at = time.time()
+        self._presence_anchor(guild.id, track, start)
         self._leave_idle(session)
         return True
 
@@ -2257,6 +2420,12 @@ class Music(commands.GroupCog,
     @commands.Cog.listener()
     async def on_ready(self):
         """初始化 Lavalink / NodeLink 節點（Lyra 自動辨識後端）。"""
+        # Rich Presence 獨立於節點：功能關閉或設定不完整時 start() 什麼也不做
+        try:
+            self._presence.start()
+        except Exception as e:
+            log(f"Rich Presence failed to start: {type(e).__name__}: {e}", level=logging.WARNING, module_name="Music")
+        on_close_tasks.add(self._presence_shutdown)
         if self._nodes_initialized:
             return
         self._nodes_initialized = True
@@ -2464,6 +2633,7 @@ class Music(commands.GroupCog,
                 continue
             self._radio_last_announced[guild_id] = signature
             self._schedule_panel(guild_id, repost=True)
+            self._presence_sync(guild_id)
 
     def _parse_listen_moe_payload(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
         song = payload.get("song") or {}
@@ -2579,6 +2749,7 @@ class Music(commands.GroupCog,
         if previous_station and previous_station != station.key:
             await self._stop_radio_listener_if_unused(previous_station)
         self._schedule_panel(guild.id, repost=True)
+        self._presence_sync(guild.id)
 
     async def _recover_radio_stream(self, guild, player, session: MusicSession, station: RadioStation) -> None:
         started_at = session.track_started_at
@@ -2756,6 +2927,9 @@ class Music(commands.GroupCog,
                 except Exception as e:
                     log(f"Failed to send shutdown music notification: {e}", level=logging.WARNING, module_name="Music", guild=guild)
 
+        # 播放都收掉之後：取消授權流程，並在時限內清除所有聽眾的活動狀態
+        await self._presence_shutdown()
+
     # ========== Discord 事件 ==========
 
     @commands.Cog.listener()
@@ -2767,6 +2941,8 @@ class Music(commands.GroupCog,
     async def _on_voice_state_update_impl(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
         guild = member.guild
         guild_id = guild.id
+        # 任何伺服器的語音變化都要記：同一帳號同時只會在一個語音頻道，避免舊事件蓋掉新的活動
+        self._presence_note_voice(member, after)
 
         if member.id == self._bot_user_id():
             if before.channel and not after.channel:
@@ -2802,6 +2978,9 @@ class Music(commands.GroupCog,
                     if session.owner_id is not None and not owner_here:
                         self._start_owner_grace(guild, session)
                     self._schedule_panel(guild_id)
+                    # 聽眾換成新頻道裡的人（player.channel 可能還沒更新）
+                    self._presence_sync(guild_id, channel=after.channel)
+                    self._presence_offer_intro(guild_id)
             return
 
         player: lava_lyra.Player = guild.voice_client
@@ -2826,7 +3005,12 @@ class Music(commands.GroupCog,
         if session is None or session.closing or getattr(member, "bot", False):
             return
 
+        # 加入、離開、拒聽、取消拒聽都會改變聽眾名單
+        self._presence_sync(guild_id)
+
         if now_in and not was_in:
+            # 加入正在播放的頻道也算開始收聽
+            self._presence_offer_intro(guild_id, (member.id,))
             if session.owner_id is None:
                 self._set_owner(guild, session, member, notice="music.notice.owner_claimed_auto")
             elif session.owner_id == member.id:
@@ -2879,6 +3063,14 @@ class Music(commands.GroupCog,
             log("Received TrackStart without a track", level=logging.WARNING, module_name="Music", guild=guild)
             return
         self._schedule_panel(guild.id, repost=True)
+        current = getattr(player, "current", None)
+        anchor = self._presence_anchors.get(guild.id)
+        if current is not None and (anchor is None or anchor[0] is not current):
+            # 不是經由 _play_track 開始的歌（_play_track 已記下起點）：從頭開始
+            self._presence_anchor(guild.id, current, 0)
+        # 換歌、循環、自動播放、還原都會走到這裡；幾秒後再用 Lavalink 回報的位置校正一次
+        self._presence_sync(guild.id, settle=True)
+        self._presence_offer_intro(guild.id)
 
     @commands.Cog.listener()
     async def on_lyra_track_exception(self, player: lava_lyra.Player, track: Optional[lava_lyra.Track], exception: Any):
@@ -2944,28 +3136,33 @@ class Music(commands.GroupCog,
         if voice_client is not None and voice_client is not player:
             return  # 已被換掉的播放器（例如還原改用其他節點重試）送來的遲到事件
 
-        if session.radio_station:
-            station = self._get_station(session.radio_station)
-            if station and not reason_key.endswith(("stopped", "replaced", "cleanup")):
-                await self._recover_radio_stream(guild, player, session, station)
-            return
+        try:
+            if session.radio_station:
+                station = self._get_station(session.radio_station)
+                if station and not reason_key.endswith(("stopped", "replaced", "cleanup")):
+                    await self._recover_radio_stream(guild, player, session, station)
+                return
 
-        # stopped / replaced / cleanup 由觸發它們的指令自己處理下一步
-        if reason_key.endswith("finished"):
-            async with self._lock_for(guild_id):
-                if session.closing or getattr(player, "current", None) is not None:
-                    return
-                session.consecutive_failures = 0
-                session.tracks_played += 1
-                await self._advance(guild, player, session, finished=track)
-            return
+            # stopped / replaced / cleanup 由觸發它們的指令自己處理下一步
+            if reason_key.endswith("finished"):
+                async with self._lock_for(guild_id):
+                    if session.closing or getattr(player, "current", None) is not None:
+                        return
+                    session.consecutive_failures = 0
+                    session.tracks_played += 1
+                    await self._advance(guild, player, session, finished=track)
+                return
 
-        if reason_key.endswith("loadfailed"):
-            async with self._lock_for(guild_id):
-                if session.closing or getattr(player, "current", None) is not None:
-                    return
-                log(f"Track failed to load: {session.last_error or 'unknown error'}", level=logging.WARNING, module_name="Music", guild=guild)
-                await self._handle_track_failure(guild, player, session, track)
+            if reason_key.endswith("loadfailed"):
+                async with self._lock_for(guild_id):
+                    if session.closing or getattr(player, "current", None) is not None:
+                        return
+                    log(f"Track failed to load: {session.last_error or 'unknown error'}", level=logging.WARNING, module_name="Music", guild=guild)
+                    await self._handle_track_failure(guild, player, session, track)
+        finally:
+            # 播完、跳過到沒有下一首、停止都會經過這裡（已離開伺服器鎖）：
+            # player.current 此時是下一首或 None，同步後隊列播完就會清除活動狀態
+            self._presence_sync(guild_id)
 
     # ========== 操作前置檢查 ==========
 
@@ -3340,12 +3537,17 @@ class Music(commands.GroupCog,
         if not target and not paused:
             return _fail("not_paused", t("music.err.not_paused"))
         await ack()
+        current = getattr(player, "current", None)
+        position = self._presence_position(guild.id, player, current, paused=paused)
         try:
             await player.set_pause(target)
         except Exception as e:
             key = "music.err.pause_failed" if target else "music.err.resume_failed"
             return _fail("failed", t(key, error=_truncate(str(e), 200)))
         self._schedule_panel(guild.id)
+        # 繼續播放後 player.position 會把暫停的時間也算進去，先用暫停當下的位置
+        self._presence_anchor(guild.id, current, position, paused=target)
+        self._presence_sync(guild.id, settle=not target)
         return Reply(content=t("music.msg.paused") if target else t("music.msg.resumed"), refresh=True)
 
     async def op_stop(self, guild, member, *, ack: AckCallback = _noop) -> Reply:
@@ -3487,6 +3689,8 @@ class Music(commands.GroupCog,
         except Exception as e:
             return _fail("failed", t("music.err.seek_failed", error=_truncate(str(e), 200)))
         self._schedule_panel(guild.id)
+        self._presence_anchor(guild.id, current, target, paused=bool(getattr(player, "is_paused", False)))
+        self._presence_sync(guild.id, settle=True)
         return Reply(content=t("music.msg.seeked", position=_fmt_duration(target), length=_fmt_duration(length)), refresh=True)
 
     async def op_filter(self, guild, member, preset: str, *, ack: AckCallback = _noop) -> Reply:
@@ -3496,6 +3700,9 @@ class Music(commands.GroupCog,
         if preset not in FILTER_PRESETS:
             return _fail("invalid", t("music.err.invalid_filter"))
         await ack()
+        current = getattr(player, "current", None)
+        paused = bool(getattr(player, "is_paused", False))
+        position = self._presence_position(guild.id, player, current, paused=paused) if current is not None else 0
         try:
             await self._apply_filter_preset(player, preset)
         except Exception as e:
@@ -3503,6 +3710,9 @@ class Music(commands.GroupCog,
             return _fail("failed", t("music.err.filter_failed", error=_truncate(str(e), 200)))
         session.filter_preset = preset
         self._schedule_panel(guild.id)
+        # 變速（Nightcore、Vaporwave）會改變剩餘時間：以切換當下的位置重新計算
+        self._presence_anchor(guild.id, current, position, paused=paused)
+        self._presence_sync(guild.id, settle=True)
         if preset == "off":
             return Reply(content=t("music.msg.filter_off"), refresh=True)
         return Reply(content=t("music.msg.filter_set", filter=f"{FILTER_EMOJIS.get(preset, '')} {t(FILTER_LABEL_KEYS[preset])}"), refresh=True)
@@ -4585,6 +4795,8 @@ class Music(commands.GroupCog,
 
         reply = await self._safe(op(ack))
         await self._send_interaction(interaction, reply)
+        if reply.ok:
+            await self._presence_after_interaction(interaction)
 
     def _panel_dialog(self, guild, member, action: str) -> Reply:
         if action == "queue":
@@ -5117,6 +5329,7 @@ class Music(commands.GroupCog,
                         own_pending = self._arm_restore_confirmation(guild, player, track_to_play, interaction.channel)
                         await player.play(track_to_play, start=start_position)
                         session.track_started_at = time.time()
+                        self._presence_anchor(guild_id, track_to_play, start_position)
                         session.halted = False
                         self._leave_idle(session)
                         self._start_restore_confirmation_timeout(guild, own_pending)
@@ -5354,4 +5567,48 @@ class Music(commands.GroupCog,
         await self._run_ctx(ctx, lambda ack: self.op_claim(ctx.guild, ctx.author, ack=ack))
 
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
+class MusicPresenceCommands(commands.GroupCog,
+                            group_name=app_commands.locale_str("music-presence", i18n_key="cmd.music.music_presence.root.name"),
+                            group_description=app_commands.locale_str("Show the music you listen to on your Discord profile (experimental)", i18n_key="cmd.music.music_presence.root.desc")):
+    """音樂 Rich Presence 的個人設定（授權是每位使用者全域一份，所以私訊 Bot 也能用）。
+
+    /music 已經有 24 個指令加上 session 群組，達到 Discord 每個群組 25 個子項的上限，
+    再加子群組會讓整組指令無法同步，所以獨立成 /music-presence。
+    """
+
+    def __init__(self, bot):
+        super().__init__()
+        self.bot = bot
+
+    @app_commands.command(name=app_commands.locale_str("link", i18n_key="cmd.music.music_presence.link.name"), description=app_commands.locale_str("Learn what Rich Presence does and link it", i18n_key="cmd.music.music_presence.link.desc"))
+    async def link(self, interaction: discord.Interaction):
+        """說明並開始連結（也是首次介紹被關掉後的入口）。"""
+        await music_presence.open_consent(interaction)
+
+    @app_commands.command(name=app_commands.locale_str("status", i18n_key="cmd.music.music_presence.status.name"), description=app_commands.locale_str("Show your Rich Presence link status", i18n_key="cmd.music.music_presence.status.desc"))
+    async def status(self, interaction: discord.Interaction):
+        """查看連結狀態與目前顯示的內容。"""
+        await music_presence.show_status(interaction)
+
+    @app_commands.command(name=app_commands.locale_str("disconnect", i18n_key="cmd.music.music_presence.disconnect.name"), description=app_commands.locale_str("Unlink Rich Presence and delete the stored authorization", i18n_key="cmd.music.music_presence.disconnect.desc"))
+    async def disconnect(self, interaction: discord.Interaction):
+        """清除目前的活動並刪除保存的授權。"""
+        await music_presence.run_disconnect(interaction)
+
+    @app_commands.command(name=app_commands.locale_str("enable", i18n_key="cmd.music.music_presence.enable.name"), description=app_commands.locale_str("Show what you listen to again", i18n_key="cmd.music.music_presence.enable.desc"))
+    async def enable(self, interaction: discord.Interaction):
+        """重新開啟顯示。"""
+        await music_presence.run_set_enabled(interaction, True)
+
+    @app_commands.command(name=app_commands.locale_str("disable", i18n_key="cmd.music.music_presence.disable.name"), description=app_commands.locale_str("Stop showing what you listen to (keeps the link)", i18n_key="cmd.music.music_presence.disable.desc"))
+    async def disable(self, interaction: discord.Interaction):
+        """暫停顯示，保留連結。"""
+        await music_presence.run_set_enabled(interaction, False)
+
+
+# 公開提示與重新連結通知上的按鈕在重啟後仍然可以按
+bot.add_dynamic_items(music_presence.PresenceLinkButton)
 asyncio.run(bot.add_cog(Music(bot)))
+asyncio.run(bot.add_cog(MusicPresenceCommands(bot)))
