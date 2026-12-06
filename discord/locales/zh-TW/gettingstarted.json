@@ -151,7 +151,7 @@
                 "desc": "在蜜罐頻道發言時自動處置。",
                 "field": {
                     "action": {
-                        "default": "delete {user} 是最後一個被封禁的帳號，不要在這裡講話！, ban {user} 5s 12h [自動封禁] 疑似被盜帳號"
+                        "default": "delete {user} 是最後一個被封禁的帳號，不要在這裡講話！, ban 5s 12h [自動封禁] 疑似被盜帳號"
                     },
                     "channel_id": "陷阱頻道"
                 },

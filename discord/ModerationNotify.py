@@ -46,6 +46,21 @@ class ResponseAppealView(i18n.I18nView):
     def __init__(self):
         super().__init__(timeout=None)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 申訴頻道的按鈕會以伺服器名義私訊申訴人、或把人加入黑名單，
+        # 只有具備懲處或管理伺服器權限的人能操作，不能只靠頻道可見性
+        permissions = interaction.permissions
+        if (
+            permissions.administrator
+            or permissions.manage_guild
+            or permissions.ban_members
+            or permissions.kick_members
+            or permissions.moderate_members
+        ):
+            return True
+        await interaction.response.send_message(t("common.err.no_permission"), ephemeral=True)
+        return False
+
     @discord.ui.button(label=i18n.K("moderationnotify.btn.respond_appeal"), style=discord.ButtonStyle.primary, emoji="⚖️", custom_id="response_appeal_button")
     async def response_appeal_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         origself = self
@@ -169,6 +184,10 @@ class AppealView(i18n.I18nView):
         guild = bot.get_guild(guild_id)
         if not guild:
             await interaction.response.send_message(t("moderationnotify.msg.guild_not_found"), ephemeral=True)
+            return
+        # 舊的私訊按鈕在被加入黑名單後仍然存在，送出前要再檢查一次
+        if interaction.user.id in get_server_config(guild_id, "appeal_blacklist", []):
+            await interaction.response.send_message(t("moderationnotify.msg.appeal_blacklisted_hint"), ephemeral=True)
             return
         if guild.get_member(interaction.user.id) is None:
             if not guild.fetch_ban(interaction.user.id):

@@ -756,7 +756,13 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
         embed = discord.Embed(title=t("oxwu.embed.status_title"), color=discord.Color.blue())
         proxy_connected = bool(getattr(self.proxy_client, "_socket", None) and self.proxy_client._socket.connected)
         embed.add_field(name="Socket.IO", value=t("oxwu.value.connected") if proxy_connected else t("oxwu.value.disconnected"), inline=True)
-        embed.add_field(name="Proxy API", value=self.api_url or "not set", inline=False)
+        # 內部 API 位址只給 Bot 擁有者看，一般使用者只需要知道有沒有設定
+        is_bot_owner = interaction.user.id in (config("owners", []) or [])
+        if is_bot_owner:
+            proxy_value = self.api_url or "not set"
+        else:
+            proxy_value = "configured" if self.api_url else "not set"
+        embed.add_field(name="Proxy API", value=proxy_value, inline=False)
         embed.add_field(name="API Key", value="configured" if self.api_key else "missing", inline=True)
         embed.add_field(name=t("oxwu.field.last_warning_time"), value=self.last_warning_time or t("common.state.none"), inline=True)
         embed.add_field(name=t("oxwu.field.last_report_time"), value=self.last_report_time or t("common.state.none"), inline=True)

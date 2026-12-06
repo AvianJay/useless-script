@@ -1248,6 +1248,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.command(name=app_commands.locale_str("check_relation", i18n_key="cmd.serverwebverify.webverify.check_relation.name"), description=app_commands.locale_str("Check a user's related accounts", i18n_key="cmd.serverwebverify.webverify.check_relation.desc"))
     @app_commands.describe(user=app_commands.locale_str("The user to check", i18n_key="cmd.serverwebverify.webverify.check_relation.param.user"))
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def check_relation(self, interaction: discord.Interaction, user: discord.User):
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -1396,6 +1397,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
         description=app_commands.locale_str("Preview and confirm a relation blacklist scan", i18n_key="cmd.serverwebverify.webverify.relation_blacklist.scan.desc"),
     )
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def relation_blacklist_scan(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         guild_config = get_server_config(interaction.guild.id, "webverify_config", {})
@@ -1414,6 +1416,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.command(name=app_commands.locale_str("relation_action", i18n_key="cmd.serverwebverify.webverify.relation_action.name"), description=app_commands.locale_str("Act on a user and their related accounts", i18n_key="cmd.serverwebverify.webverify.relation_action.desc"))
     @app_commands.describe(user=app_commands.locale_str("Choose a user", i18n_key="cmd.serverwebverify.webverify.relation_action.param.user"), action=app_commands.locale_str("The action to run (same format as !moderate)", i18n_key="cmd.serverwebverify.webverify.relation_action.param.action"))
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def relation_action(self, interaction: discord.Interaction, user: discord.Member, action: str):
         if "Moderate" not in modules:
             await interaction.response.send_message(t("serverwebverify.err.moderate_not_enabled"), ephemeral=True)
@@ -1599,6 +1602,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.command(name=app_commands.locale_str("manual-check-country", i18n_key="cmd.serverwebverify.webverify.manual_check_country.name"), description=app_commands.locale_str("Manually check a user's region", i18n_key="cmd.serverwebverify.webverify.manual_check_country.desc"))
     @app_commands.describe(user=app_commands.locale_str("Choose a user", i18n_key="cmd.serverwebverify.webverify.manual_check_country.param.user"))
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def manual_check_country(self, interaction: discord.Interaction, user: discord.Member = None):
         await interaction.response.defer(ephemeral=True)
         guild_config = get_server_config(interaction.guild.id, "webverify_config")
@@ -1687,6 +1691,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.command(name=app_commands.locale_str("force-verify", i18n_key="cmd.serverwebverify.webverify.force_verify.name"), description=app_commands.locale_str("Force a user to verify", i18n_key="cmd.serverwebverify.webverify.force_verify.desc"))
     @app_commands.describe(user=app_commands.locale_str("The user to force-verify", i18n_key="cmd.serverwebverify.webverify.force_verify.param.user"))
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def force_verify(self, interaction: discord.Interaction, user: discord.Member):
         success, message = await force_verify_user(interaction.guild, user)
         if success:
@@ -1697,6 +1702,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.command(name=app_commands.locale_str("start-force-verify", i18n_key="cmd.serverwebverify.webverify.start_force_verify.name"), description=app_commands.locale_str("Start forcing verification for all newly joined members", i18n_key="cmd.serverwebverify.webverify.start_force_verify.desc"))
     @app_commands.describe(duration=app_commands.locale_str("How long forced verification lasts (?h?m?s...)", i18n_key="cmd.serverwebverify.webverify.start_force_verify.param.duration"))
     @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def start_force_verify(self, interaction: discord.Interaction, duration: str):
         try:
             seconds = timestr_to_seconds(duration)

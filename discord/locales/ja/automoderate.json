@@ -16,7 +16,7 @@
     },
     "default_action": {
         "invite_link": "delete {user} 他のサーバーへの招待リンクを投稿しないでください。",
-        "scamtrap": "delete {user} は最後に禁止されたアカウントです。ここでは話さないでください！, ban {user} 5s 12h [自動禁止] 乗っ取りの疑いのあるアカウント",
+        "scamtrap": "delete {user} は最後に禁止されたアカウントです。ここでは話さないでください！, ban 5s 12h [自動禁止] 乗っ取りの疑いのあるアカウント",
         "spam": "mute 10m スパムの自動ミュート, delete {user} スパムを送信しないでください。",
         "uispam": "delete {user} ユーザーインストールアプリのコマンドを乱用しないでください。, mute 10m ユーザーインストールコマンドの乱用",
         "voice_spam": "mute 10m ボイス入退室スパムの自動ミュート"

@@ -37,7 +37,7 @@
         "trigger_disabled": "❌ 無効\nスコープ: {scope}",
         "trigger_enabled": "✅ 有効 - {seconds}s 以内に {count} がトリガーされた後、実行: `{action}`\n スコープ: {scope}"
     },
-    "default_trigger_action": "AntiBeast をキック: {time_window}s 以内に {trigger_count} がトリガーされます",
+    "default_trigger_action": "kick AntiBeast: {time_window} 秒以内に {trigger_count} 回トリガー",
     "err": {
         "action_empty": "アクションを空にすることはできません。",
         "action_too_long": "アクションは最大 500 文字にすることができます。",

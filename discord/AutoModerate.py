@@ -146,6 +146,15 @@ AUTOMOD_BOOLEAN_SETTINGS = {"allow_current_server", "log_into_voice_channel"}
 # 處置在「沒有觸發訊息」的情境下執行的功能，必須用 analyze_member_join_action 驗證
 MESSAGELESS_ACTION_FEATURES = {"flagged_user", "anti_voice_spam"}
 
+# 舊版詐騙陷阱預設動作寫成 `ban {user} 5s 12h ...`：{user} 落在時長位置，
+# 解析後變成「永久封禁、不刪訊息」。快速設定精靈曾把這個預設值存進伺服器設定，
+# 所以執行前把 ban 後面的 {user} 拿掉，還原成原本想要的 5 秒封禁＋刪除 12 小時訊息。
+_LEGACY_SCAMTRAP_BAN_RE = re.compile(r"(^|,\s*)ban \{user\} ")
+
+
+def repair_legacy_scamtrap_action(action: str) -> str:
+    return _LEGACY_SCAMTRAP_BAN_RE.sub(r"\1ban ", action)
+
 
 def _subtract_calendar_months(value: datetime, months: int) -> datetime:
     target_month = value.month - months
@@ -2153,7 +2162,9 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         # 詐騙陷阱檢查
         if automod_settings.get("scamtrap", {}).get("enabled", False):
             scamtrap_channel_id = int(automod_settings["scamtrap"].get("channel_id", 0))
-            action = automod_settings["scamtrap"].get("action") or t("automoderate.default_action.scamtrap")
+            action = repair_legacy_scamtrap_action(
+                automod_settings["scamtrap"].get("action") or t("automoderate.default_action.scamtrap")
+            )
             if scamtrap_channel_id != 0 and message.channel.id == scamtrap_channel_id:
                 target = message.author
                 if message.author.bot:

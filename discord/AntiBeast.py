@@ -26,6 +26,19 @@ def default_trigger_action(*, locale: str | None = None) -> str:
     """預設連續觸發處置；`kick` 是 DSL 動作詞，{time_window}/{trigger_count}
     由 _format_trigger_action 在執行前替換，t() 不帶參數所以會原樣保留。"""
     return t("antibeast.default_trigger_action", locale=locale)
+
+
+# 舊版日文預設處置把 DSL 的 `kick` 翻掉了，存進設定後永遠不會執行；
+# 只修正這個完全相同的舊字串，使用者自己寫的動作不動。
+_LEGACY_BROKEN_TRIGGER_ACTIONS = frozenset({
+    "AntiBeast をキック: {time_window}s 以内に {trigger_count} がトリガーされます",  # i18n: skip
+})
+
+
+def repair_legacy_trigger_action(action: str) -> str:
+    if action in _LEGACY_BROKEN_TRIGGER_ACTIONS:
+        return default_trigger_action(locale="ja")
+    return action
 SUPPORTED_ACTION_PREFIXES = {
     "ban",
     "kick",
@@ -118,7 +131,9 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             "enabled": bool(kick_config.get("enabled", False)),
             "threshold": min(max(threshold, 1), 20),
             "time_window": min(max(time_window, 5), 3600),
-            "action": str(kick_config.get("action") or default_trigger_action()).strip()[:500],
+            "action": repair_legacy_trigger_action(
+                str(kick_config.get("action") or default_trigger_action()).strip()[:500]
+            ),
             "only_everyone_here": bool(kick_config.get("only_everyone_here", False)),
         }
 

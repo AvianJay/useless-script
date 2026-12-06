@@ -115,6 +115,9 @@ class Language(commands.GroupCog,
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+    # 上面三個裝飾器在子指令上會被 Discord 忽略（/language 群組本身沒有權限限制），
+    # 必須在執行時檢查，否則任何成員都能改伺服器語言
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def set_server(self, interaction: discord.Interaction, language: str):
         if interaction.guild_id is None:
             await interaction.response.send_message(

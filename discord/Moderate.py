@@ -2072,7 +2072,7 @@ class Moderate(commands.Cog):
 
     @app_commands.command(name=app_commands.locale_str("timeout", i18n_key="cmd.moderate.timeout.name"), description=app_commands.locale_str("Time out a user", i18n_key="cmd.moderate.timeout.desc"))
     @app_commands.describe(user=app_commands.locale_str("Choose a user", i18n_key="cmd.moderate.timeout.param.user"), reason=app_commands.locale_str("Timeout reason (optional)", i18n_key="cmd.moderate.timeout.param.reason"), duration=app_commands.locale_str("Timeout duration (optional, default: 10 minutes)", i18n_key="cmd.moderate.timeout.param.duration"), send_moderation_message=app_commands.locale_str("Also send a moderation announcement", i18n_key="cmd.moderate.timeout.param.send_moderation_message"))
-    @app_commands.default_permissions(mute_members=True)
+    @app_commands.default_permissions(moderate_members=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     async def timeout_user(self, interaction: discord.Interaction, user: discord.Member, reason: str = None, duration: str = "10m", send_moderation_message: bool = False):
         # 先 defer，避免耗時操作導致 interaction 過期
@@ -2124,7 +2124,7 @@ class Moderate(commands.Cog):
         
     @app_commands.command(name=app_commands.locale_str("untimeout", i18n_key="cmd.moderate.untimeout.name"), description=app_commands.locale_str("Remove a user's timeout", i18n_key="cmd.moderate.untimeout.desc"))
     @app_commands.describe(user=app_commands.locale_str("Choose a user", i18n_key="cmd.moderate.untimeout.param.user"))
-    @app_commands.default_permissions(mute_members=True)
+    @app_commands.default_permissions(moderate_members=True)
     async def untimeout_user(self, interaction: discord.Interaction, user: discord.Member):
         await interaction.response.defer()
 
