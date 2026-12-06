@@ -1,349 +1,342 @@
-# 自動返信 - 自動返信
+# 💬 AutoReply — 自動返信 管理員 自動化
 
-AutoReply は、設定したトリガー条件に基づいて、テキスト、埋め込み、ステッカー、リアクション、または遅延メッセージで自動的に返信でき、これを条件ロジックの変数と組み合わせることができます。
+「おはよう」と言われたら「おはよう」と返す、`!roll` と打たれたらサイコロを振る、新メンバーが来たら歓迎カードを出す——そういう繰り返し作業は私に任せてください。変数、条件分岐、計算、Embed、リアクション、遅延メッセージに対応していて、やり込めばミニコマンドを自作し放題です。わかる人にはわかる (｀・ω・´)
 
-> 注意
-> 各ギルドの AutoReply には現在、`up to 3 times per second` というトリガー レート制限があります。
-> テンプレートの構文エラーがある場合、その応答は空の文字列 `""` になり、送信されません。
+| コマンド | 説明 |
+| --- | --- |
+| `/autoreply builder` | 対話式の画面でルールを一歩ずつ作成。既存ルールの閲覧・編集・削除もできます（いちばんおすすめ） |
+| `/autoreply add <mode> <trigger> <response> [reply] [channel_mode] [channels] [random_chance]` | ルールを直接追加します。複数のトリガーや返信は半角カンマ `,` で区切り、返信が複数あればランダムに 1 つ選ばれます |
+| `/autoreply edit <trigger> [new_mode] [new_trigger] [new_response] [reply] [channel_mode] [channels] [random_chance]` | 既存ルールを編集します。入力した項目だけが変わります |
+| `/autoreply quickadd <trigger> [new_trigger] [new_response]` | 既存ルールにトリガーや返信を追加します（重複は自動で除去） |
+| `/autoreply remove <trigger>` | ルールを 1 つ削除します |
+| `/autoreply list` | すべてのルールを一覧表示します |
+| `/autoreply clear` | すべてのルールを削除します。確認ボタンを押せるのは実行した本人だけで、30 秒以内です |
+| `/autoreply test <response>` | 返信テンプレートを展開した結果をプレビューします |
+| `/autoreply template <pack> [merge]` | 組み込みのテンプレートパックを適用します。`merge` の既定は統合で、「いいえ」を選ぶと既存ルールを**すべて上書き**します |
+| `/autoreply export` | すべてのルールを `autoreplies.json` として書き出します |
+| `/autoreply import <file> [merge]` | JSON ファイルから読み込みます。`merge` の既定は「いいえ」で、既存ルールを**丸ごと上書き**します |
+| `/autoreply ignore <mode> <channels>` | 自動返信全体の無視／限定チャンネルを設定します |
+| `/autoreply help` | Discord 内で文法の早見表と追加の例を表示します |
 
-## コマンド
+- すべてのコマンドはサーバー内専用で、既定では「サーバー管理」権限が必要です。
+- `edit`、`quickadd`、`remove` の `trigger` はオートコンプリート対応で、ルールのトリガー一覧全体（例：`おはよう, おはよ`）で選びます。
+- `/gettingstarted` のクイック設定や [サーバーパネル](/panel/) からもルールを管理できます。詳しくは「はじめに」「Web パネル」へ。
 
-- `/自動返信 追加`: 新しい自動返信ルールを追加します
-- `/自動返信 ビルダー`: インタラクティブなビルダーを使用してルールを段階的に構築します
-- `/自動返信 削除`: 自動返信ルールを削除します
-- `/自動返信 編集`: 既存のルールを編集します
-- `/自動返信 クイック追加`: 既存のルールに追加のトリガー/レスポンスを追加します
-- `/自動返信 一覧`: 現在のルールをすべてリストします。
-- `/自動返信 クリア`: すべてのルールをクリアします
-- `/自動返信 テスト`: テンプレートの置換結果をテストします。
-- `/自動返信 テンプレート`: 組み込みテンプレート パックを適用します
-- `/自動返信 エクスポート`: JSON としてエクスポート
-- `/自動返信 インポート`: JSON からインポート
-- `/自動返信 除外`: 無視されるチャンネルを設定します
-- `/自動返信 ヘルプ`: Discord 内のヘルプを表示
+> **注意：**`list`、`test`、`help` の結果と `export` の JSON ファイルはそのままチャンネルに投稿され、全員に見えます。公開したくない場合は別のチャンネルで実行してください。
 
-## ビルダー
+## ルールの動き方
 
-`/自動返信 ビルダー` は、直接調整できる対話型インターフェイスを開きます。
+- メッセージはルールの作成順に 1 つずつ照合され、**最初に一致したルール**で結果が決まり、それ以降は見ません。
+- 一致したらまず発動確率（`random_chance`、1–100、既定 100）を抽選します。外れたら今回は何も返さず、次のルールに回すことも**しません**。
+- `reply` がオンなら、Discord の「返信」として元のメッセージにぶら下げて送ります。
+- Bot のメッセージと DM では発動しません。そのチャンネルで私に発言権限がない場合も返信しません。
+- サーバーごとに自動返信は 1 秒あたり最大 3 件（遅延メッセージも含む）で、超えた分は捨てられます。
+- ルール数はサーバーごとに既定で最大 50 件。足りなければサポートサーバーで Bot オーナーに相談してください。
+- トリガーの照合は**大文字・小文字を区別**します。ただし別々のルールで同じトリガーは使えません（重複判定では大文字・小文字を区別せず、連続した空白は 1 つとみなします）。
+- テンプレートに文法エラーがあると、その返信は空になって送信されません。builder は保存時に文法をチェックしてエラーを止めますが、`add` と `edit` はチェックしないので、先に `test` しておきましょう。
 
-- トリガーワード
-- 返信内容
-- トリガーモード
-- 返信を使用するかどうか
-- チャンネル制限モード
-- 指定されたチャンネル
-- 発動確率
-
-ビルダーの `trigger / response` フィールドは以下をサポートします。
-
-- 1 行に 1 つの項目
-- 1行だけ記述する場合は、`,`で複数の項目を区切ることもできます。
+> **ヒント：**「アイテムシステム」のカスタムアイテムの使用メッセージも同じテンプレート文法なので、このページの変数がそのまま使えます。
 
 ## トリガーモード
 
-- `contains`: メッセージにトリガーのいずれかが含まれている場合にトリガーされます。
-- `equals`: メッセージはトリガーと正確に一致する必要があります
-- `starts_with`: メッセージがトリガーで始まる場合にのみトリガーされます。
-- `ends_with`: メッセージがトリガーで終了する場合にのみトリガーされます。
-- `regex`: Python 正規表現を使用した一致
+| モード | 説明 |
+| --- | --- |
+| `contains` | メッセージにいずれかのトリガーが含まれていれば発動 |
+| `equals` | メッセージがトリガーと完全に一致 |
+| `starts_with` | メッセージの先頭がトリガーと一致 |
+| `ends_with` | メッセージの末尾がトリガーと一致 |
+| `regex` | Python の正規表現（`re.search`）で照合。書き間違えた正規表現は無視されます。大文字・小文字を区別しないなら `(?i)` を付けます |
 
-## 特別なトリガー
+## 特殊トリガー：システムメッセージ
 
-上記のテキストマッチングモードの他に、`type:name` を使用して、Discord システム メッセージの `message.type` と直接照合することもできます。
+トリガーを `type:名前` と書くと、Discord のシステムメッセージの種類（`message.type`）で照合できます。
 
-- `type:join`: `discord.MessageType.new_member` と同等
-- `type:boost`: `discord.MessageType.premium_guild_subscription` と同等
-- ネイティブの Discord 名を直接入力することもできます。 `type:premium_guild_tier_1`
+| トリガー | 対応するもの |
+| --- | --- |
+| `type:join` | 新メンバー参加メッセージ（`new_member`） |
+| `type:boost`、`type:booster` | サーバーブースト（`premium_guild_subscription`） |
+| `type:<Discord の名前>` | 例：`type:premium_guild_tier_1`。大文字・小文字は区別せず、空白と `-` は `_` とみなします |
 
-ルール:
-
-- `type:` トリガーは最初に `message.type` をチェックします
-- 同じルールに通常のトリガーがある場合でも、メッセージの内容は `contains` / `equals` / `regex` のようなモードを使用して評価されます。
-- 不明な `type:` 名は、ルールの追加または編集時に、何も通知せずに失敗するのではなく、ただちにエラーを発生させます。
-
-たとえば:
+- `type:` トリガーはルールのモードに関係なく判定されます。同じルール内の通常トリガーはそのモードで内容を照合し、どちらか一方が一致すれば発動します。
+- 未知の `type:` 名はルールの追加・編集時にエラーになるので、気づかないうちに無効になることはありません。
+- Discord がそのシステムメッセージを実際に投稿している必要があります。例えばサーバーのシステムメッセージチャンネルで参加メッセージを有効にしておくこと。このとき `{user}` は新メンバーやブーストした人になります。
 
 ```text
-Mode: equals
-Trigger: type:join
-Reply: Welcome {user} to {guild}!
+モード: equals
+トリガー: type:join
+返信: {user} さん、{guild} へようこそ！
 ```
 
 ```text
-Mode: contains
-Trigger: type:boost, boosted
-Reply: Thanks {user} for boosting the server!
+モード: contains
+トリガー: type:boost, ブーストした
+返信: {user} さん、ブーストありがとう！
 ```
 
-## 基本的な変数
+## Builder 画面
 
-- `{user}`: トリガーしたユーザーの言及
-- `{content}`: 元のメッセージの内容
-- `{guild}` / `{server}`: サーバー名
-- `{guildid}`: サーバーID
-- `{guildicon}`: サーバーアイコンのURL
-- `{guildbanner}`: サーバー バナー URL
-- `{guildowner}`: サーバー所有者の名前
-- `{guildownerid}`: サーバー所有者のID
-- `{guildmembers}`: サーバーメンバー数
-- `{guildroles}`: サーバーのロールの数
-- `{guildboosts}`: サーバーブースト数
-- `{channel}`: チャンネル名
-- `{author}` / `{member}`: トリガーしたユーザーの名前
-- `{authorid}`: トリガーしたユーザーの ID
-- `{authoravatar}`: トリガーしたユーザーのアバター URL
-- `{authorbanner}`: トリガーしたユーザーのバナー URL
-- `{authorcreated}`: トリガーしたユーザーのアカウント作成時刻 (`YYYY/MM/DD HH:MM:SS` 形式)
-- `{role}`: トリガーしたユーザーの最高のロール名
-- `{id}`: トリガーしたユーザーの ID
-- `{null}`: 空の文字列。`if` の比較に役立ちます。
-- `\n`: 改行
-- `\t`: タブ
+`/autoreply builder` は自分だけに見えるパネルを開きます（15 分操作がないと期限切れ）。操作できるのは開いた本人だけです。
 
-> 注意
-> `icon` / `banner` のような URL 変数の場合、ターゲットが画像を設定していない場合は、空の文字列が返されます。
+- メニューからトリガーモード、チャンネル制限モード、最大 25 個の指定チャンネル（テキスト／アナウンス）を選択
+- ボタンでフォームを開き、トリガー（最大 1,000 文字）、返信（最大 2,000 文字）、発動確率を編集
+- 「元のメッセージに返信」の切り替えや、指定チャンネルのワンクリック解除
+- 保存するとルール管理画面に戻り、ページ送りでの閲覧、ルールを開いての編集・削除、全削除ができます
+
+フォームではトリガーと返信を**1 行に 1 つ**書きます。1 行だけのときに限り、半角カンマ `,` が区切りになります。
+
+> **注意：**`add`、`edit`、`quickadd` は常に半角カンマで項目を分割します。返信の中に半角カンマが入っている（文章や `{if:...}` の中の文字など）と、複数のランダム返信に切り刻まれてしまいます。そういう場合は builder で 1 行に 1 つ書くのが確実です。
+
+## チャンネル制限
+
+制限は 2 段階あります。
+
+1. `/autoreply ignore` は自動返信全体に効きます。`blacklist`（無視リスト）はそのチャンネルでは発動しない、`whitelist`（限定リスト）はそのチャンネルでだけ発動する、という意味です。`channels` にはチャンネル ID か #チャンネルをカンマ区切りで入力し、設定するたびにリスト全体が置き換わります。既定は空の無視リスト、つまり全チャンネルで発動します。
+2. ルールごとの `channel_mode`：`all` は全チャンネル、`whitelist` は指定チャンネルのみ、`blacklist` は指定チャンネルを除外。
+
+> **ヒント：**`whitelist` のリストが空だと、どこでも発動しなくなります。`/autoreply ignore` の制限を解除したいときは、`blacklist` モードで存在しないチャンネル（例：`0`）を入力するとリストが空になります。[サーバーパネル](/panel/) から変更しても OK です。
+
+## 組み込みテンプレートパック
+
+| パック | 内容 |
+| --- | --- |
+| `daily_greetings`（日々の挨拶） | 中国語のおはよう／こんにちは／おやすみ／やあ。今の時刻に応じて返信が変わります（時間が変だとツッコミも入ります） |
+| `mini_commands`（ミニコマンド） | `!say`、`!time`／`!時間`、`!date`／`!日期`、`!roll`／`!dice`／`!骰子`、`!weather 都市名`（天気画像は wttr.in から） |
+| `chat_fun`（楽しいチャット） | ランダムに 1 人指名、チェックイン Embed（`簽到`、`!checkin`）、今日の運勢、「好耶」への自動リアクション |
+| `welcome`（ウェルカムパック） | 新メンバー参加時に歓迎 Embed を送信（`type:join`） |
+| `booster`（ブースター応答） | ブーストされたときにお礼の Embed を送信（`type:boost`） |
+
+- 統合モードでは、既存ルールとまったく同じルールはスキップされます。適用後にルール数の上限を超える場合は、パックごと拒否されます。
+- パックのトリガーと返信は中国語です。適用した時点であなたのサーバーのルールになるので、自由に書き換えてください。
+
+## インポートとエクスポート
+
+- `export` はすべてのルールを `autoreplies.json` にまとめます（無視チャンネルの設定や `uservar`／`guildvar` の値は含みません）。
+- `import` の `merge` を既定の「いいえ」のままにすると、既存ルールがファイルの内容で**丸ごと置き換わります**。「はい」なら既存ルールの後ろに追加されます。上限を超える場合は読み込みを拒否します。
+- 読み込み時に各ルールの形式はチェックされないので、`export` で書き出したファイル（または同じ形式で書いたもの）だけを読み込んでください。
+
+## 基本の変数
+
+| 変数 | 内容 |
+| --- | --- |
+| `{user}` | 発動した人へのメンション（@） |
+| `{author}`、`{member}` | 発動した人のユーザー名（サーバーのニックネームではありません） |
+| `{id}`、`{authorid}` | 発動した人の ID |
+| `{authoravatar}` | 発動した人のアイコン URL |
+| `{authorbanner}` | 発動した人のバナー URL |
+| `{authorcreated}` | 発動した人のアカウント作成日時。形式は `YYYY/MM/DD HH:MM:SS` |
+| `{role}` | 発動した人の最上位ロール名 |
+| `{content}` | 発動したメッセージの全文 |
+| `{channel}` | チャンネル名 |
+| `{guild}`、`{server}` | サーバー名 |
+| `{guildid}` | サーバー ID |
+| `{guildicon}`、`{guildbanner}` | サーバーのアイコン／バナー URL |
+| `{guildowner}`、`{guildownerid}` | サーバーオーナーの名前／ID |
+| `{guildmembers}` | メンバー数 |
+| `{guildroles}` | ロール数 |
+| `{guildboosts}` | ブースト数 |
+| `{null}` | 空文字列。`if` で「空かどうか」を判定するのに使います |
+| `\n`、`\t` | 改行、タブ |
+
+> **注意：**アイコンやバナーなどの URL 変数は、画像が設定されていなければ空文字列になります。発動した人のメッセージや名前に含まれる波かっこは文法として実行されないので、誰かがわざと `{mention:true}` と打っても @everyone させることはできません。
 
 ## 日付と時刻
 
-- `{date}`: `YYYY/MM/DD`
-- `{year}` / `{month}` / `{day}`
-- `{time}`: 12 時間形式、例: `下午 08:23`
-- `{time24}`: 24 時間形式、例: `20:23`
-- `{hour}` / `{minute}` / `{second}`
-- `{timemd:t}` ~ `{timemd:R}`: Discord タイムスタンプ タグを出力します
+| 変数 | 内容 |
+| --- | --- |
+| `{date}` | `YYYY/MM/DD` |
+| `{year}`、`{month}`、`{day}` | 年、月、日（月日はゼロ埋め） |
+| `{time}` | 12 時間制。例：`午後 08:23` |
+| `{time24}` | 24 時間制。例：`20:23` |
+| `{hour}`、`{minute}`、`{second}` | 時（24 時間制）、分、秒。すべてゼロ埋め |
+| `{timemd:スタイル}` | Discord のタイムスタンプ。スタイルは `t` `T` `d` `D` `f` `F` `R`。見る人それぞれのタイムゾーンで表示されます |
 
-> 注意
-> 日付/時刻変数はボット ホストのローカル タイムゾーンを使用します。
-> 現在のデプロイメント環境は `Asia/Taipei`、つまり `UTC+8` です。
+> **ヒント：**日付・時刻の変数は Bot ホストのタイムゾーンを使います。現在は `Asia/Taipei`（UTC+8）です。`{time}` の午前／午後はサーバーの言語に合わせて表示されます。
 
-## コンテンツのスライス
+## メッセージの切り出し
 
-- `{contentsplit:0}`: `content.split()[0]` と同等
-- `{contentsplit:1}`: 2 番目の単語を取得します
-- `{contentsplit:1-}`: インデックス `1` から最後までを取得します
-- `{contentsplit:-4}`: 先頭からインデックス `4` までを取得します。
-- `{contentsplit:1-2}`: インデックス `1` から `2` までを取得します
+`{contentsplit:...}` は発動したメッセージを空白で単語に分けます。インデックスは 0 から（`0` はたいていトリガー自身）です。
 
-> 注意
-> 範囲の終わりも含みます。
-> たとえば、`1-2` は 2 番目と 3 番目の単語を取得します。
+| 書き方 | 結果 |
+| --- | --- |
+| `{contentsplit:0}` | 1 番目の単語 |
+| `{contentsplit:1}` | 2 番目の単語 |
+| `{contentsplit:1-}` | 2 番目の単語から最後まで |
+| `{contentsplit:-4}` | 先頭から 5 番目の単語まで（インデックス 0–4） |
+| `{contentsplit:1-2}` | 2〜3 番目の単語（範囲の終わりも含む） |
 
-## 数学
+範囲外は空文字列になります。旧書式の `{contentsplit(1)}` も使え、しかも負の数に対応しています。例えば `{contentsplit(-1)}` は最後の単語です。
 
-- `{math:(1+2*3)}`
-- `+ - * /` のみがサポートされています
-- 括弧がサポートされています
-- 他の変数は最初に `math` 内に適用できます
+## 計算
 
-たとえば:
+`{math:(式)}` で計算します。外側のかっこは必須です。
 
-```text
-{math:(10/4)}
-{math:({contentsplit:1}+5)}
-{math:({hour}+1)}
-```
+- 使えるのは `+ - * /` とかっこだけ。中に他の変数を入れられます。例：`{math:({contentsplit:1}+5)}`、`{math:({hour}+1)}`
+- 数字はそれぞれ `-1000 ~ 1000` の範囲、式は最大 300 文字
+- 結果が整数なら整数で、そうでなければ小数点以下最大 10 桁で表示
+- 0 での割り算や不正な式は文法エラー扱い。変数を展開した結果が数字でなければ、その部分は空になります
 
-制限:
+> **注意：**文法チェックの際、`math` 内の変数はいったん 0 として代入されます。そのため変数を割る数に置く（例：`{math:(10/{contentsplit:1})}`）と 0 除算と判定され、返信全体が送信されません。
 
-- 数値リテラルは `-1000 ~ 1000` 以内である必要があります
-- 0による除算または無効な式は構文エラーとして扱われます
+## ランダム・インタラクション・状態
 
-## ランダム / インタラクティブ / 状態変数
+| 変数 | 内容 |
+| --- | --- |
+| `{random}` | 1〜100 のランダムな整数 |
+| `{randint:最小-最大}` | 指定範囲のランダムな整数。例：`{randint:1-6}` |
+| `{random_user}` | このチャンネルの直近 50 件のメッセージの発言者（Bot を除く）からランダムに 1 人。表示名で出し、メンションはしません |
+| `{react:絵文字}` | 発動したメッセージにリアクションを付けます。Unicode 絵文字、`<:名前:ID>`、このサーバーのカスタム絵文字 ID が使えます |
+| `{sticker:スタンプ ID}` | このサーバーのスタンプを添付します |
+| `{newmsg:秒}` | 以降の内容を別の新しいメッセージにし、発動から指定秒数後に送ります |
+| `{edit:秒}` | 指定秒数後、今の自動返信を以降の内容で丸ごと書き換えます |
+| `{mention:true}`、`{mention:false}` | @everyone、@here、ロールへのメンションを許可／禁止 |
+| `{uservar:key}` | 発動した人のこのサーバーでの個人変数を読み取り |
+| `{uservar:key:value}` | 個人変数に書き込み（文字は出力しません） |
+| `{guildvar:key}` | サーバー変数を読み取り |
+| `{guildvar:key:value}` | サーバー変数に書き込み（文字は出力しません） |
 
-- `{random}`: 1 ～ 100 の乱数
-- `{randint:min-max}`: 指定された範囲内の整数
-- `{random_user}`: 最近のメッセージからメンバーを選択します
-- `{react:emoji}`: トリガーメッセージへの反応を追加します
-- `{sticker:ID}`: ステッカーを添付します
-- `{newmsg:second}`: 次のメッセージの送信を遅らせます
-- `{edit:second}`: 現在の自動返信メッセージの編集が遅れます
-- `{mention:true}` / `{mention:false}`: `@everyone` とロールの言及を許可するかどうかを制御します
-- `{uservar:key}`: ユーザー変数を読み取ります
-- `{uservar:key:value}`: 出力なしでユーザー変数を書き込みます
-- `{guildvar:key}`: ギルド変数を読み取ります
-- `{guildvar:key:value}`: 出力なしでギルド変数を書き込みます
+- 1 つの返信で `{newmsg:秒}` は最大 2 個、`{edit:秒}` は最大 4 個、秒数はどちらも 1–3 のみ。`newmsg` の秒数は発動時点から数え、`edit` は前回の編集のあとから待ちます。
+- 既定ではユーザーへのメンションだけ許可されています。@everyone やロールを使うなら `{mention:true}` を付けてください。
+- `uservar` は 1 人あたりサーバーごとに最大 5 キー、`guildvar` はサーバーごとに最大 10 キー。キーと値はどちらも最大 100 文字です。枠が埋まると新しいキーは保存されません（既存のキーの更新は可能）。
 
-制限:
+## 条件分岐
 
-- `{newmsg:second}`: `2` まで許可され、秒は `1 ~ 3` でなければなりません
-- `{edit:second}`: `4` まで許可され、秒は `1 ~ 3` でなければなりません
-- デフォルトでは、`allowed_mentions` はユーザーのみを許可します。 `@everyone` / ロールの言及を許可するには、`{mention:true}` を追加します
-- `uservar` では、最大 `5` キーを使用できます
-- `guildvar` では、最大 `10` キーを使用できます
-- キー/値の長さは最大 `100` です
-
-## 条件文
-
-次の 3 つの形式がサポートされています。
+書き方は 3 種類。
 
 ```text
-{if:condition:true_content:else:false_content}
-{if:condition:true_content:false_content}
-{if:condition:true_content}
+{if:条件:成立時の内容:else:不成立時の内容}
+{if:条件:成立時の内容:不成立時の内容}
+{if:条件:成立時の内容}
 ```
 
-サポートされている演算子:
-
-- `==`
-- `!=`
-- `<=`
-- `>=`
-- `&&`
-- `||`
-
-ルール:
-
-- `&&` は `||` より前に評価されます
-- `true / false` はブール値として扱われます
-- 純粋な数値は数値として比較されます
-- 他のコンテンツは文字列として比較されます
-
-たとえば:
+- 演算子：`==`、`!=`、`<=`、`>=`、`&&`、`||`（`<` と `>` はありません）。
+- `&&` は `||` より先に評価されます。`true`／`false` は真偽値、数字だけなら数値として、それ以外は文字列として比較します。`<=`／`>=` の両辺の型が違う場合は文字列として比較します。
+- 入れ子にできます。`if` の中に `if` を書いて OK。
+- 条件そのものにコロンは使えません。成立時の内容にコロンが含まれる場合は `:else:` の書き方を使ってください。そうしないと最初のコロンで切られてしまいます。
 
 ```text
 {if:{contentsplit:1}==true:You sent true!:else:Its false}
-{if:{contentsplit:1}!={null}:You entered something:else:Blank}
-{if:{contentsplit:2}>=10:Greater than or equal to 10:else:Less than 10}
-{if:{contentsplit:1}==true&&{hour}>=12:Good afternoon true:else:Not afternoon yet}
-{mention:true}@everyone Maintenance starting
+{if:{contentsplit:1}!={null}:何か入力されました:else:空です}
+{if:{contentsplit:2}>=10:10 以上:else:10 未満}
+{if:{contentsplit:1}==true&&{hour}>=12:こんにちは true:else:まだお昼前}
+{mention:true}@everyone メンテナンス開始
 ```
 
-## 返信を埋め込む
+## Embed 返信
 
-- `{embedtitle:Title}`
-- `{embeddescription:Description}`
-- `{embedurl:URL}`
-- `{embedimage:SomeLink}`
-- `{embedthumbnail:SomeLink}`
-- `{embedcolor:57F287}`
-- `{embedfooter:Footer}`
-- `{embedfooterimage:SomeLink}`
-- `{embedauthor:Author}`
-- `{embedauthorurl:URL}`
-- `{embedauthorimage:SomeLink}`
-- `{embedtime:true}`
-- `{embedfield:FieldName:Content}`
+| ディレクティブ | 内容 |
+| --- | --- |
+| `{embedtitle:タイトル}` | タイトル |
+| `{embeddescription:本文}` | 本文 |
+| `{embedurl:URL}` | タイトルのリンク |
+| `{embedcolor:色}` | 左端の色。16 進数で、例：`57F287`、`#57F287`、`0x57F287` |
+| `{embedimage:URL}` | 大きな画像 |
+| `{embedthumbnail:URL}` | サムネイル |
+| `{embedauthor:名前}`、`{embedauthorurl:URL}`、`{embedauthorimage:URL}` | 作成者欄 |
+| `{embedfooter:文字}`、`{embedfooterimage:URL}` | フッター |
+| `{embedtime:true}` | フッターに現在時刻を追加 |
+| `{embedfield:フィールド名:内容}` | フィールドを追加（最大 25 個、横並びなし） |
 
-コンテンツでは他の `{}` 変数も使用できます。
-
-たとえば:
+- どれも中に他の `{}` 変数を入れられます。Embed ディレクティブ以外の文字はメッセージ本文になり、Embed と一緒に送られます。
+- 展開後に空になったフィールドはスキップされ、色の形式が正しくなければ色は付きません。
 
 ```text
-{embedtitle:Check-in Successful}
+{embedtitle:チェックイン完了}
 {embedurl:https://example.com}
-{embeddescription:{user} completed check-in at {date} {time24}}
-{embedauthor:System}
+{embeddescription:{user} が {date} {time24} にチェックインしました}
+{embedauthor:システム}
 {embedauthorurl:https://example.com/profile}
 {embedauthorimage:{authoravatar}}
 {embedcolor:57F287}
-{embedfield:Server:{guild}}
+{embedfield:サーバー:{guild}}
 {embedfooter:AutoReply Template}
 {embedfooterimage:{authoravatar}}
 {embedtime:true}
 ```
 
-## チャンネル制限
+## よくある例
 
-次の 2 つの場所からトリガー チャンネルを制限できます。
-
-- `/自動返信 除外`
-- ルール自体の `channel_mode`
-
-`channel_mode`:
-
-- `all`: すべてのチャンネルでトリガー
-- `whitelist`: 指定されたチャンネルでのみトリガーします
-- `blacklist`: 指定されたチャンネルではトリガーされません
-
-## 組み込みテンプレート パック
-
-- `daily_greetings`: おはよう / こんにちは / おやすみ / こんにちは
-- `mini_commands`: `!say` / `!time` / `!date` / `!roll`
-- `chat_fun`: チェックイン、ランダムな選択、反応、小さなインタラクション
-
-## 一般的な例
-
-### 基本的な挨拶
+基本のあいさつ：
 
 ```text
-Mode: contains
-Trigger: hi, hello
-Reply: Hello {user}
+モード: contains
+トリガー: こんにちは, hello
+返信: こんにちは {user}
 ```
 
-### `!say aaa`
+`!say aaa` オウム返し：
 
 ```text
-Mode: starts_with
-Trigger: !say
-Reply: {contentsplit:1-}
+モード: starts_with
+トリガー: !say
+返信: {contentsplit:1-}
 ```
 
-### 朝の挨拶のロジック
+おはよう判定：
 
 ```text
-Mode: starts_with
-Trigger: good morning
-Reply: {if:{hour}>=5:{if:{hour}<=11:Good morning {user}:else:It's already {time24} and you're still saying good morning}}
+モード: starts_with
+トリガー: おはよう
+返信: {if:{hour}>=5:{if:{hour}<=11:おはよう {user}:else:もう {time24} だけど、おはよう？}}
 ```
 
-### 条件分岐
+条件分岐と省略形：
 
 ```text
-Mode: starts_with
-Trigger: check
-Reply: {if:{contentsplit:1}==true:You entered true:else:You did not enter true}
+モード: starts_with
+トリガー: check
+返信: {if:{contentsplit:1}==true:true と入力しました:else:true とは入力していません}
 ```
-
-### 条件付き省略表現
 
 ```text
 {if:{contentsplit:1}==true:Yes:No}
 ```
 
-### チェックインを埋め込む
+Embed でチェックイン：
 
 ```text
-Mode: equals
-Trigger: check-in
-Reply: {embedtitle:Check-in Successful}{embeddescription:{user} completed check-in at {date} {time24}}{embedcolor:57F287}{embedfield:Server:{guild}}
+モード: equals
+トリガー: チェックイン
+返信: {embedtitle:チェックイン完了}{embeddescription:{user} が {date} {time24} にチェックインしました}{embedcolor:57F287}{embedfield:サーバー:{guild}}
 ```
 
-### 遅延メッセージ/編集
+遅延メッセージと編集（カウントダウン）：
 
 ```text
-Mode: equals
-Trigger: countdown
-Reply: 3...{edit:1}2...{edit:2}1...{newmsg:3}Start
+モード: equals
+トリガー: カウントダウン
+返信: 3...{edit:1}2...{edit:2}1...{newmsg:3}スタート
 ```
 
-### ユーザー変数の記憶
+ユーザー変数で覚える：
 
 ```text
-Mode: starts_with
-Trigger: !pet
-Reply: {uservar:pet:{contentsplit:1-}}Your pet has been remembered
+モード: starts_with
+トリガー: !pet
+返信: {uservar:pet:{contentsplit:1-}}ペットを覚えました
 ```
 
 ```text
-Mode: equals
-Trigger: !mypet
-Reply: The pet you saved is: {uservar:pet}
+モード: equals
+トリガー: !mypet
+返信: 覚えているペットは：{uservar:pet}
 ```
 
-### 数学 + 変数
+計算＋変数：
 
 ```text
-Mode: starts_with
-Trigger: calc
-Reply: Answer: {math:({contentsplit:1}+5)}
+モード: starts_with
+トリガー: 計算
+返信: 答え：{math:({contentsplit:1}+5)}
 ```
 
-## テストとデバッグ
+## テストとトラブルシューティング
 
-- 最初に `/自動返信 テスト` を使用して、テンプレートの置換結果を確認します。
-- `starts_with` と `{contentsplit:1-}` の組み合わせは、単純なコマンドの構築に最適です
-- まったく応答がない場合は、以下を確認してください。
-  - テンプレートに構文エラーがあるかどうか
-  - チャンネル制限によりブロックされているかどうか
-  - `3 times per second` レート制限に達しているかどうか
+- `/autoreply test <response>` は、あなたを発動者、現在のチャンネルを場所、固定のテスト用メッセージを発動内容としてテンプレートを展開します。`newmsg`／`edit` は実際には遅延実行されず、プレビュー内に `[newmsg 3s] ...`、`[edit 1s] ...` として表示されます。リアクションも実際には付きません。ただし `uservar`／`guildvar` の書き込みは**本当に保存されます**。
+- `starts_with` と `{contentsplit:1-}` の組み合わせは、簡単なコマンド作りにぴったりです。
+- まったく反応しないときは、次の順に確認してください。
+    - テンプレートに文法エラーはないか（まず `/autoreply test` に通す）
+    - `/autoreply ignore` やルールのチャンネル制限に引っかかっていないか
+    - 発動確率が 100 未満になっていないか
+    - 先に別のルールがそのメッセージを拾っていないか
+    - 1 秒 3 件の上限に達していないか
+    - そのチャンネルで私に発言権限があるか

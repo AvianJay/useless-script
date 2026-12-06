@@ -18,14 +18,22 @@ _CODE_FENCE_RE = re.compile(r"^```([A-Za-z0-9_-]+)?\s*$")
 _HTML_HEADING_RE = re.compile(r"<h(?P<level>[1-6])>(?P<inner>.*?)</h(?P=level)>", re.DOTALL)
 _ICON_TOKEN_RE = re.compile(r"\[icon:([a-z0-9_-]+)\]")
 
-_DOC_HEADING_TAGS: list[tuple[str, list[tuple[str, str]]]] = [
-    ("管理員自動化", [("admin", "管理員"), ("auto", "自動化")]),
-    ("管理員", [("admin", "管理員")]),
-    ("自動化", [("auto", "自動化")]),
-    ("測試", [("test", "測試")]),
-    ("擁有者", [("owner", "擁有者")]),
-    ("娛樂", [("fun", "娛樂")]),
+# 標題結尾的標籤記號在所有語系都沿用中文寫法（是語法不是內文），
+# 顯示文字再依頁面語系從 _DOC_TAG_LABELS 取得。
+_DOC_HEADING_TAGS: list[tuple[str, list[str]]] = [
+    ("管理員自動化", ["admin", "auto"]),
+    ("管理員", ["admin"]),
+    ("自動化", ["auto"]),
+    ("測試", ["test"]),
+    ("擁有者", ["owner"]),
+    ("娛樂", ["fun"]),
 ]
+
+_DOC_TAG_LABELS: dict[str, dict[str, str]] = {
+    "zh-TW": {"admin": "管理員", "auto": "自動化", "test": "測試", "owner": "擁有者", "fun": "娛樂"},
+    "en": {"admin": "Admin", "auto": "Auto", "test": "Beta", "owner": "Owner", "fun": "Fun"},
+    "ja": {"admin": "管理者", "auto": "自動", "test": "ベータ", "owner": "オーナー", "fun": "娯楽"},
+}
 
 _DOC_ICON_CLASSES: dict[str, str] = {
     "book": "fa-solid fa-book-open",
@@ -66,6 +74,18 @@ _DOC_ICON_CLASSES: dict[str, str] = {
     "location": "fa-solid fa-location-dot",
     "skull": "fa-solid fa-skull",
     "mystery": "fa-solid fa-user-secret",
+    "language": "fa-solid fa-language",
+    "bell-slash": "fa-solid fa-bell-slash",
+    "user-lock": "fa-solid fa-user-lock",
+    "scroll": "fa-solid fa-scroll",
+    "ticket": "fa-solid fa-ticket",
+    "paperclip": "fa-solid fa-paperclip",
+    "tags": "fa-solid fa-tags",
+    "palette": "fa-solid fa-palette",
+    "yin-yang": "fa-solid fa-yin-yang",
+    "compass": "fa-solid fa-compass",
+    "ballot": "fa-solid fa-check-to-slot",
+    "link": "fa-solid fa-link",
 }
 
 _DOC_EMOJI_ICON_NAMES: dict[str, str] = {
@@ -108,6 +128,18 @@ _DOC_EMOJI_ICON_NAMES: dict[str, str] = {
     "🗺️": "location",
     "👹": "skull",
     "🧞": "mystery",
+    "🗣️": "language",
+    "🔕": "bell-slash",
+    "🔐": "user-lock",
+    "📜": "scroll",
+    "🎫": "ticket",
+    "📎": "paperclip",
+    "🏷️": "tags",
+    "🎨": "palette",
+    "☯️": "yin-yang",
+    "🧭": "compass",
+    "🗳️": "ballot",
+    "🔗": "link",
 }
 
 
@@ -262,9 +294,9 @@ def _render_markdown_fallback(markdown_text: str) -> str:
     return "\n".join(html_parts)
 
 
-def _split_heading_tags(text: str) -> tuple[str, list[tuple[str, str]]]:
+def _split_heading_tags(text: str) -> tuple[str, list[str]]:
     remaining = str(text or "").rstrip()
-    tags: list[tuple[str, str]] = []
+    tags: list[str] = []
 
     while remaining:
         matched = False
@@ -280,7 +312,12 @@ def _split_heading_tags(text: str) -> tuple[str, list[tuple[str, str]]]:
     return remaining, tags
 
 
-def _decorate_heading_tags(rendered_html: str) -> str:
+def _doc_tag_label(tag: str, locale: str | None) -> str:
+    labels = _DOC_TAG_LABELS.get(locale or DOCS_SOURCE_LOCALE) or _DOC_TAG_LABELS[DOCS_SOURCE_LOCALE]
+    return labels.get(tag) or _DOC_TAG_LABELS[DOCS_SOURCE_LOCALE][tag]
+
+
+def _decorate_heading_tags(rendered_html: str, locale: str | None = None) -> str:
     def replace_heading(match: re.Match) -> str:
         inner_html = match.group("inner").strip()
         if "doc-tag" in inner_html:
@@ -291,8 +328,8 @@ def _decorate_heading_tags(rendered_html: str) -> str:
             return match.group(0)
 
         tags_html = "".join(
-            f'<span class="doc-tag {css_class}">{escape(label)}</span>'
-            for css_class, label in tags
+            f'<span class="doc-tag {css_class}">{escape(_doc_tag_label(css_class, locale))}</span>'
+            for css_class in tags
         )
         spacer = " " if base_html else ""
         level = match.group("level")
@@ -301,7 +338,8 @@ def _decorate_heading_tags(rendered_html: str) -> str:
     return _HTML_HEADING_RE.sub(replace_heading, str(rendered_html or ""))
 
 
-def render_markdown(markdown_text: str) -> str:
+def render_markdown(markdown_text: str, locale: str | None = None) -> str:
+    """把文件 Markdown 轉成 HTML；locale 決定標題標籤的顯示文字（預設 zh-TW）。"""
     markdown_text = _replace_doc_emojis_with_tokens(markdown_text)
     if markdown_package is not None:
         rendered_html = markdown_package.markdown(
@@ -313,8 +351,8 @@ def render_markdown(markdown_text: str) -> str:
                 "nl2br",
             ],
         )
-        return _decorate_heading_tags(_replace_icon_tokens(rendered_html))
-    return _decorate_heading_tags(_replace_icon_tokens(_render_markdown_fallback(markdown_text)))
+        return _decorate_heading_tags(_replace_icon_tokens(rendered_html), locale)
+    return _decorate_heading_tags(_replace_icon_tokens(_render_markdown_fallback(markdown_text)), locale)
 
 
 def load_markdown_documents(directory: str | Path) -> dict[str, str]:
@@ -386,6 +424,8 @@ def load_docs_site(directory: str | Path, locale: str | None = None) -> tuple[li
     if cached is not None and cached[0] == signature:
         return cached[1]
 
+    # 標籤文字跟著實際顯示的頁面語系（缺節 fallback 到原文時也一樣）
+    tag_locale = locale_dir.name if locale_dir.name in _DOC_TAG_LABELS else DOCS_SOURCE_LOCALE
     manifest_path = locale_dir / "manifest.json"
     sections_dir = locale_dir / "sections"
     fallback_sections_dir = (fallback_dir / "sections") if fallback_dir else None
@@ -420,7 +460,7 @@ def load_docs_site(directory: str | Path, locale: str | None = None) -> tuple[li
                     continue
                 translated = False
             item_icon, label = _extract_leading_doc_icon(raw_item.get("label") or section_id)
-            html = render_markdown(read_markdown_file(markdown_path))
+            html = render_markdown(read_markdown_file(markdown_path), locale=tag_locale)
 
             item = {
                 "id": section_id,
@@ -492,7 +532,7 @@ def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dic
         if heading_match:
             flush_section()
             level = len(heading_match.group(1))
-            heading_text = _strip_markdown_inline(heading_match.group(2))
+            heading_text, _tags = _split_heading_tags(_strip_markdown_inline(heading_match.group(2)))
             if level == 1 and not document_title:
                 document_title = heading_text
                 continue

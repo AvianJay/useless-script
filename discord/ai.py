@@ -40,7 +40,7 @@ from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
-from doc_markdown import read_markdown_file, extract_markdown_search_entries, load_docs_site
+from doc_markdown import DOCS_SOURCE_LOCALE, read_markdown_file, extract_markdown_search_entries, load_docs_site
 from OwnerTools import is_owner
 import ai_emoji
 import ai_layout
@@ -7168,7 +7168,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                         "module",
                         label or section_id or file_slug,
                         f"Bot docs module {label or section_id or file_slug}. Group: {group_title}. File: {file_slug}.",
-                        f"docs/sections/{file_slug}.md",
+                        f"docs/{DOCS_SOURCE_LOCALE}/sections/{file_slug}.md",
                     )
             add_entry(
                 "module",
@@ -7186,10 +7186,13 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     "module",
                     label or section_id or file_slug,
                     f"Docs section id: {section_id}. File: {file_slug}.",
-                    f"docs/sections/{file_slug}.md" if file_slug else "docs/manifest.json",
+                    f"docs/{DOCS_SOURCE_LOCALE}/sections/{file_slug}.md" if file_slug else "docs/manifest.json",
                 )
 
-        markdown_docs_dir = base_dir / "docs" / "sections"
+        # docs moved to docs/<locale>/sections; index the source locale (legacy flat layout as fallback)
+        markdown_docs_dir = base_dir / "docs" / DOCS_SOURCE_LOCALE / "sections"
+        if not markdown_docs_dir.exists():
+            markdown_docs_dir = base_dir / "docs" / "sections"
         if markdown_docs_dir.exists():
             for markdown_path in sorted(markdown_docs_dir.rglob("*.md")):
                 try:

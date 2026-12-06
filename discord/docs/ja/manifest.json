@@ -1,229 +1,279 @@
 {
-    "groups": [
+  "groups": [
+    {
+      "title": "📖 はじめの一歩",
+      "items": [
         {
-            "title": "クイックスタート",
-            "items": [
-                {
-                    "id": "getting-started",
-                    "label": "🚀 はじめに",
-                    "file": "getting-started"
-                },
-                {
-                    "id": "prefix",
-                    "label": "⌨️ コマンドプレフィックス",
-                    "file": "prefix"
-                }
-            ]
+          "id": "getting-started",
+          "label": "🚀 はじめに",
+          "file": "getting-started"
         },
         {
-            "title": "🛡️モデレーションと安全",
-            "items": [
-                {
-                    "id": "Moderate",
-                    "label": "モデレーションツール",
-                    "file": "moderate"
-                },
-                {
-                    "id": "AutoModerate",
-                    "label": "自動モデレーション",
-                    "file": "automoderate"
-                },
-                {
-                    "id": "AntiBeast",
-                    "label": "アンチビースト",
-                    "file": "antibeast"
-                },
-                {
-                    "id": "ReportSystem",
-                    "label": "レポートシステム",
-                    "file": "reportsystem"
-                },
-                {
-                    "id": "ModerationNotify",
-                    "label": "モデレーション通知",
-                    "file": "moderationnotify"
-                },
-                {
-                    "id": "ServerWebVerify",
-                    "label": "Web認証",
-                    "file": "serverwebverify"
-                },
-                {
-                    "id": "StickyRole",
-                    "label": "スティッキーなロール",
-                    "file": "stickyrole"
-                }
-            ]
+          "id": "prefix",
+          "label": "⌨️ コマンドプレフィックス",
+          "file": "prefix"
         },
         {
-            "title": "🎮 楽しいゲーム",
-            "items": [
-                {
-                    "id": "MiniGames",
-                    "label": "ミニゲーム",
-                    "file": "minigames"
-                },
-                {
-                    "id": "dsize",
-                    "label": "サイズ",
-                    "file": "dsize"
-                },
-                {
-                    "id": "doomcord",
-                    "label": "ドゥーム",
-                    "file": "doomcord"
-                },
-                {
-                    "id": "aki",
-                    "label": "アキネーター",
-                    "file": "aki"
-                },
-                {
-                    "id": "petpet",
-                    "label": "ペットペット",
-                    "file": "petpet"
-                },
-                {
-                    "id": "OwOify",
-                    "label": "オウオファイ",
-                    "file": "owoify"
-                }
-            ]
-        },
-        {
-            "title": "💰 経済とアイテム",
-            "items": [
-                {
-                    "id": "Economy",
-                    "label": "エコノミー",
-                    "file": "economy"
-                },
-                {
-                    "id": "ItemSystem",
-                    "label": "アイテムシステム",
-                    "file": "itemsystem"
-                }
-            ]
-        },
-        {
-            "title": "🎵 メディア",
-            "items": [
-                {
-                    "id": "Music",
-                    "label": "音楽の再生",
-                    "file": "music"
-                },
-                {
-                    "id": "MessageImage",
-                    "label": "メッセージのスクリーンショット",
-                    "file": "messageimage"
-                }
-            ]
-        },
-        {
-            "title": "🤖 AIとチャット",
-            "items": [
-                {
-                    "id": "ai",
-                    "label": "AIチャット",
-                    "file": "ai"
-                },
-                {
-                    "id": "AutoReply",
-                    "label": "自動返信",
-                    "file": "autoreply"
-                }
-            ]
-        },
-        {
-            "title": "🔧 ツールと自動化",
-            "items": [
-                {
-                    "id": "UtilCommands",
-                    "label": "ユーティリティコマンド",
-                    "file": "utilcommands"
-                },
-                {
-                    "id": "AutoPublish",
-                    "label": "自動公開",
-                    "file": "autopublish"
-                },
-                {
-                    "id": "FixLink",
-                    "label": "🔗 リンクフィクサー",
-                    "file": "fixlink"
-                },
-                {
-                    "id": "DynamicVoice",
-                    "label": "ダイナミックボイス",
-                    "file": "dynamicvoice"
-                },
-                {
-                    "id": "CustomPrefix",
-                    "label": "カスタムプレフィックス",
-                    "file": "customprefix"
-                },
-                {
-                    "id": "FakeUser",
-                    "label": "偽のユーザー",
-                    "file": "fakeuser"
-                },
-                {
-                    "id": "Contribute",
-                    "label": "貢献",
-                    "file": "contribute"
-                },
-                {
-                    "id": "Feedback",
-                    "label": "フィードバック",
-                    "file": "feedback"
-                },
-                {
-                    "id": "Statistics",
-                    "label": "コマンド統計",
-                    "file": "statistics"
-                },
-                {
-                    "id": "JoinNotify",
-                    "label": "参加通知",
-                    "file": "joinnotify"
-                }
-            ]
-        },
-        {
-            "title": "🌐 情報サービス",
-            "items": [
-                {
-                    "id": "twbus",
-                    "label": "バス / YouBike (台湾)",
-                    "file": "twbus"
-                },
-                {
-                    "id": "OXWU",
-                    "label": "地震モニター",
-                    "file": "oxwu"
-                },
-                {
-                    "id": "dgpa",
-                    "label": "停学・休学",
-                    "file": "dgpa"
-                }
-            ]
-        },
-        {
-            "title": "⚙️システム",
-            "items": [
-                {
-                    "id": "GuildPanel",
-                    "label": "Webパネル",
-                    "file": "guildpanel"
-                },
-                {
-                    "id": "r34",
-                    "label": "R34検索",
-                    "file": "r34"
-                }
-            ]
+          "id": "Language",
+          "label": "言語設定",
+          "file": "language"
         }
-    ]
+      ]
+    },
+    {
+      "title": "🛡️ モデレーションと安全",
+      "items": [
+        {
+          "id": "Moderate",
+          "label": "モデレーションツール",
+          "file": "moderate"
+        },
+        {
+          "id": "AutoModerate",
+          "label": "自動モデレーション",
+          "file": "automoderate"
+        },
+        {
+          "id": "AntiBeast",
+          "label": "AntiBeast",
+          "file": "antibeast"
+        },
+        {
+          "id": "MentionLimit",
+          "label": "メンション制限",
+          "file": "mentionlimit"
+        },
+        {
+          "id": "HackedDetector",
+          "label": "乗っ取り検知",
+          "file": "hackeddetector"
+        },
+        {
+          "id": "ReportSystem",
+          "label": "通報システム",
+          "file": "reportsystem"
+        },
+        {
+          "id": "ModerationNotify",
+          "label": "処分通知と異議申し立て",
+          "file": "moderationnotify"
+        },
+        {
+          "id": "ServerWebVerify",
+          "label": "Web 認証",
+          "file": "serverwebverify"
+        },
+        {
+          "id": "logger",
+          "label": "ログチャンネル",
+          "file": "logger"
+        }
+      ]
+    },
+    {
+      "title": "⚙️ サーバー運営",
+      "items": [
+        {
+          "id": "GuildPanel",
+          "label": "Web パネル",
+          "file": "guildpanel"
+        },
+        {
+          "id": "Ticket",
+          "label": "チケット",
+          "file": "ticket"
+        },
+        {
+          "id": "StickyMessage",
+          "label": "固定メッセージ",
+          "file": "stickymessage"
+        },
+        {
+          "id": "StickyRole",
+          "label": "スティッキーロール",
+          "file": "stickyrole"
+        },
+        {
+          "id": "ActivityRole",
+          "label": "アクティビティロール",
+          "file": "activityrole"
+        },
+        {
+          "id": "DynamicVoice",
+          "label": "ダイナミックボイス",
+          "file": "dynamicvoice"
+        },
+        {
+          "id": "AutoPublish",
+          "label": "自動公開",
+          "file": "autopublish"
+        },
+        {
+          "id": "BotCustomizer",
+          "label": "Bot の見た目",
+          "file": "botcustomizer"
+        }
+      ]
+    },
+    {
+      "title": "🤖 AI とチャット",
+      "items": [
+        {
+          "id": "ai",
+          "label": "AI チャット",
+          "file": "ai"
+        },
+        {
+          "id": "AutoReply",
+          "label": "自動返信",
+          "file": "autoreply"
+        },
+        {
+          "id": "FakeUser",
+          "label": "なりすまし",
+          "file": "fakeuser"
+        },
+        {
+          "id": "OwOify",
+          "label": "OwOify",
+          "file": "owoify"
+        }
+      ]
+    },
+    {
+      "title": "🎵 音楽と画像",
+      "items": [
+        {
+          "id": "Music",
+          "label": "音楽再生",
+          "file": "music"
+        },
+        {
+          "id": "MessageImage",
+          "label": "メッセージ画像",
+          "file": "messageimage"
+        },
+        {
+          "id": "petpet",
+          "label": "PetPet",
+          "file": "petpet"
+        }
+      ]
+    },
+    {
+      "title": "🎮 ゲームとネタ",
+      "items": [
+        {
+          "id": "MiniGames",
+          "label": "ミニゲーム",
+          "file": "minigames"
+        },
+        {
+          "id": "doomcord",
+          "label": "DOOM",
+          "file": "doomcord"
+        },
+        {
+          "id": "Explore",
+          "label": "エクスプローラー",
+          "file": "explore"
+        },
+        {
+          "id": "dsize",
+          "label": "dsize",
+          "file": "dsize"
+        },
+        {
+          "id": "aki",
+          "label": "アキネーター",
+          "file": "aki"
+        },
+        {
+          "id": "Bazi",
+          "label": "四柱推命",
+          "file": "bazi"
+        },
+        {
+          "id": "r34",
+          "label": "R34 検索",
+          "file": "r34"
+        }
+      ]
+    },
+    {
+      "title": "💰 経済とアイテム",
+      "items": [
+        {
+          "id": "Economy",
+          "label": "経済システム",
+          "file": "economy"
+        },
+        {
+          "id": "ItemSystem",
+          "label": "アイテムシステム",
+          "file": "itemsystem"
+        }
+      ]
+    },
+    {
+      "title": "🔧 便利ツール",
+      "items": [
+        {
+          "id": "UtilCommands",
+          "label": "便利コマンド",
+          "file": "utilcommands"
+        },
+        {
+          "id": "FixLink",
+          "label": "🔗 リンク修正",
+          "file": "fixlink"
+        },
+        {
+          "id": "Statistics",
+          "label": "コマンド統計",
+          "file": "statistics"
+        },
+        {
+          "id": "Contribute",
+          "label": "投稿システム",
+          "file": "contribute"
+        },
+        {
+          "id": "Feedback",
+          "label": "フィードバック",
+          "file": "feedback"
+        },
+        {
+          "id": "JoinNotify",
+          "label": "参加通知",
+          "file": "joinnotify"
+        }
+      ]
+    },
+    {
+      "title": "🌐 情報サービス",
+      "items": [
+        {
+          "id": "twbus",
+          "label": "バス / YouBike",
+          "file": "twbus"
+        },
+        {
+          "id": "OXWU",
+          "label": "地震監視",
+          "file": "oxwu"
+        },
+        {
+          "id": "dgpa",
+          "label": "休業・休校情報",
+          "file": "dgpa"
+        },
+        {
+          "id": "dctw",
+          "label": "DCTW ブラウザー",
+          "file": "dctw"
+        }
+      ]
+    }
+  ]
 }

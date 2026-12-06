@@ -1,53 +1,59 @@
 # 🚨 ReportSystem — Report System
 
-Users can report messages that violate the rules via the right-click context menu. The system uses AI to automatically judge the severity of the message (levels 0–5) and suggests a disciplinary action based on the server's rules. Built-in cooldowns and a blacklist mechanism prevent abuse.
+No more screenshotting rule-breaking messages and DMing the mods. Right-click, report, done. I have AI read the context and rate how bad it is first, then the mods deal with it in one click from the report channel.
 
-## How to Use
+## How to report
 
-> **How to report:** **right-click** a message (long-press on mobile) → **Apps** → **Report Message**, fill in the reason for the report, and submit. The system automatically notifies admins and triggers AI review.
+On a message, go `Right-click → Apps → "Report Message"` (long-press the message on mobile), write a reason (up to 100 characters) and send. You get a reply only you can see, and the report goes to the staff's report channel.
 
-## Admin Settings Commands (/report) 管理員
+- Each message can only be reported once.
+- There's a cooldown between reports, 300 seconds by default; people with "Administrator" skip it.
+- Members with a report blacklist role can't report.
+
+> **Heads up:** spam bogus reports and the mods can strip your reporting rights in one click, with a public notice to match. Skill issue (´・ω・`)
+
+## Admin commands 管理員
 
 | Command | Description |
 | --- | --- |
-| `/report settings` | View or modify the various report system settings |
-| `/report blacklist-role` | Manage report blacklist roles (add / remove / view) |
-| `/report set-server-rules` | Set the server rules the AI review is based on |
-
-## Configurable Options
+| `/report settings <setting> [value]` | Change the settings below; leave `value` empty to see all current settings. Needs "Administrator" |
+| `/report blacklist-role <action> [role]` | Add, remove or view report blacklist roles. Needs "Administrator" |
+| `/report set-server-rules <rules>` | Set the server rules the AI judges against. Needs "Manage Server" by default |
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| `檢舉通知頻道` | Channel that receives report records and AI judgment results | Not set |
-| `處分通知頻道` | Channel where enforcement action announcements are posted | Not set |
-| `檢舉回覆訊息` | Confirmation message shown to the reporter after submitting a report | Thank you for your report... |
-| `檢舉頻率限制` | Cooldown between two reports from the same user (seconds) | 300 seconds |
-| `檢舉通知訊息` | Additional @mentioned roles or content in the notification channel | @Admin |
+| Report notification channel | Report cards and AI verdicts go here. **No channel, no reports** | Not set |
+| Moderation notice channel | Punishment notices after an action go here. Same setting as `/moderation-message-channel` | Not set |
+| Reply sent to reporters | What the reporter sees after sending | Thank you for your report. We will handle it as soon as possible. |
+| Report rate limit (seconds) | Cooldown between two reports from the same person, `0` means no limit | 300 |
+| Report notification message | Text sent along with every report, usually a mention of your staff role | `@Admin` (plain text, doesn't actually ping anyone) |
 
-## AI Review Process
+Channels accept `#channel`, a channel ID or a channel name; text settings are capped at 500 characters. To actually ping your staff, @ their role in the "Report notification message". All of this (blacklist roles and server rules included) can also be changed in the "Report System" section of the [server panel](/panel/), where rules can be written on separate lines.
 
-Once a report is received, the system automatically runs through the following process:
+## AI review
 
-> 1. Extract the content and attachments of the reported message
-> 2. Collect the user's most recent 10 historical messages as context
-> 3. Have the AI determine the violation severity (0–5) based on the server rules
-> 4. The AI provides a suggested action (timeout / kick / ban) with reasoning
-> 5. Admins can click a button to directly execute the AI's suggestion, or manually choose an action
+When a report comes in, I post a card in the report channel with the reported content, the reporter, the author, the reason, a jump link and attachment URLs, then ask the AI:
 
-## Admin Action Buttons
+1. It reads the reported message plus the author's last 10 messages before it in the same channel as context (looking back at most 100 messages).
+2. It compares that against the server rules (5 built-in basic rules if you haven't set any) and gives a severity level from 0 to 5 with a reason.
+3. It suggests actions: timeout (with duration), kick or ban. The AI is told to prefer timeouts.
 
-Once the report notification reaches the report channel, admins can use the following action buttons:
+The AI only reads text. Images and attachments aren't analyzed, just listed as URLs for the mods. AI review costs nothing; if the AI fails, the card shows the error and the manual buttons still work.
 
-| Button | Description |
-| --- | --- |
-| `執行 AI 建議處置` | Execute the AI's suggested action with one click |
-| `封鎖` | Manually ban the reported user (deletion window and ban duration configurable) |
-| `踢出` | Manually kick the reported user |
-| `禁言` | Manually timeout the reported user (duration configurable) |
-| `查看前10則訊息` | View the reported user's message history in that channel |
-| `拔除檢舉人檢舉權限` | Revoke the reporter's report privileges in cases of malicious reporting |
-| `拒絕檢舉` | Reject this report and send the reporter a DM notification |
+> **Tip:** the AI only advises, a human makes the call. Reported text is treated as data, not instructions, so trying to sweet-talk the AI inside your message won't get you off the hook.
 
-## Blacklist Mechanism
+## Action buttons 管理員
 
-> **Report blacklist:** admins can use `/report blacklist-role` to set a "report blacklist role." Members with this role will be unable to submit reports. Useful for preventing specific users from abusing the report feature.
+| Button | Permission needed | Description |
+| --- | --- | --- |
+| Apply AI-suggested actions | Ban Members | Runs every action the AI suggested and posts a punishment notice marked as AI-suggested. Hidden if the AI had no suggestions |
+| Ban | Ban Members | Enter a reason, how much message history to delete, and a ban duration (empty = permanent) |
+| Kick | Kick Members | Kick after entering a reason |
+| Mute | Timeout Members | Enter a duration (e.g. `30m`, `1h`, `1d`) and a reason |
+| View last 10 messages | Manage Messages | Shows only you the author's 10 most recent messages before the reported one |
+| Revoke reporter's report rights | Manage Roles | Gives the reporter every report blacklist role and posts a notice. Made for bad-faith reports; only works if blacklist roles are set |
+| Reject report | Manage Messages | DMs the reporter that their report was rejected, with your reason |
+
+Even if someone can see the report channel, pressing a button without the matching permission just gets them refused. Ban, kick, mute and revoking rights all post a punishment notice to the moderation notice channel, including the first line of the reported message under a spoiler. For the notice format and case IDs, see "Moderation Tools".
+
+> **Heads up:** after I restart, the buttons on old report cards stop working. Handle those by hand with `/ban`, `/timeout` and friends.

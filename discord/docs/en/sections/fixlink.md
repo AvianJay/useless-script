@@ -1,46 +1,60 @@
-# 🔗 FixLink — Link Fixer 管理員自動化
+# 🔗 FixLink — Link Fixer 管理員 自動化
 
-FixLink detects built-in and admin-configured custom platform links in the server and generates fixed links that embed properly in Discord. The feature is disabled by default.
+Twitter/X, Instagram and TikTok links often show up in Discord as a bare URL with a dead preview. Turn on FixLink and I'll automatically swap those links for fixed versions that embed properly, so nobody has to click out to see the post. Off by default.
 
 | Command | Description |
 | --- | --- |
-| `/fixlink settings` | Open the interactive settings panel |
+| `/fixlink settings` | Open the interactive settings panel (only you can see it) |
 
-## Delivery Modes
+## Settings panel
 
-- **Standard Reply**: the bot replies with the original link, the author's page, and the available fixers. If the original link is wrapped in `||...||` spoiler tags, the fixed reply also preserves the spoiler; if the fixed message has no preview after 7 seconds it is automatically deleted, and if the preview succeeds the original message's embed is collapsed.
-- **Webhook Replacement**: resends the fixed message using the poster's name and avatar. If there is no preview after 7 seconds, the webhook message is reverted to the original text; the original message is only deleted once this completes.
-- Webhook mode can be set to "All Links" or "Tracking Parameters Only"; the latter only replaces a link when at least one supported link contains extra query or fragment data, while clean links still use the standard reply.
-- Query parameters required for platform content identification don't count as tracking parameters, e.g. YouTube's `v` and `t`, Instagram's `img_index`, and Bilibili's `p`.
-- Webhook messages come with a persistent delete button that only the original message's author can use.
-- If the webhook cannot preserve a reply relationship, sticker, poll, or voice message, the original text is kept and the standard reply is used instead.
+- `/fixlink settings` needs "Manage Server" and "Manage Webhooks" by default. Only the person who opened the panel can use it, and it expires after 5 minutes.
+- The first row of buttons is: feature on/off, remove trackers, webhook mode, and the webhook condition (all links / tracked only).
+- Use the menus to pick a built-in platform, enable or disable it, and choose its "primary fixer". Custom platforms are added, edited, disabled and deleted here too.
+- The same settings can also be changed in `/gettingstarted` or the [server panel](/panel/).
 
-## Built-in Platforms
+## Delivery modes
 
-- 22 built-in platforms are supported: Threads, Twitter/X, Instagram, TikTok, Reddit, Facebook, Bilibili, Pixiv, Pinterest, YouTube, Twitch, Bluesky, Spotify, Mastodon, Tumblr, DeviantArt, Imgur, Weibo, Newgrounds, PTT, Roblox, and Fur Affinity.
-- Spotify, Mastodon, Tumblr, Imgur, and YouTube are disabled by default and can be enabled individually from the settings panel.
-- The settings panel lets you select built-in platforms, enable or disable them individually, and specify the primary fixer used for webhook mode; standard mode lists all available fixers for that platform.
-- Only the program's built-in, exact source domains, path rules, and HTTPS fixers are used — unofficial joke domains or deprecated services from the Awesome Fixers list are not included.
-- Service selection is based on [FixTweetBot Awesome Fixers](https://github.com/Kyrela/FixTweetBot#awesome-fixers).
+- **Normal reply** (default): I reply to the original message with one line per link: "platform name (linking to the original) • author page • primary fixer". The author page only appears for Twitter/X, Instagram, TikTok, Bluesky, Newgrounds and Threads, when it can be found. If the original link is wrapped in `||...||` spoiler tags, the fixed line is spoilered too. If the fixed link hasn't produced a preview within 7 seconds, the reply deletes itself; if it has, the original message's preview is collapsed so the chat isn't doubled up.
+- **Webhook replace**: I resend the message with the author's name and avatar and the links swapped for fixed ones (attachments come along), then delete the original. If there's no preview within 7 seconds, the webhook message is changed back to the original text. Webhook messages get a delete button that only the original author can use.
+- The webhook condition can be "all links" or "tracked only". The latter only uses the webhook when at least one supported link carries extra query or fragment data; clean links still get a normal reply.
+- Query parameters a platform needs to identify the content don't count as tracking, e.g. YouTube's `v` and `t`, Instagram's `img_index`, Bilibili's `p`.
+- Webhook mode keeps the original and falls back to a normal reply when the message is a reply, contains a sticker, poll or voice message, when I'm missing permissions (Manage Messages, Manage Webhooks on the parent channel, Attach Files if there are attachments), or when the fixed text would exceed 2000 characters.
+
+## Remove trackers
+
+When enabled, tracking parameters are stripped from both the fixed links and the original link shown in replies:
+
+- Built-in platforms keep only the query parameters needed to identify the content (e.g. YouTube `v`, Instagram `img_index`, Bilibili `p`), and the fragment is removed.
+- Threads URLs lose their query and fragment entirely.
+- Custom platforms keep only the query keys you configured; if none are configured, everything is kept.
+
+## Built-in platforms
+
+22 in total: Threads, Twitter/X, Instagram, TikTok, Reddit, Facebook, Bilibili, Pixiv, Pinterest, YouTube, Twitch, Bluesky, Spotify, Mastodon, Tumblr, DeviantArt, Imgur, Weibo, Newgrounds, PTT, Roblox and Fur Affinity.
+
+- Spotify, Mastodon, Tumblr, Imgur and YouTube are disabled by default; turn them on one by one in the panel if you want them.
+- Some platforms have more than one fixer (Twitter/X has FxTwitter and VxTwitter, for example). The primary fixer you pick in the panel is used in both normal-reply and webhook mode.
+- Only built-in exact source domains and path rules are recognized, and only HTTPS fixers are used; joke domains and dead services from the Awesome Fixers list aren't included. Fixer selection is based on [FixTweetBot Awesome Fixers](https://github.com/Kyrela/FixTweetBot#awesome-fixers).
 
 ## Threads
 
-- Supports `threads.com`, `threads.net`, `/@user/post/id`, and `/share/code` links.
-- Standard mode shows both FzThreads and FixEmbed; webhook mode lets you choose the primary service.
-- `/share/code` is resolved, with limits, to the official Threads post URL, which is then used to generate FzThreads and FixEmbed links with the official post path; it only falls back to the FzThreads share URL if resolution fails.
-- `/share/code` is treated as a tracking-type link, so "Tracking Parameters Only" webhook mode also processes it.
-- With tracking removal enabled, the query and fragment of Threads URLs are stripped.
+- Supports `/@user/post/id` post links and `/share/code` share links on `threads.com` and `threads.net`.
+- Fixers: FzThreads (default) or FixEmbed. FixEmbed needs the canonical post URL; without it, FzThreads is used instead.
+- `/share/code` links are first resolved (with a time limit) to the canonical post URL, and the fixed links are built from that; only if resolving fails does it fall back to the FzThreads share URL.
+- `/share/code` links always count as tracked, so they use the webhook even under "tracked only".
 
-For other built-in platforms, enabling tracking removal keeps only the query parameters required for content identification, e.g. YouTube's `v`, Instagram's `img_index`, or Bilibili's `p`.
+## Custom platforms
 
-## Custom Platforms
+Sites that aren't built in can be added yourself, up to 10 per server:
 
-- Up to 10 per server, matched by exact source domain and path prefix.
-- Only structured query fixers are allowed: HTTPS endpoint, source URL parameter name, and static query.
-- Wildcards, regex, IP endpoints, `{url}` templates, or domain substitution are not accepted.
-- When tracking removal is enabled, you can configure which source query keys must be kept; if none are configured, all query parameters are kept.
-- "Tracking Parameters Only" webhook mode only evaluates extra query parameters for custom platforms that have `keep_query_keys` configured; if no keys are configured, it won't guess which parameters are tracking parameters.
+- Source: platform name (1–40 characters), 1–5 exact source domains, 1–5 path prefixes (starting with `/`), and the query keys to keep when removing trackers (optional).
+- Fixer: only structured query fixers, meaning "HTTPS endpoint + the parameter name that carries the original URL + up to 10 static query pairs". The result looks like `https://example.com/embed?url=original-link`.
+- Wildcards, regex, IPs, `{url}` templates and domain substitution aren't accepted, and custom rules can't override a built-in platform's domain.
+- The "tracked only" condition only checks custom platforms that have query keys to keep configured; without them, I won't guess which parameters are trackers.
 
-## Skipped Messages
+## Messages I skip
 
-FixLink only processes messages sent by real users. Messages from bots, webhooks, and links wrapped in `<https://example.com/...>` are never processed.
+I only handle new messages sent by real people in servers. Messages from bots and webhooks, links added by editing a message, and links wrapped in `<https://example.com/...>` (deliberately unembedded) are all skipped.
+
+> **Heads up:** the fixers are third-party sites, so when they go down it's not my fault… okay, maybe a little (´・ω・`) If a platform keeps showing no preview, switching its primary fixer in the panel usually does the trick.

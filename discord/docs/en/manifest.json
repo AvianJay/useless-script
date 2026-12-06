@@ -1,7 +1,7 @@
 {
   "groups": [
     {
-      "title": "Quick Start",
+      "title": "📖 Start Here",
       "items": [
         {
           "id": "getting-started",
@@ -12,6 +12,11 @@
           "id": "prefix",
           "label": "⌨️ Command Prefix",
           "file": "prefix"
+        },
+        {
+          "id": "Language",
+          "label": "Language",
+          "file": "language"
         }
       ]
     },
@@ -34,13 +39,23 @@
           "file": "antibeast"
         },
         {
+          "id": "MentionLimit",
+          "label": "Mention Cooldown",
+          "file": "mentionlimit"
+        },
+        {
+          "id": "HackedDetector",
+          "label": "Hacked Account Detector",
+          "file": "hackeddetector"
+        },
+        {
           "id": "ReportSystem",
           "label": "Report System",
           "file": "reportsystem"
         },
         {
           "id": "ModerationNotify",
-          "label": "Moderation Notify",
+          "label": "Punishment Notices & Appeals",
           "file": "moderationnotify"
         },
         {
@@ -49,74 +64,54 @@
           "file": "serverwebverify"
         },
         {
+          "id": "logger",
+          "label": "Log Channel",
+          "file": "logger"
+        }
+      ]
+    },
+    {
+      "title": "⚙️ Running Your Server",
+      "items": [
+        {
+          "id": "GuildPanel",
+          "label": "Web Panel",
+          "file": "guildpanel"
+        },
+        {
+          "id": "Ticket",
+          "label": "Tickets",
+          "file": "ticket"
+        },
+        {
+          "id": "StickyMessage",
+          "label": "Sticky Messages",
+          "file": "stickymessage"
+        },
+        {
           "id": "StickyRole",
           "label": "Sticky Roles",
           "file": "stickyrole"
-        }
-      ]
-    },
-    {
-      "title": "🎮 Fun & Games",
-      "items": [
-        {
-          "id": "MiniGames",
-          "label": "Minigames",
-          "file": "minigames"
         },
         {
-          "id": "dsize",
-          "label": "dsize",
-          "file": "dsize"
+          "id": "ActivityRole",
+          "label": "Activity Roles",
+          "file": "activityrole"
         },
         {
-          "id": "doomcord",
-          "label": "DOOM",
-          "file": "doomcord"
+          "id": "DynamicVoice",
+          "label": "Dynamic Voice",
+          "file": "dynamicvoice"
         },
         {
-          "id": "aki",
-          "label": "Akinator",
-          "file": "aki"
+          "id": "AutoPublish",
+          "label": "Auto Publish",
+          "file": "autopublish"
         },
         {
-          "id": "petpet",
-          "label": "PetPet",
-          "file": "petpet"
-        },
-        {
-          "id": "OwOify",
-          "label": "OwOify",
-          "file": "owoify"
-        }
-      ]
-    },
-    {
-      "title": "💰 Economy & Items",
-      "items": [
-        {
-          "id": "Economy",
-          "label": "Economy",
-          "file": "economy"
-        },
-        {
-          "id": "ItemSystem",
-          "label": "Item System",
-          "file": "itemsystem"
-        }
-      ]
-    },
-    {
-      "title": "🎵 Media",
-      "items": [
-        {
-          "id": "Music",
-          "label": "Music Playback",
-          "file": "music"
-        },
-        {
-          "id": "MessageImage",
-          "label": "Message Screenshots",
-          "file": "messageimage"
+          "id": "BotCustomizer",
+          "label": "Bot Appearance",
+          "file": "botcustomizer"
         }
       ]
     },
@@ -132,36 +127,6 @@
           "id": "AutoReply",
           "label": "Auto Reply",
           "file": "autoreply"
-        }
-      ]
-    },
-    {
-      "title": "🔧 Tools & Automation",
-      "items": [
-        {
-          "id": "UtilCommands",
-          "label": "Utility Commands",
-          "file": "utilcommands"
-        },
-        {
-          "id": "AutoPublish",
-          "label": "Auto Publish",
-          "file": "autopublish"
-        },
-        {
-          "id": "FixLink",
-          "label": "🔗 Link Fixer",
-          "file": "fixlink"
-        },
-        {
-          "id": "DynamicVoice",
-          "label": "Dynamic Voice",
-          "file": "dynamicvoice"
-        },
-        {
-          "id": "CustomPrefix",
-          "label": "Custom Prefix",
-          "file": "customprefix"
         },
         {
           "id": "FakeUser",
@@ -169,19 +134,114 @@
           "file": "fakeuser"
         },
         {
+          "id": "OwOify",
+          "label": "OwOify",
+          "file": "owoify"
+        }
+      ]
+    },
+    {
+      "title": "🎵 Music & Images",
+      "items": [
+        {
+          "id": "Music",
+          "label": "Music",
+          "file": "music"
+        },
+        {
+          "id": "MessageImage",
+          "label": "Message Images",
+          "file": "messageimage"
+        },
+        {
+          "id": "petpet",
+          "label": "PetPet",
+          "file": "petpet"
+        }
+      ]
+    },
+    {
+      "title": "🎮 Games & Shenanigans",
+      "items": [
+        {
+          "id": "MiniGames",
+          "label": "Mini Games",
+          "file": "minigames"
+        },
+        {
+          "id": "doomcord",
+          "label": "DOOM",
+          "file": "doomcord"
+        },
+        {
+          "id": "Explore",
+          "label": "Explore",
+          "file": "explore"
+        },
+        {
+          "id": "dsize",
+          "label": "dsize",
+          "file": "dsize"
+        },
+        {
+          "id": "aki",
+          "label": "Akinator",
+          "file": "aki"
+        },
+        {
+          "id": "Bazi",
+          "label": "BaZi Chart",
+          "file": "bazi"
+        },
+        {
+          "id": "r34",
+          "label": "R34 Search",
+          "file": "r34"
+        }
+      ]
+    },
+    {
+      "title": "💰 Economy & Items",
+      "items": [
+        {
+          "id": "Economy",
+          "label": "Economy",
+          "file": "economy"
+        },
+        {
+          "id": "ItemSystem",
+          "label": "Items",
+          "file": "itemsystem"
+        }
+      ]
+    },
+    {
+      "title": "🔧 Utilities",
+      "items": [
+        {
+          "id": "UtilCommands",
+          "label": "Utility Commands",
+          "file": "utilcommands"
+        },
+        {
+          "id": "FixLink",
+          "label": "🔗 Link Fixer",
+          "file": "fixlink"
+        },
+        {
+          "id": "Statistics",
+          "label": "Statistics",
+          "file": "statistics"
+        },
+        {
           "id": "Contribute",
-          "label": "Contributions",
+          "label": "Contribute",
           "file": "contribute"
         },
         {
           "id": "Feedback",
           "label": "Feedback",
           "file": "feedback"
-        },
-        {
-          "id": "Statistics",
-          "label": "Command Stats",
-          "file": "statistics"
         },
         {
           "id": "JoinNotify",
@@ -195,33 +255,23 @@
       "items": [
         {
           "id": "twbus",
-          "label": "Bus / YouBike (Taiwan)",
+          "label": "Bus / YouBike",
           "file": "twbus"
         },
         {
           "id": "OXWU",
-          "label": "Earthquake Monitor",
+          "label": "Earthquake Alerts",
           "file": "oxwu"
         },
         {
           "id": "dgpa",
-          "label": "Work/School Suspensions",
+          "label": "Work & School Closures",
           "file": "dgpa"
-        }
-      ]
-    },
-    {
-      "title": "⚙️ System",
-      "items": [
-        {
-          "id": "GuildPanel",
-          "label": "Web Panel",
-          "file": "guildpanel"
         },
         {
-          "id": "r34",
-          "label": "R34 Search",
-          "file": "r34"
+          "id": "dctw",
+          "label": "DCTW Browser",
+          "file": "dctw"
         }
       ]
     }

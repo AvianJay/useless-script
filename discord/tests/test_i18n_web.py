@@ -281,11 +281,46 @@ class DocumentationLocaleTests(unittest.TestCase):
         manifest = json.loads(
             (docs_dir / "ja" / "manifest.json").read_text(encoding="utf-8"))
         expected = sum(len(group.get("items", [])) for group in manifest["groups"])
-        self.assertEqual(expected, 36)
+        self.assertEqual(expected, 46)
         groups, sections = doc_markdown.load_docs_site(docs_dir, locale="ja")
         self.assertTrue(groups)
-        self.assertEqual(len(sections), 36)
+        self.assertEqual(len(sections), 46)
         self.assertTrue(all(section["translated"] for section in sections))
+
+    def test_locale_manifests_list_the_same_sections(self):
+        docs_dir = DISCORD_DIR / "docs"
+
+        def section_keys(locale):
+            manifest = json.loads(
+                (docs_dir / locale / "manifest.json").read_text(encoding="utf-8"))
+            return [(item["id"], item["file"])
+                    for group in manifest["groups"] for item in group["items"]]
+
+        source = section_keys("zh-TW")
+        self.assertEqual(len(source), len(set(source)))
+        for locale in ("en", "ja"):
+            with self.subTest(locale=locale):
+                self.assertEqual(section_keys(locale), source)
+        for _section_id, file_slug in source:
+            self.assertTrue((docs_dir / "zh-TW" / "sections" / f"{file_slug}.md").exists(), file_slug)
+
+    def test_heading_tags_use_page_locale_labels(self):
+        markdown_text = "# 🧞 aki — Akinator 娛樂\n\n## 設定 管理員 自動化"
+        zh_html = doc_markdown.render_markdown(markdown_text)
+        en_html = doc_markdown.render_markdown(markdown_text, locale="en")
+        ja_html = doc_markdown.render_markdown(markdown_text, locale="ja")
+
+        self.assertIn('<span class="doc-tag fun">娛樂</span>', zh_html)
+        self.assertIn('<span class="doc-tag fun">Fun</span>', en_html)
+        self.assertIn('<span class="doc-tag admin">Admin</span><span class="doc-tag auto">Auto</span>', en_html)
+        self.assertIn('<span class="doc-tag fun">娯楽</span>', ja_html)
+        self.assertNotIn("娛樂", en_html)
+
+    def test_search_entries_drop_heading_tag_markers(self):
+        entries = doc_markdown.extract_markdown_search_entries(
+            "# aki — Akinator 娛樂\n\n介紹\n\n## 設定 管理員\n\n內容", "docs/zh-TW/sections/aki.md")
+        self.assertEqual(entries[0]["title"], "aki — Akinator")
+        self.assertEqual(entries[1]["title"], "aki — Akinator / 設定")
 
     def test_missing_english_section_falls_back_one_section_at_a_time(self):
         manifest = {

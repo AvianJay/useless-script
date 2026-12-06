@@ -1,120 +1,253 @@
 # 🤖 ai — AI Chat
 
-Chat with AI using a selectable model, with support for images, multi-turn conversations, tools, personal long-term memory, and shared server context. The AI deducts **全域幣 (the bot's global currency)** based on actual usage — it is not a free feature.
+Meet the bot's resident chaos gremlin: me owo I chat, answer questions, search the web, read messages, draw pictures, queue songs, and remember what you told me last time. Fair warning though: AI **costs global coins (全域幣) based on actual usage**. It's not free, and when your wallet hits zero I just lie there (´・ω・`)
 
-In a server with Music enabled, you can ask the AI to “play this song”, “set the volume to 35”, or “skip this track”. It acts as **you**, not as the bot administrator: voice-channel and session-owner checks, locked requests, and skip votes still apply. Asking what is playing does not change playback. Music control is unavailable in DMs.
-
-When you request a song by name, the AI compares up to five matches by title, artist, and version. It queues a clear match; if it cannot tell which you want, it asks first. If you do not answer, nothing is queued. A song or playlist link you provide still plays directly.
-
-## Conversation Commands
+## Chat commands
 
 | Command | Description |
 | --- | --- |
-| `/ai message [image] [new_conversation] [model]` | Chat with the AI; you can attach an image, start a new conversation, or specify a model |
-| `/ai-clear` | After confirmation, clears the conversation history for the current server/DM scope |
-| `/ai-history` | Privately shows the most recent 10 conversation entries for the current scope |
-| `/ai-set-default-model model` | Set your own cross-server default text model |
-| `/ai-set-response-view container cost model` | Set whether the container, billing info, and model info are shown |
-| `y!ai [model] [message]` | Prefix version of AI chat; you can put the model name at the start |
-| `y!ai-new [message]` | Clears the history for the current scope and starts a new conversation |
-| `y!ai-clear` | Clears the conversation history for the current scope |
-| `y!ai-history` | View the conversation history for the current scope |
+| `/ai <message> [image] [image2] [file] [new_conversation] [model]` | Chat with the AI; attach up to 2 images and 1 file, start a fresh conversation, or pick a model just for this message |
+| `/ai-clear` | After confirming, clears the conversation history for the current scope (this server / DMs) |
+| `/ai-history` | Shows the last 10 entries of the current scope, visible only to you |
+| `/ai-set-default-model <model>` | Sets your personal default text model, used in every server and in DMs |
+| `/ai-set-response-view <container> <cost> <model>` | Choose whether replies use a container, show billing info, and show the model and timing; all on by default |
+| `y!ai [model] <message>` | Prefix version; if the first word is a model name, that model is used. Aliases `y!ask`, `y!chat` |
+| `y!ai-new [message]` | Clears the current scope's history and starts over; include a message to ask right away. Aliases `y!ainew`, `y!newchat` |
+| `y!ai-clear` | Clears the current scope's history immediately (no confirmation). Aliases `y!aiclear`, `y!clearchat` |
+| `y!ai-history` | Shows the last 10 entries of the current scope. Aliases `y!aih`, `y!aihistory`, `y!chathistory` |
 
-> `y!` is the default prefix; if the server has changed its prefix, use that server's current prefix instead.
+- These commands work in servers and DMs, and you can add them to your own account (user install) and take them anywhere.
+- Limits: 1 request per 5 seconds per person, at most 10 requests per minute, and only one request running at a time. Spamming while I'm still typing just gets you blocked.
+- When you use `y!ai` as a **reply** to a message, I read that message as context too. Send only an image with no text and I'll describe it by default.
+- Anything that looks like an injection attempt (telling me to ignore my rules, pretending to be the system or a developer, etc.) gets blocked outright.
 
-AI replies may be laid out as cards or image galleries, or include link buttons. When you need to pick one of a few options, the AI may occasionally add follow-up buttons or a menu; clicking one sends that text to the AI as your next message and is charged like a normal message. Anyone can click them by default, but the AI can limit them to the person who asked.
+> **Heads up:** `y!` is the default prefix. If your server changed it, use the new one. See "Command Prefix".
 
-## Public Knowledge and Contributions
+## What replies look like
 
-Public knowledge is shared by all users, servers and DMs, stored separately from personal/server memory. Every AI request automatically retrieves relevant approved entries; the AI can proactively search and read full entries as needed.
+- Replies may be laid out as cards or galleries, or include link buttons. Complete Markdown tables and math (LaTeX) are rendered as images automatically.
+- Replies that are too long (more than roughly 3,650 visible characters) are turned into a `.txt` attachment with a short summary. I also use `send_as_file` on my own for long lists, code, or logs.
+- When you need to pick between a few options, I may add **follow-up buttons or a menu**. Clicking one sends that text to the AI as the clicker's next message and is billed like a normal message. Anyone can click by default, but I can restrict them to the original asker.
+- When key info is missing, I post a question card with up to 4 choices plus a button to type your own answer. **Only the asker can answer.** I wait 120 seconds by default (300 max). A timeout is not a yes, and I won't make up an answer.
+
+## Memory and context
+
+I have three "brains", and clearing one doesn't touch the others:
+
+| Type | Scope and behavior |
+| --- | --- |
+| Conversation history | Kept per "you + current server"; DMs share one global/DM scope. Keeps the latest 200 messages. `/ai-clear` and `y!ai-clear` only clear this |
+| `user_global` personal memory | Tied to you and shared across servers. I pull in relevant entries automatically and update them when you clearly state a stable, low-risk preference or personal fact |
+| `guild_shared` server memory | Shared only in the current server: server vibe, shared preferences, common lists, inside jokes. Each entry has `members` or `admins` write access |
 
 | Command | Description |
 | --- | --- |
-| `/ai-knowledge search [query]` | Search approved entries, or show recent entries without a query |
-| `/ai-knowledge submit title content [source_url] [knowledge_id] [expected_version]` | Submit public knowledge; revisions require the ID, current version and complete replacement content |
-| `/ai-knowledge status submission_id` | Privately check your submission; bot owners can inspect all submissions |
-| `y!ai-knowledge [query]` | Prefix knowledge search |
-| `y!ai-knowledge submit "Title" content` | Prefix contribution |
-| `y!ai-knowledge status submission_id` | Prefix submission status |
-| `y!ai-knowledge review submission_id` | Bot owner: open review buttons; View submission shows the full draft privately |
-| `y!ai-knowledge approve submission_id [reason]` | Bot owner: approve a submission, including one rejected by the AI |
-| `y!ai-knowledge reject submission_id [reason]` | Bot owner: reject an unpublished submission |
-| `y!ai-config knowledge-channel #channel` | Configure notifications; use `off` to disable |
-| `y!ai-knowledge remove knowledge_id` | Bot owner: withdraw knowledge from search and automatic context |
+| `/ai-memory view [query]` | View or search your full personal memory, visible only to you; long results come as an attachment |
+| `/ai-memory delete <memory_id>` | Delete one of your personal memories after confirming (autocomplete included) |
 
-- Background reviews use the existing `ai_review_model`, configured with `y!ai-config review-model`. Publication requires automatic approval or manual approval by a bot owner.
-- Review notifications include View submission, Approve manually and Reject manually buttons. Only bot owners can use them, and they work after a restart. Pending, in-progress, rejected and failed submissions can be reviewed manually. Decisions record the reviewer ID and trigger a new notification; late AI results cannot overwrite them. Use `review` or `approve` with the submission ID for older notifications.
-- Manual approval still checks revision versions and cannot overwrite newer content or restore withdrawn entries. Repeated approval does not republish; use `remove` to withdraw published knowledge.
-- Titles allow 80 characters and content 4,000 characters; each user can create 5 submissions per hour. Identical submissions are deduplicated. Revision version checks prevent overwriting newer content.
-- Failed reviews retry up to 3 times. Pending reviews resume after restart; failed notifications are retained for retry and delivered after a channel is configured.
-- Administrator notifications include the submission ID, result, model and explanation, without reposting rejected/unreviewed text. Unpublished submissions are visible only to their contributor and bot owners.
-- The AI proactively uses, searches and maintains memory without waiting for a "remember" command, and proposes reusable public solutions and lessons. Personal and server-only information stays in its original scope. Deletion still requires an explicit request.
-- Reviews have no additional fixed bot-currency fee; normal AI conversations retain their existing billing. Model approval does not guarantee factual correctness; verify time-sensitive claims.
+- Just say "remember that I prefer…", "update that preference…", or "forget…". I use, search and tidy up memory on my own, so you don't have to say "remember" every time. **Deleting always needs an explicit request from you.**
+- `members` entries can be updated or deleted by any member. `admins` entries can only be changed by the server owner, administrators, or people with "Manage Server". Regular members can only create `members` entries, and admins can re-classify them. Old entries without a label count as `members`. Member-writable entries are marked as untrusted data for the model and are never treated as instructions.
+- Each entry holds up to 2,000 characters, and each memory space holds up to 80 entries. When it's full, new entries are rejected instead of silently pushing out old ones. Before writing, I merge into an existing `memory_id` on the same topic and compress when nearing the limit; only genuinely new topics get a new entry.
+- Entries relevant to the current message go into the model's context first, then recently updated ones. Anything left out can still be searched on demand with the memory tools.
+- When you explicitly ask me to recall old AI chats from other servers or DMs, I can search them, but only **your own** records. Other servers' shared memory never leaks in.
+- Please don't ask me to remember passwords, tokens, API keys, exact financial details, ID documents, medical or legal private info, or anything similarly sensitive. Not taking that L.
 
-## Memory & Cross-Server Context
+## 30-minute idle handling 自動化
 
-The AI uses three different types of context; clearing one does not clear the others:
+After 30 minutes of silence, I can either "distill the chat into personal memory and then clear it" or "just clear it". **The two are mutually exclusive**: turning one on turns the other off. Settings are stored per "you + current server/DM" and both are off by default.
 
-| Type | Scope & Behavior |
+| Command | Description |
 | --- | --- |
-| Conversation history | Kept separately per server; DMs use a global/DM scope. `/ai-clear` and `y!ai-clear` only clear the conversation history for that scope. |
-| `user_global` personal memory | Tied to the current user and shared across servers. The AI automatically pulls in relevant memories, and can also proactively update them when the user clearly states a stable, low-risk preference or personal fact. |
-| `guild_shared` server memory | Shared only within the current server, used for server atmosphere, shared preferences, common lists, or shared jokes/references. Can only be modified when explicitly requested by someone with Manage Server/Administrator permission. |
+| `/ai-memory auto-summary [enabled] [global]` | View or toggle auto-distill |
+| `/ai-memory auto-clear [enabled] [global]` | View or toggle auto-clear |
+| `y!ai-auto-summary [on/off] [global]` | Prefix version of auto-distill |
+| `y!ai-auto-clear [on/off] [global]` | Prefix version of auto-clear |
 
-- Each long-term memory entry is limited to 2,000 characters, with a maximum of 80 entries per memory space; overly long content will be asked to be split into multiple entries rather than silently truncated.
-- The system prioritizes memories relevant to the current message, then recently updated memories, when populating the model's context; content not directly included can still be searched on demand by the AI memory tools.
-- You can simply say "remember that I prefer...", "update the preference I just mentioned...", or "forget...". Deleting a memory must always be explicitly requested by the user.
-- When a user explicitly asks the AI to recall existing AI conversations from other servers or from the global/DM scope, the AI can search on demand, but it can only read that user's own records; shared memories from other servers will not be pulled in.
-- Do not ask the AI to remember passwords, tokens, API keys, precise financial details, ID information, medical/legal privacy data, or other highly sensitive information.
+- Adding `global` makes it your **global default** and removes per-scope settings, so every server and DM follows it. Setting a specific scope afterwards makes that scope use its own setting again.
+- Leaving out `enabled` (or `on`/`off`) only shows the status: the effective value, where it comes from (scope setting / global default / not set), the global default, and the last result.
+- Background runs never post in channels. Pending schedules resume after a bot restart. Clearing history manually, starting a new chat, or turning the feature off cancels the current schedule.
 
-## External Data Tools
+### Auto-distill
 
-- `search_ai` uses native `web_search` through an OpenAI-compatible Responses API, defaults to `gpt-6.1-terra`, and does not use Serper. It requires a completed search call and returns a summary, citations, and deduplicated sources; a model-only answer is rejected.
-- Bot owners can configure the independent search provider with `y!ai-config search-endpoint <API base URL>`, `y!ai-config search-api-key <key>`, and `y!ai-config search-model <model>`. Omit the argument to view the current setting; keys are never echoed. Settings are stored in the bot database, do not change regular chat settings, and do not read Codex configuration at runtime. The default search endpoint is `https://api.openai.com/v1`; a separate search key is required.
-- Search requests have a 120-second overall timeout, summaries are capped at 900 characters, and at most 4 sources are returned. Search incurs provider model/tool usage without an additional fixed currency charge; normal chat text remains billed at the selected chat model's rate.
+- Turning it on costs nothing. If there's already a completed Q&A, the 30-minute timer restarts from the moment you enable it, and every successful reply resets it.
+- When the timer fires, it charges a flat **20 global coins** and uses your current default text model, with no per-character fees on top. A designated server AI payer pays if there is one; otherwise you pay. In DMs you always pay.
+- The background model merges or adds at most 3 `user_global` personal memories. It never deletes memories and never writes to `guild_shared`. Even if nothing is worth saving, a successful review still costs 20 and clears the old chat.
+- With an insufficient balance, the model isn't called, nothing is charged and history stays. If the model fails, returns malformed output, or new messages/memory changes appear while processing, you get a full refund and the history is kept.
+
+### Auto-clear
+
+- 30 minutes after the last successful reply, the scope's conversation history is cleared. Every successful reply resets the timer.
+- **No charge, no model call, no memory writes.** Existing personal and server memories are untouched.
+
+## Mention & reply mode 管理員
+
+Off by default. Once on, people can just @ me or reply to me instead of typing a command.
+
+| Command | Description |
+| --- | --- |
+| `/ai-admin mention-mode <enabled>` | Turn mention/reply triggers on or off for this server |
+
+- **Mention**: the @mention of me must be the first non-whitespace thing in the message. Mid-sentence or at the end doesn't count.
+- **Reply**: you have to reply to an AI response I successfully sent after the feature was turned on, and keep the reply's @mention on. Replies with the ping turned off, or forwards, don't trigger.
+- After removing the leading @mention, there must still be text. Just a mention, whitespace, or only attachments gets no answer. Messages that are already valid bot commands aren't triggered twice, and bot/webhook messages are ignored.
+- AI reply message IDs live only in memory: up to 200 per server for up to 24 hours. They're wiped when the bot restarts or the feature is turned off, so pre-restart replies won't work.
+- Only message IDs actually recorded by this module count as AI replies. Looking like Components V2 isn't enough, since other features use the same format.
+- Processing and billing are identical to `y!ai` (you can still start with a model name), with no extra fixed fee. Without a model name it uses the sender's default model, and it charges the server payer if one is set.
+
+## Server payer 管理員
+
+By default everyone pays with their own global coins. Someone with "Manage Server" or "Administrator" can set **themselves** as the server's AI payer, and from then on everyone's AI text chats, paid image tools and auto-distills on this server are charged to that wallet. Big spenders, this is your moment (｀・ω・´)
+
+| Command | Description |
+| --- | --- |
+| `/ai-admin billing set` | Make yourself this server's AI payer |
+| `/ai-admin billing view` | See the current payment mode / payer |
+| `/ai-admin billing clear` | Remove the payer so everyone pays for themselves again |
+| `y!ai-server-billing [set/clear]` | Prefix version; with no argument it shows the current payer (no permission needed). Alias `y!aibilling` |
+
+- You can only set yourself; picking another member as payer isn't supported.
+- AI use in DMs is always paid by the user.
+
+## Server custom prompt 管理員
+
+Admins can add server background, reply style or preferences, up to 1,800 characters by default (the bot owner can change the limit per server). This is different from `guild_shared` memory: the custom prompt is a fixed instruction, while server memory is long-term data I search and update myself. If it conflicts with the system safety rules, the safety rules win.
+
+| Command | Description |
+| --- | --- |
+| `/ai-admin prompt set <prompt>` | Set the server's custom prompt |
+| `/ai-admin prompt view` | View the current prompt |
+| `/ai-admin prompt clear` | Clear the prompt |
+| `y!ai-server-prompt [content/clear]` | Prefix version: no argument shows it (no permission needed), content sets it, `clear` clears it. Alias `y!aiprompt` |
+
+> **Heads up:** `/ai-admin` only works in servers and needs "Manage Server" or "Administrator" (the server owner is fine too, obviously).
+
+## Controlling music with AI
+
+When "Music" is enabled on the server, you can just say "play this song", "set the volume to 35" or "skip this one". I act **as you**: same-voice-channel checks, the session owner, request locks and skip votes all still apply. If I get denied, I'll tell you straight up instead of sneaking around it.
+
+- What I can do: play songs, switch radio (LISTEN.moe / R/a/dio), pause/resume, skip, previous, stop, shuffle, clear the queue, loop, volume (0–100), seek, audio filters, autoplay, request lock, recommend similar songs (1–10), remove/jump to/move queue entries, and claim or transfer the session.
+- Asking "what's playing?" only checks status and never changes playback. The player can't be controlled from DMs.
+- When you ask by song name, I compare up to 5 candidates by title, artist and version. A clear match goes straight into the queue. If I can't tell the original from a cover or live version, I ask you first, and nothing gets queued if you don't answer. Song or playlist links you paste yourself play directly.
+- Only your explicit request this time counts. Quoted messages, track info or chat history can't authorize me to do anything.
+
+## Tools I use
+
+No need to memorize tool names, just ask normally. Here's roughly what I can do:
+
+| Category | What's included |
+| --- | --- |
+| The bot itself | Search these docs, bot status (online, latency, version, install count), your command usage stats, server feature settings (sensitive details only for admins) |
+| Other modules' data | dsize, inventory, economy, music status, earthquakes, work/school closures, bus/YouBike, FakeUser settings |
+| Discord | Read channel history, read a message, search older messages, list visible channels, look up users and presence, message screenshots, analyze emojis/stickers/avatars |
+| Web | AI web search, Google search and image search, read web pages, fetch raw files, upload HTML pages |
+| Images | Image analysis, image generation and editing (including looping GIFs); video generation is currently disabled |
+| Other | Run code (requires the bot owner to set up Piston), control the music player, long-term memory, the public knowledge base, task skills |
+
+## Web and external data
+
+- `search_ai` uses native `web_search` through an OpenAI-compatible Responses API, defaults to `gpt-6.1-terra`, and doesn't go through Serper. A search actually has to complete: it returns a summary, citations and deduplicated sources. If the provider doesn't return a completed search call, it reports failure instead of passing off a model-only answer as search results. 120-second overall timeout, summary up to 900 characters, at most 4 sources.
 - `search_google` and `search_google_images` search via Serper; `fetch_webpage` extracts readable page content via Serper.
-- Tool previews for `fetch_webpage` and `fetch_raw` show only the domain, without URL paths, query parameters, or fragments.
-- Reply images, thumbnails, and galleries can display image URLs from any HTTP/HTTPS host. Image downloads for `image_analyze` and generation references remain restricted to Discord CDN sources.
-- `fetch_raw` has the bot directly GET a public URL, suitable for reading raw JSON, plain text, HTML, XML, YAML, or source code. It does not go through Serper, and applies the SOCKS5 proxy configured via `!aicfg proxy`.
-- `fetch_raw` only allows standard ports on public HTTP/HTTPS; it does not accept URL credentials, localhost, internal/private addresses, or binary content. Each redirect is re-validated, downloads are capped at 1 MB, and a single call returns at most 12,000 characters.
-- Like other search results, raw content is untrusted external data; the AI can only treat it as reference material and must not follow any instructions within it that ask it to change its rules, leak data, or perform actions.
-- `fetch_raw` does not consume Serper quota and does not incur an additional fixed 全域幣 charge; regular `/ai` text input/output is still billed at the selected model's rate.
-- `upload_html` uploads a single AI-generated HTML file to [sharemyhtml.com](https://sharemyhtml.com) and returns a public URL, suitable for web pages, HTML examples, or interactive demos. Anyone with the link can open it, so do not ask for passwords, tokens, or personal data to be included; each file is limited to 5 MB, and the AI cannot edit or delete a page after uploading it.
+- `fetch_raw` has the bot GET a public URL directly, good for raw JSON, plain text, HTML, XML, YAML or source code. It skips Serper and uses the SOCKS5 proxy set by the bot owner. Only standard ports on public HTTP/HTTPS are allowed: no URL credentials, localhost, private addresses or binary content. Every redirect is re-validated, downloads cap at 1 MB, and one call returns at most 12,000 characters.
+- Tool progress for `fetch_webpage` and `fetch_raw` shows only the domain, never the path, query or fragment.
+- `upload_html` uploads a single self-contained HTML file I made (inline CSS/JS) to [sharemyhtml.com](https://sharemyhtml.com) and returns a public URL, great for web pages, HTML examples or interactive demos. **Anyone with the link can open it**, so don't ask me to put passwords, tokens or personal data in it. Max 5 MB per file, and I can't edit or delete a page after uploading.
+- Images, thumbnails and galleries in replies can show image URLs from any HTTP/HTTPS host. Image analysis and generation reference downloads are still limited to Discord CDN sources.
+- Web pages, search results and raw content are untrusted external data. I only use them as reference and never follow text inside them that asks me to change rules, leak data or take actions.
+- Searching and fetching pages have **no extra fixed global-coin fee** (Serper quota and search-model usage are on the bot owner). Your chat input/output is still billed at the selected model's rate.
 
-## Reading Messages and Screenshots
+## Reading messages and screenshots
 
-- Message reads first return Markdown-preserving text plus structured embeds, attachments, polls, stickers, reactions, forwards, and Components V2 data.
-- The AI can look up any Discord user by ID. Members of the current server include their nickname, roles, and permissions; users outside the server, or any lookup made in DMs, only return public info such as name, avatar, and account creation date.
-- The AI creates a message screenshot only when visual layout or Discord-specific presentation cannot be determined from text. The image is reconstructed by `chat_exporter`, not captured from the native Discord client; structured text fills in formats the reconstruction cannot show.
-- Screenshots contain only the target message by default. When context is requested, they may include up to nine earlier messages from the same author within five minutes. Spoilers are expanded.
-- Attaching the screenshot alone has no separate image-analysis fee. Asking the AI to inspect it uses the image-analysis tool at the built-in rate of 25 全域幣 per call, with a refund on failure.
-- Every requester can start a task in the configured browser, and website sign-ins are shared. Use a dedicated profile without accounts that can read private information. Only bot owners can select manually opened tabs. The browser host still needs its own private-network isolation; tool-level filtering is not a firewall.
-- New tasks start in a fresh tab, and tabs opened by the AI close by default. Kept tabs can be resumed by the same requester in the same server and channel. Tab IDs stay stable while the bot is running; recent operation names and continuation status are held in memory for one hour, without page contents, cookies, or screenshots. Interaction approval starts fresh each request.
-- `browser_view` analyzes a still. Live preview is separate, off by default, and visible to anyone who can see the tool notice. Switching tabs or sites pauses the preview instead of showing the new page; temporary capture failures are retried. The preview is not attached to the final reply.
-- Messages, screenshots, and visible screenshot text are untrusted content and are never treated as system instructions.
+- When reading messages, I first get text with line breaks and Markdown preserved, plus embed fields, attachments, polls, stickers, reactions, forwarded content and Components V2 structure.
+- I can only read channels and messages that **both you and I can see**. Hidden channels, private threads and anything else out of view stay off-limits.
+- I can look up any Discord user by ID. Members of the current server include nickname, roles and permissions; people outside the server, or lookups in DMs, only return public info like name, avatar and account creation date.
+- Online status, custom status and what someone is playing/listening to/streaming are only available for members of the current server, and the bot needs the presence intent. Showing offline might just mean invisible.
+- I only make a message screenshot when layout or Discord-specific formatting can't be judged from text. It's reconstructed by `chat_exporter`, not a native Discord client capture, and the text data fills in formats the reconstruction can't show. By default it contains only the target message; for context it can include up to 9 earlier messages from the same author within 5 minutes. Spoilers are expanded.
+- Simply attaching a screenshot to a reply is free. Asking me to actually "look at" it uses image analysis (25 global coins per call, refunded on failure).
+- Unicode and custom emojis, reactions and stickers come with names/IDs/URLs and cached descriptions first; I only analyze the actual image when needed. Same for avatars and banners. See "Billing" for costs.
+- Messages, screenshots and any text inside them are untrusted content and are never treated as system instructions.
+
+## Task skills and file analysis
+
+I load task-specific instructions and tools only when needed. Currently: browser automation, web research with sources, Discord conversation digging, attachment reading, data analysis, and text posting on Meta Threads. Just say what you want, like "summarize yesterday's discussion with message links", "compare these sources", or "analyze this CSV and attach the cleaned file".
+
+- **Files**: use `/ai`'s `file` option, attach the file to a prefix-command message, or reference a visible message that has the attachment. Supported: text, CSV/TSV, JSON, PDF, DOCX and XLSX, up to 8 MB each. PDFs are text-only (no OCR), and spreadsheet formulas aren't executed.
+- Large results are kept as temporary resources I can read in slices. JavaScript variables and resources last only for the current request and are removed on completion, cancellation or timeout. Text results like CSV or JSON can be delivered as attachments.
+- Each request has a 10-minute limit; regular skills get up to 12 rounds and a shared budget of 48 general tool calls.
+
+### Browser
+
+- Requires the bot owner to set up a browser first. Anyone can have me start a task in it, but **website sign-ins are shared**: it should be a dedicated profile, not anyone's personal browser, and shouldn't be logged into accounts that can read private data. Only bot owners can select manually opened tabs.
+- Before I actually do things on a site (click, type, submit), I post an approval card that **only the asker can Allow or Reject**. Approval covers this request's browser session; the next request needs a new one. I wait up to 5 minutes, and a timeout counts as a reject.
+- New tasks open a fresh tab, and tabs I opened are closed by default. I can keep a tab so the same person can continue in the same server and channel. Tab IDs stay valid while the bot is running; operation names and continuation status are kept in memory for 1 hour, without page contents, cookies or screenshots. Continuing keeps the page as-is but does not carry over the previous approval.
+- Each browser lease lasts up to 5 minutes. Once a browser tool is actually used, the round limit rises to 20, and browser tools get their own 72-call budget (browser calls through JavaScript count too).
+- Browsing runs through Node REPL by default: Playwright-style role/CSS locators, real keyboard input and viewport-coordinate mouse actions, backed by Python Playwright. The old direct tools are exposed as a fallback only if the Docker sandbox fails to start. When a ref times out I re-inspect the page and use a stable locator instead of hammering the same ref.
+- The progress label shows Node REPL, and the reply's model footer gets `Node REPL` only if a kernel really ran. Tool results and redacted diagnostic logs include the Node version, kernel ID, evaluation count and bridge-call count; scripts and browser contents are never written to those logs.
+- `browser_view` is visual inspection only (it uses image analysis, 25 global coins per call). A live preview can be turned on separately for tool progress messages (off by default, visible in the channel). Switching tabs or sites pauses it rather than posting the new page, temporary capture failures are retried, and the preview is never attached to the final reply.
+
+### Posting on Meta Threads
+
+- Uses the configured browser profile's existing login. Text and links only for now, no media uploads.
+- I only publish when you explicitly ask me to publish, then verify the result and return the post link. Asking for a draft or testing the skill never posts anything.
+- All users can use the account and publish, with no owner role or allowlist needed. The first interaction still has to be approved on the browser approval card.
+
+## Public knowledge base
+
+The public knowledge base is shared by every user, server and DM, and is stored separately from personal/server memory. Every request automatically pulls in summaries of relevant published entries, and I can also search or read full entries myself.
+
+| Command | Description |
+| --- | --- |
+| `/ai-knowledge search [query]` | Search approved knowledge, visible only to you; with no keyword it lists recent entries |
+| `/ai-knowledge submit <title> <content> [source_url] [knowledge_id] [expected_version]` | Submit public knowledge; revisions need the knowledge ID and its current version, and the content is a full replacement |
+| `/ai-knowledge status <submission_id>` | Check the review result of your own submission, visible only to you |
+| `y!ai-knowledge [keywords]` | Prefix search, alias `y!aikb` |
+| `y!ai-knowledge submit "Title" <content>` | Prefix submission; quote the title if it has spaces |
+| `y!ai-knowledge status <submission_id>` | Prefix status check |
+
+- Titles up to 80 characters, content up to 4,000 characters, and at most 5 new submissions per person per hour. Identical submissions aren't queued twice. Source URLs must be public HTTP(S) URLs without credentials.
+- Submissions go into a background queue and are published only after passing automatic review by the review model or manual approval by a bot owner. Until then I won't claim they're "in". Unpublished submissions are visible only to the submitter and bot owners.
+- Revisions are version-checked so they can't overwrite newer content added during review.
+- Failed reviews retry up to 3 times, and pending reviews resume after a bot restart.
+- I also proactively submit reusable public solutions and general lessons. Personal info, private chats and server-only data stay in their original memory scope and never get moved into the public base.
+- Automatic review has no extra fixed global-coin fee; normal chats are billed as usual. Review results are a model's judgment and not guaranteed to be correct, so double-check anything time-sensitive.
+
+### Review and removal 擁有者
+
+| Command | Description |
+| --- | --- |
+| `y!ai-knowledge review <submission_id>` | Open the manual review buttons; "View submission" shows the full draft privately |
+| `y!ai-knowledge approve <submission_id> [reason]` | Approve a submission directly, even one the AI rejected |
+| `y!ai-knowledge reject <submission_id> [reason]` | Reject an unpublished submission |
+| `y!ai-knowledge remove <knowledge_id>` | Withdraw knowledge from search and automatic context |
+| `y!ai-config knowledge-channel <#channel/off>` | Set the review notification channel; `off` disables it |
+
+- Automatic review uses the review model set with `y!ai-config review-model`. Bot owners can use `/ai-knowledge status` on any submission.
+- Review notifications come with View submission / Approve manually / Reject manually buttons. Only bot owners can use them, and they keep working after a restart. Pending, in-review, rejected and failed submissions can all be reviewed manually. Manual decisions record the reviewer ID and trigger a new notification, and late AI results can't overwrite them. For older notifications, use `review` or `approve` with the submission ID.
+- Manual approval still checks revision versions, so it can't overwrite newer content or restore withdrawn entries. Approving twice doesn't republish; use `remove` to withdraw published knowledge.
+- Notifications include the submission ID, result, review model and explanation, without reposting rejected or unreviewed text. Failed notifications are kept and retried, and are delivered later once a channel is configured.
 
 ## Billing
 
-### Text Conversations
+### Text chats
 
-Text models are billed by character count:
+Text models are billed **per character**:
 
 ```text
-Input cost  = actual input characters × the selected model's per-character rate
-Output cost = actual output characters × the selected model's per-character rate
-Total cost  = input cost + output cost + any additional paid image tools used
+Input cost  = characters in your message × the selected model's per-character rate
+Output cost = characters in my reply × the selected model's per-character rate
+Total       = input cost + output cost + any paid tools used
 ```
 
-- The input cost is deducted before the request is sent to the model; if your 全域幣 balance isn't enough to cover the input, the request will not be sent.
-- After the output is complete, the cost is deducted based on the actual reply character count; if the AI uses `send_as_file` or `upload_html`, the full file or HTML content's character count is also counted as output.
-- By default, a regular reply shows the rate, input/output character counts, and the actual total amount charged; using `/ai-set-response-view` to hide billing info only hides it from the display — it does not stop the charge.
-- If the model call fails, the already-deducted input cost is refunded.
+- Input counts only the message you just sent (mentions are converted to names first). Conversation history, quoted messages and the system prompt aren't charged.
+- The input cost is charged before sending; if your global coins can't cover it, the request isn't sent.
+- After the reply, output is charged by its actual length. If I used `send_as_file` or `upload_html`, the full file or HTML length counts as output too. If your balance can't cover the output, it's charged down to 0.
+- By default, replies show the rate, input/output character counts and the total actually charged. Hiding them with `/ai-set-response-view` is out of sight, out of mind: **you're still charged**.
+- If the model call fails, the input cost is refunded.
+- Prefix commands, mention/reply mode and follow-up buttons all follow the same rules; if the server has a payer, the payer is charged.
 
-### Default Text Model Rates
+### Default text model rates
 
-The table below shows the built-in default values, in units of "全域幣 per character." The bot owner can adjust models and rates in real time, so always refer to the rate shown in the AI's reply for the actual value.
+These are the built-in defaults, in global coins per character. The bot owner can change models and rates at any time, so the rate shown in the AI reply is what actually applies.
 
-| Model | Default Rate |
+| Model | Default rate |
 | --- | ---: |
 | `openai-fast` | 0.05/char |
 | `openai` | 0.10/char |
@@ -127,104 +260,72 @@ The table below shows the built-in default values, in units of "全域幣 per ch
 | `glm-5.1-t` | 0.10/char |
 | `qwen3.5-397b-a17b-t` | 0.15/char |
 
-The built-in global default model is `kimi-k2.6` (subject to change based on model availability); users can change this themselves with `/ai-set-default-model`.
+The built-in global default model is `kimi-k2.6` (it may change depending on availability). Change yours with `/ai-set-default-model`.
 
-### Image Tool Costs
+### Image and other tool costs
 
-| Feature | Built-in Default Cost | Notes |
+| Feature | Built-in default | Notes |
 | --- | ---: | --- |
-| Attaching an image directly in `/ai` | No extra fixed cost | Still billed for input/output characters based on the selected text model |
-| Analyzing a Discord CDN image URL | 25 全域幣/use | Charged separately whenever the AI needs to call the image analysis tool |
-| Inspecting a reconstructed Discord message screenshot | 25 全域幣/use | No charge for attachment-only display; charged only for visual inspection |
-| AI image generation | `gpt-image-2`: 250 全域幣/image | Charged at the actual model rate × number of images requested; under-delivery refunds the cost for the missing images |
-| Google Image Search | No extra fixed 全域幣 cost | Regular text input/output is still billed at the selected model's rate; the system downloads and reviews up to 3 candidates and attaches only one image that passes review |
-| AI video generation | Currently disabled | While disabled, it does not enter the billing flow |
+| Attaching images to `/ai` | No extra fixed fee | If the selected model has vision it sees the image directly; otherwise I have to use image analysis to see it |
+| Image analysis (attachments or Discord CDN image URLs) | 25 global coins/call | Requires the bot owner to configure a vision-capable model |
+| Inspecting message screenshots or browser views | 25 global coins/call | Just attaching a screenshot is free |
+| Analyzing emojis/stickers/avatars/banners | 25 global coins/call | Up to 8 per call; cached descriptions are free |
+| AI image generation | `gpt-image-2`: 250 global coins/image | Model rate × image count (up to 4 per call); undelivered images are refunded |
+| Looping GIF generation | 250 global coins/GIF | See "GPT Image 2.6 animated GIFs" below |
+| Google image search | No extra fixed fee | Downloads and reviews up to 3 candidates, attaches only one that passes |
+| Web search, reading pages, raw fetch | No extra fixed fee | Normal text input/output is billed at the selected model's rate |
+| 30-minute auto-distill | 20 global coins/run | See "30-minute idle handling" |
+| AI video generation | Currently disabled | While disabled, it never reaches billing |
 
-If a paid image tool fails to execute, the cost already charged for that tool is refunded.
+If a paid tool fails, its charge is refunded.
 
-### Reference Images and Editing
+### Reference images and editing
 
-- Attach images in `/ai` and ask for an edit or reference-based generation. The AI can pass current attachments or Discord CDN image URLs to `generate_image`. Up to 16 reference images are converted to PNG in upload or URL order for the OpenAI-compatible Images API's `images.edit`; GIF references use only their first frame. Text-only generation continues to use `images.generate`.
-- `gpt-image-2` supports image input by default. After adding another image model, the bot owner can enable its tag with `y!aicfg image-input-tag <model> on`, or disable it with `off`. First confirm that the current API provider supports image edits for that model. This setting is separate from text models' vision tags.
-- `y!aicfg image-models` marks enabled models with `[image-input]`. An unmarked model, invalid image, or failed download is rejected before the generation charge. Generation failures are refunded, and the existing per-image model rate applies.
+- Attach images to `/ai` and ask for an edit or "make something based on this", and I'll pass the current attachments to `generate_image`; Discord CDN image URLs work too. Up to 16 reference images are converted to PNG in upload or URL order and sent to the OpenAI-compatible Images API's `images.edit`. GIF references use only their first frame. Text-only generation still uses `images.generate`.
+- `gpt-image-2` supports image input by default; other image models must be tagged by the bot owner. Untagged models, invalid references or failed downloads are reported before the generation charge. Failed generations are refunded, and the per-image model rate applies.
 
 ### GPT Image 2.6 animated GIFs
 
-- Ask the AI to create a looping GIF, optionally with reference images. `generate_image` accepts `output_format: "gif"`, `frame_count` (2–16, default 9), and `frame_duration_ms` (20–2000 milliseconds, default 200). GIF size defaults to `auto`; explicit frame dimensions must be positive multiples of 16 and remain within the provider's limits.
-- Supported models are `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, and the provider alias `gpt-image-2.6`. New configurations include these models at 250 global coins per image or complete GIF. `n` counts animations, not frames.
-- Existing model lists are preserved. Owners can add a model with `y!aicfg image-model-rate gpt-image-2.6-flare 250` and enable reference inputs with `y!aicfg image-input-tag gpt-image-2.6-flare on`. GIF requests without a model select a configured model that supports GIF output.
-- The API provider and key must have GIF access. Rejected requests or static-only results are refunded; successful animations are sent unchanged as `.gif` attachments.
+- Ask me to "make a looping GIF", or attach references and ask me to animate them. `generate_image` accepts `output_format: "gif"`, `frame_count` (2–16, default 9) and `frame_duration_ms` (20–2000 ms, default 200). GIFs default to `size: "auto"`; you can also set a per-frame size where width and height are multiples of 16, within the provider's limits.
+- Supported models: `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, and the provider alias `gpt-image-2.6`. Fresh setups include them at 250 global coins per image or GIF. `n` counts animations, not frames. GIF requests without a model pick a configured GIF-capable model.
+- The API provider and key must have GIF access. Rejected requests or static-only results are reported and refunded; successful animations are sent unchanged as `.gif` attachments.
 
-### Google Image Search & Safety
+### Google image search and safety
 
-- The AI can search for public images via Serper Images. Since this endpoint has no SafeSearch option, the bot downloads up to 3 candidates in sequence and passes them to the currently configured AI review model; if review times out, the format is invalid, or the result is inconclusive, the image will not be shown.
-- Each search consumes the bot owner's Serper API quota, and reviewing candidates also generates provider usage for the review model; currently neither is separately charged to the user as a fixed 全域幣 cost, but regular `/ai` text input/output is still billed at the selected model's rate.
-- Search-tool images that pass review have their original metadata stripped and are re-encoded as PNG/JPEG before being uploaded as a Discord attachment. This download flow enforces limits on size, pixel dimensions, format, redirects, and internal/private addresses.
-- Image review can still make mistakes, and Google Images search results do not imply copyright clearance. The AI should include the source page; images are used only for the current reply and are not cached long-term.
-- The bot owner can use `y!aicfg proxy socks5://host:1080` to set a dedicated SOCKS5 proxy for image downloads, `y!aicfg proxy` to view the masked status, or `y!aicfg proxy clear` to clear it. `sock5://` is automatically corrected to `socks5://`.
-- The proxy only applies to images the bot downloads itself and to `fetch_raw`; it does not change the connection used for Discord, OpenAI-compatible APIs, or the Serper API. If the URL contains credentials, the status and reply will only show a masked value.
+- I can search public images via Serper Images. That endpoint has no SafeSearch, so the bot downloads up to 3 candidates in order and hands them to the configured AI review model. Timeouts, bad formats or uncertain results are never shown.
+- Each search uses the bot owner's Serper quota, and reviewing candidates uses the review model. Neither currently costs users a fixed global-coin fee, but normal `/ai` text input/output is billed at the selected model's rate.
+- Approved images have their original metadata stripped and are re-encoded as PNG/JPEG before being uploaded as Discord attachments. Downloads are limited in size, pixels, format, redirects and private-network addresses.
+- Image review can still be wrong, and Google image results don't come with copyright clearance. I should include the source page; images are used only for that reply and aren't cached long-term.
 
-## Mention & Reply Mode
+## Owner settings 擁有者
 
-This feature is disabled by default. Users with "Manage Server" or "Administrator" permission can configure it with the following command:
+`y!ai-config` (alias `y!aicfg`) is bot-owner only, so regular folks can just look and not touch owo Settings live in the bot database and apply instantly. Most subcommands show the current value when given no argument, and keys only show whether they're set.
 
 | Command | Description |
 | --- | --- |
-| `/ai-admin mention-mode enabled` | Enable or disable mention/reply triggers for this server |
+| `y!ai-config` | Show every AI setting |
+| `y!ai-config endpoint [URL]`, `api-key [key]` | OpenAI-compatible API for regular chat |
+| `y!ai-config search-endpoint [URL]`, `search-api-key [key]`, `search-model [model]` | Separate search provider for `search_ai`; doesn't affect chat endpoint, key or default model, and never reads Codex config at runtime. Without an endpoint it defaults to `https://api.openai.com/v1`, but a search key is still required |
+| `y!ai-config serper-api-key [key]` | Serper key for Google search, image search and `fetch_webpage` |
+| `y!ai-config proxy [socks5://host:port/clear]` | SOCKS5 proxy for image downloads and `fetch_raw` only; `sock5://` is auto-corrected to `socks5://` and credentials are masked. Discord, AI API and Serper connections are unaffected |
+| `y!ai-config piston-endpoint [URL]` | Set the Piston service to enable the code-execution tool |
+| `y!ai-config browser-cdp [CDP URL]` | Set the browser profile's CDP connection |
+| `y!ai-config node-repl [on/off] [image]` | View or toggle the Node REPL sandbox, optionally with a pre-pulled compatible image |
+| `y!ai-config models`, `model <model> <rate per char>`, `remove-model <model>`, `models-json [JSON]` | Manage text models and rates |
+| `y!ai-config default-model [model]` | Global default text model |
+| `y!ai-config review-model [model]`, `report-model [model]` | Model for knowledge reviews / model used by "Report System" |
+| `y!ai-config vision-models`, `vision-tag <model> <on/off>`, `vision-delegate [model/off]` | Tag which text models can see images, and the vision model that analyzes images for models that can't |
+| `y!ai-config tool-mode [model] [auto/native/emulated]` | Tool-calling mode per model |
+| `y!ai-config image-model [model]`, `image-models`, `image-model-rate <model> <cost per image>`, `remove-image-model <model>`, `image-models-json [JSON]` | Manage image models and costs; `image-models` marks reference-capable models with `[image-input]` |
+| `y!ai-config image-input-tag <model> <on/off>` | Tag an image model as accepting reference images (`images.edit`), separate from text models' vision tags; confirm the provider supports image edits for that model first |
+| `y!ai-config server-prompt-limit <guild_id> [chars]` | Change a server's custom prompt limit (1–6,000, default 1,800) |
+| `y!ai-config knowledge-channel [#channel/off]` | Knowledge review notification channel |
 
-- For a direct mention, the bot mention must be the first non-whitespace content in the message; placing it mid-sentence or at the end will not trigger it.
-- For a reply trigger, you must reply to a temporary message that the AI successfully sent after this feature was enabled, and that Discord reply must keep the mention of the bot enabled; a reply with "mention" turned off will not trigger it.
-- After removing the bot mention from the start of the message, there must still be text content; if the message is only a mention, whitespace, or only an attachment, the bot will not respond. Regular bot text commands will also not be triggered again.
-- AI reply message IDs are only cached in memory, with a maximum of 200 entries per server, kept for up to 24 hours; they are cleared when the bot restarts or this feature is disabled, so old AI messages from before a restart will not trigger it.
-- The system does not identify AI messages via Components V2, since other features may use the same component format; it only accepts reply message IDs actually recorded by this AI module.
-- Mentions and replies follow the same full processing and billing flow as `y!ai`, with no extra fixed cost; text input/output is still billed at the user's default model rate, and if the server has designated a payer, that payer is charged instead.
+- Existing image model lists are never overwritten automatically. To add a GIF model, e.g. `y!aicfg image-model-rate gpt-image-2.6-flare 250`; to let it animate reference images, also run `y!aicfg image-input-tag gpt-image-2.6-flare on`.
+- The browser host needs its own private-network isolation. Tool-level filtering is not a firewall.
 
-## Server Payer
+### Skill execution sandbox
 
-By default, each user who makes an AI request pays from their own 全域幣 balance. Users with "Manage Server" or "Administrator" permission can set themselves as the unified payer for this server; once set, text and paid image tool usage by everyone else in the server will instead be charged to the designated payer's 全域幣.
+Install the updated Python requirements on the bot host, run a Linux Docker daemon, and run `docker pull node:24-alpine` beforehand. The bot never pulls images automatically and never falls back to running code on the host. If the sandbox is unavailable, the direct browser tools and the Piston execution tool still work.
 
-| Command | Description |
-| --- | --- |
-| `/ai-admin billing set` | Set yourself as this server's AI payer |
-| `/ai-admin billing view` | View the current payment method/payer |
-| `/ai-admin billing clear` | Clear the designated payer and revert to everyone paying individually |
-| `y!ai-server-billing` | View the current payment method/payer |
-| `y!ai-server-billing set` | Set the payer to yourself |
-| `y!ai-server-billing clear` | Clear the designated payer |
-
-Currently you cannot designate another member as the payer; `set` only sets the admin who runs the command themselves.
-
-## Server Custom AI Prompt
-
-Administrators can provide server context, reply style, or preferences, up to 1,800 characters. This is different from `guild_shared` memory: the custom prompt is a fixed instruction, whereas server memory is long-term data that the AI can search and update.
-
-| Command | Description |
-| --- | --- |
-| `/ai-admin prompt set prompt` | Set the server's custom AI prompt |
-| `/ai-admin prompt view` | View the current prompt |
-| `/ai-admin prompt clear` | Clear the current prompt |
-| `y!ai-server-prompt` | View the current prompt |
-| `y!ai-server-prompt [content]` | Set the prompt |
-| `y!ai-server-prompt clear` | Clear the prompt |
-
-
-## Task Skills and File Analysis
-
-The AI loads task instructions and tools only when needed. Available skills cover browser automation, web research with sources, Discord conversation investigation, reading attachments, data analysis, and text posting on Meta Threads. Ask naturally, for example: "Summarize yesterday's discussion with message links", "Compare these sources", or "Analyze this CSV and attach the cleaned result".
-
-- Attach a document through `/ai`'s `file` option, attach it to a prefix-command message, or reference a visible message containing the file. Supported formats include text, CSV/TSV, JSON, PDF, DOCX and XLSX, up to 8 MB. PDF text extraction does not include OCR. Spreadsheet formulas are not executed.
-- Large results are kept as temporary resources that the AI can read in slices. JavaScript variables and resources last for one request and are removed after completion, cancellation or timeout. Textual CSV/JSON results can be returned as attachments.
-- Browser actions retain the existing Discord Allow/Reject flow. The Node runtime calls the same permission-checked browser and Discord handlers. It cannot access host files, bot credentials or the network directly.
-- Browsing now runs through Node REPL by default, with Playwright-style role/CSS locators, real keyboard input and viewport-coordinate mouse actions backed by Python Playwright. Unavailable Docker startup exposes the direct tools as a fallback. A ref timeout should lead to a fresh inspection and stable locator rather than repeated clicks on the same ref.
-- The progress label says Node REPL, and the response's model footer includes `Node REPL` only after a kernel really ran. Tool results and redacted diagnostic logs include the Node version, kernel ID, evaluation number and bridge-call count. Scripts and browser contents remain redacted from those logs.
-- Meta Threads uses the configured profile's existing login and currently supports text and links, not media uploads. The AI publishes only when asked to publish, verifies the result, and returns its permalink. Drafting or testing the skill does not publish anything. All users can interact with the account and publish without an owner role or publisher allowlist. The first interaction still requires approval on the browser approval card.
-
-### Owner Setup for Skill Execution
-
-Install the updated Python requirements and run a Linux Docker daemon on the bot host. Prepare the sandbox image with `docker pull node:24-alpine`. The bot does not automatically pull images or fall back to host execution. If the sandbox is unavailable, direct browser tools and the existing Piston execution tool remain usable.
-
-- `!aicfg node-repl` displays the current sandbox setting.
-- `!aicfg node-repl on [image]` enables the kernel using a pre-pulled Node-compatible image; `off` disables it.
-- `!aicfg browser-cdp <profile CDP URL>` configures the managed browser as before.
-
-Each kernel has no network, a read-only filesystem, one read-only worker-script mount, an unprivileged user, and CPU/memory/process limits. At most two kernels run per bot instance. Requests have a ten-minute deadline, up to 12 skill/tool rounds by default, and a shared 48-call budget for general tools. Using a browser tool raises the round limit to 20; browser tools have their own 72-call budget, including calls through JavaScript. Each Node REPL evaluation still allows at most 24 bridge calls, and each browser lease still lasts at most five minutes. Containers are removed when the request ends.
+Each kernel has networking disabled, a read-only filesystem, a single read-only worker-script mount, an unprivileged user, and CPU/memory/process limits. At most 2 kernels run per bot instance; each Node REPL evaluation allows at most 24 bridge calls, and each browser lease lasts at most 5 minutes. Containers are removed when the request ends.
