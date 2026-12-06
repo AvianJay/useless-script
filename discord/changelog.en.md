@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.25.2
+* Updated music Rich Presence (experimental) | /music-presence
+  * Hovering over the cover art now shows how many people are listening, and a small image shows the bot's avatar and name. Songs without cover art show the bot's avatar instead.
+* Fixed security issues
+  * The scam trap's default action was meant to ban for 5 seconds and delete the last 12 hours of messages, but a formatting mistake turned it into a permanent ban that deleted nothing. The default is fixed, and the old default previously saved by quick setup is corrected automatically when it runs. Members already permanently banned this way are not unbanned automatically.
+  * Fixed the Japanese AntiBeast default action translating `kick` along with the rest of the text, so it never ran after repeated triggers. Saved copies of the old default are corrected automatically.
+  * `/timeout` and `/untimeout` now default to the Timeout Members permission instead of the voice Mute Members permission.
+  * Fixed any member being able to change the server language with `/language server`; it now requires Manage Server.
+  * Six `/webverify` subcommands that act on members or show private data (check_relation, relation_action, relation-blacklist scan, manual-check-country, force-verify and start-force-verify) now check for Administrator when run, so members with only Manage Server can no longer use the bot to act on others.
+  * The reply and blacklist buttons in the appeal channel now require Ban Members, Kick Members, Timeout Members or Manage Server instead of working for anyone who can see the channel. Once someone is on the appeal blacklist, the old appeal buttons in their DMs stop working too.
+  * `/earthquake status` only shows the internal API address to the bot owner.
+* Updated the documentation
+  * Rewrote the documentation in all three languages, checking each page against the current features to fill in commands, permissions, limits and values, and fixing outdated or incorrect descriptions.
+  * Added 11 pages: Language, Mention Cooldown, Hacked Account Detector, Log Channel, Tickets, Sticky Messages, Activity Roles, Bot Appearance, Explore, BaZi Chart and DCTW Browser. Custom prefixes are now covered under Command Prefix, and the contents are reorganized into 9 categories with 46 pages.
+  * Heading tags on English and Japanese pages are now shown in that language.
+  * Fixed the AI finding no page content when searching the bot documentation.
+* Updated related documentation and translations.
+* Fixed some bugs.
+
 ## 0.25.1
 * Added music Rich Presence (experimental) | /music-presence
   * While the bot plays music for you, your Discord profile can show what you're listening to, with the song, artist, cover art and progress. Pausing, seeking, speed changes and radio track changes stay in sync, and it clears when you leave the voice channel or deafen.
