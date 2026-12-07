@@ -1,5 +1,13 @@
 # 更新日誌
 
+## 0.25.3
+* 新增 6 個電台 | /音樂 電台、`y!radio`
+  * 新增 LISTEN.moe KPOP、Gensokyo Radio（東方 Project 同人編曲）、Nightwave Plaza（蒸氣波・City Pop）、laut.fm Lofi，以及 Radio Paradise 的主頻道與 Mellow，加上原本的 LISTEN.moe 與 R/a/dio 共 8 台。
+  * 新電台一樣會在播放面板與音樂動態顯示正在播的歌、歌手與封面，換曲時自動更新，也能直接查歌詞。
+  * 面板的換台選單會標出每台的音樂類型；`y!radio` 可以用 `kpop`、`touhou`、`plaza`、`lofi`、`rp`、`mellow` 等簡短名稱，打錯時會列出所有可用的電台。
+  * AI 也能切換到新電台。
+* 更新相關文檔與翻譯。
+
 ## 0.25.2
 * 更新音樂 Rich Presence（實驗性） | /音樂動態
   * 把滑鼠移到封面上會顯示目前的收聽人數，並以小圖顯示 Bot 的頭像與名稱；歌曲沒有封面時改用 Bot 頭像。

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.25.3
+* Added 6 radio stations | /music radio, `y!radio`
+  * Added LISTEN.moe KPOP, Gensokyo Radio (Touhou Project arrangements), Nightwave Plaza (vaporwave & city pop), laut.fm Lofi, and Radio Paradise's Main and Mellow mixes, for 8 stations alongside LISTEN.moe and R/a/dio.
+  * The new stations also show the current song, artist and cover art on the player panel and in music presence, update when the song changes, and work with lyrics lookup.
+  * The panel's station menu now shows each station's genre. `y!radio` accepts short names such as `kpop`, `touhou`, `plaza`, `lofi`, `rp` and `mellow`, and lists every station when the name isn't recognized.
+  * The AI can switch to the new stations too.
+* Updated related docs and translations.
+
 ## 0.25.2
 * Updated music Rich Presence (experimental) | /music-presence
   * Hovering over the cover art now shows how many people are listening, and a small image shows the bot's avatar and name. Songs without cover art show the bot's avatar instead.
