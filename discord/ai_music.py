@@ -20,7 +20,18 @@ _ACTION_FIELDS = {
 _FIELDS = {
     "query": {"type": "string", "maxLength": 2048, "description": "play: song title or a supported music/playlist URL."},
     "candidate_id": {"type": "string", "maxLength": 32, "description": "play_candidate: copy the exact opaque ID from the latest keyword search in this request."},
-    "station_key": {"type": "string", "enum": ["listenmoe", "r-a-dio"], "description": "radio: station to play."},
+    "station_key": {
+        "type": "string",
+        "enum": [
+            "listenmoe", "listenmoe-kpop", "r-a-dio", "gensokyo", "nightwave-plaza",
+            "lautfm-lofi", "radioparadise", "radioparadise-mellow",
+        ],
+        "description": (
+            "radio: station to play. listenmoe=J-pop/anime, listenmoe-kpop=K-pop, r-a-dio=anime/Japanese music, "
+            "gensokyo=Touhou arrangements, nightwave-plaza=vaporwave/city pop, lautfm-lofi=lo-fi hip hop, "
+            "radioparadise=eclectic rock/indie, radioparadise-mellow=mellow mix."
+        ),
+    },
     "mode": {"type": "string", "enum": ["off", "track", "queue"], "description": "loop: the desired repeat mode."},
     "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "volume: absolute volume."},
     "value": {"type": "string", "maxLength": 32, "description": "seek: timestamp in seconds or M:SS, or relative +15 / -10."},

@@ -31,7 +31,7 @@
         },
         "already_owner": "❌ 你已經是這個音樂工作階段的擁有者了",
         "already_paused": "❌ 音樂已經暫停",
-        "available_radio_stations": "❌ 可用電台: `listen.moe`, `r-a-d.io`",
+        "available_radio_stations": "❌ 可用電台：{stations}",
         "cannot_join": "❌ 無法加入語音頻道：{reason}",
         "clear_played_state_failed": "無法清除已播放完畢的保存狀態",
         "clear_restored_state_failed": "無法清除已還原的保存狀態",
@@ -356,6 +356,18 @@
             "other": "{count} 首 · 共 {duration}"
         },
         "title": "播放隊列"
+    },
+    "radio": {
+        "genre": {
+            "gensokyo": "東方 Project 同人編曲",
+            "lautfm_lofi": "Lo-fi 嘻哈",
+            "listenmoe": "日本流行・動畫歌曲",
+            "listenmoe_kpop": "韓國流行",
+            "nightwave_plaza": "蒸氣波・City Pop",
+            "r_a_dio": "動畫與日系音樂，不定時有 DJ 直播",
+            "radioparadise": "搖滾、獨立與世界音樂混搭，無廣告",
+            "radioparadise_mellow": "輕柔混搭，無廣告"
+        }
     },
     "recommend": {
         "based_on": "根據：{title}",

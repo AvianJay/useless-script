@@ -32,7 +32,7 @@
         },
         "already_owner": "❌ すでにあなたがセッションのオーナーです",
         "already_paused": "❌ 音楽はすでに一時停止されています",
-        "available_radio_stations": "❌ 利用可能なステーション: `listen.moe`、`r-a-d.io`",
+        "available_radio_stations": "❌ 利用可能なステーション：{stations}",
         "cannot_join": "❌ 音声チャンネルに参加できません: {reason}",
         "clear_played_state_failed": "保存済みの完了状態をクリアできませんでした",
         "clear_restored_state_failed": "復元された保存状態をクリアできませんでした",
@@ -359,6 +359,18 @@
             "other": "{count} 曲 · 合計 {duration}"
         },
         "title": "再生キュー"
+    },
+    "radio": {
+        "genre": {
+            "gensokyo": "東方 Project アレンジ",
+            "lautfm_lofi": "Lo-fi ヒップホップ",
+            "listenmoe": "J-POP・アニソン",
+            "listenmoe_kpop": "K-POP",
+            "nightwave_plaza": "ヴェイパーウェイヴ・シティポップ",
+            "r_a_dio": "アニメ・日本の音楽（時々 DJ 生配信）",
+            "radioparadise": "ロック・インディー・ワールドのミックス（広告なし）",
+            "radioparadise_mellow": "メロウミックス（広告なし）"
+        }
     },
     "recommend": {
         "based_on": "元の曲: {title}",

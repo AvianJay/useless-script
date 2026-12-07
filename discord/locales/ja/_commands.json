@@ -2518,8 +2518,14 @@
             },
             "radio": {
                 "choice": {
+                    "gensokyo": "Gensokyo Radio",
+                    "lautfm_lofi": "laut.fm Lofi",
                     "listenmoe": "LISTEN.moe",
-                    "r_a_dio": "R/a/dio"
+                    "listenmoe_kpop": "LISTEN.moe KPOP",
+                    "nightwave_plaza": "Nightwave Plaza",
+                    "r_a_dio": "R/a/dio",
+                    "radioparadise": "Radio Paradise",
+                    "radioparadise_mellow": "Radio Paradise Mellow"
                 },
                 "desc": "ラジオモードに切り替える",
                 "name": "ラジオ",

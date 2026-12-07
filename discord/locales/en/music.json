@@ -35,7 +35,7 @@
         },
         "already_owner": "❌ You're already the session owner",
         "already_paused": "❌ Music is already paused",
-        "available_radio_stations": "❌ Available stations: `listen.moe`, `r-a-d.io`",
+        "available_radio_stations": "❌ Available stations: {stations}",
         "cannot_join": "❌ Can't join the voice channel: {reason}",
         "clear_played_state_failed": "Failed to clear the finished saved state",
         "clear_restored_state_failed": "Failed to clear the restored saved state",
@@ -373,6 +373,18 @@
             "other": "{count} tracks · {duration}"
         },
         "title": "Queue"
+    },
+    "radio": {
+        "genre": {
+            "gensokyo": "Touhou Project arrangements",
+            "lautfm_lofi": "Lo-fi hip hop",
+            "listenmoe": "J-pop & anime songs",
+            "listenmoe_kpop": "K-pop",
+            "nightwave_plaza": "Vaporwave & city pop",
+            "r_a_dio": "Anime & Japanese music, sometimes live DJs",
+            "radioparadise": "Eclectic rock, indie & world music, no ads",
+            "radioparadise_mellow": "Mellow mix, no ads"
+        }
     },
     "recommend": {
         "based_on": "Based on {title}",

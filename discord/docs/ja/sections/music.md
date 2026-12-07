@@ -6,7 +6,7 @@
 | --- | --- |
 | `/music play <query>` | 曲名・URL・プレイリストを再生（オートコンプリート対応）。キーワードなら検索結果の 1 件目をそのまま再生 |
 | `/music search <query>` | YouTube を検索し、最大 10 件の結果から追加する曲を複数選べる（結果は自分だけに表示） |
-| `/music radio <station>` | ラジオモードに切り替え：LISTEN.moe または R/a/dio |
+| `/music radio <station>` | ラジオモードに切り替え。選べる局は下の「ラジオ局」を参照 |
 | `/music pause` `/music resume` | 一時停止／再開 |
 | `/music skip` | 今の曲をスキップ。操作権がない人は投票になる |
 | `/music previous` | 前の曲をもう一度再生 |
@@ -41,7 +41,7 @@
 | コマンド | 説明 |
 | --- | --- |
 | `y!play [query]`（`y!p`） | 曲を追加。引数なしなら再生を再開 |
-| `y!radio <station>` | ラジオ局を切り替え：`listen.moe` または `r-a-d.io` |
+| `y!radio <station>` | ラジオ局を切り替え。指定できる名前は下の「ラジオ局」を参照 |
 | `y!pause` `y!resume` | 一時停止／再開 |
 | `y!skip`（`y!sk`）`y!previous`（`y!prev`、`y!back`） | スキップまたはスキップ投票／前の曲を再生 |
 | `y!stop`（`y!leave`） | 停止して退出 |
@@ -58,6 +58,21 @@
 | `y!claim` | オーナー不在時に引き継ぐ |
 
 検索して選ぶ機能、セッション情報・譲渡・制限、再生状態の復元、ノード状態はスラッシュコマンドのみです。
+
+## ラジオ局
+
+ラジオモードでは局のライブ配信を流し続けます。パネルには局で流れている曲・アーティスト・ジャケットが表示され、曲が変わると自動で更新されます。
+
+| 局 | ジャンル | `y!radio` で指定する名前 |
+| --- | --- | --- |
+| LISTEN.moe | J-POP・アニソン | `listenmoe`、`jpop` |
+| LISTEN.moe KPOP | K-POP | `listenmoe-kpop`、`kpop` |
+| R/a/dio | アニメ・日本の音楽（時々 DJ 生配信） | `r-a-dio`、`radio` |
+| Gensokyo Radio | 東方 Project アレンジ | `gensokyo`、`touhou` |
+| Nightwave Plaza | ヴェイパーウェイヴ・シティポップ | `nightwave-plaza`、`plaza` |
+| laut.fm Lofi | Lo-fi ヒップホップ | `lautfm-lofi`、`lofi` |
+| Radio Paradise | ロック・インディー・ワールドのミックス（広告なし） | `radioparadise`、`rp` |
+| Radio Paradise Mellow | メロウミックス（広告なし） | `radioparadise-mellow`、`mellow` |
 
 ## プレイヤーパネル
 

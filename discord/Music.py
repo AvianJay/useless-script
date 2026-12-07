@@ -449,6 +449,8 @@ class RadioStation:
     source: str
     image: str
     website: str
+    genre_key: str = ""
+    aliases: tuple[str, ...] = ()  # 文字指令可以用的其他寫法（小寫）
 
 
 @dataclass
@@ -578,6 +580,18 @@ RADIO_STATIONS: dict[str, RadioStation] = {
         source="listen.moe",
         image="https://listen.moe/images/android-chrome-512x512.png",
         website="https://listen.moe/",
+        genre_key="music.radio.genre.listenmoe",
+        aliases=("listen.moe", "listen-moe", "jpop"),
+    ),
+    "listenmoe-kpop": RadioStation(
+        key="listenmoe-kpop",
+        display_name="LISTEN.moe KPOP",
+        stream_url="https://listen.moe/kpop/fallback",
+        source="listen.moe",
+        image="https://listen.moe/images/android-chrome-512x512.png",
+        website="https://listen.moe/",
+        genre_key="music.radio.genre.listenmoe_kpop",
+        aliases=("kpop", "listen.moe-kpop", "listen-moe-kpop"),
     ),
     "r-a-dio": RadioStation(
         key="r-a-dio",
@@ -586,8 +600,215 @@ RADIO_STATIONS: dict[str, RadioStation] = {
         source="r-a-d.io",
         image="https://r-a-d.io/assets/images/logo_image_small.png",
         website="https://r-a-d.io/",
+        genre_key="music.radio.genre.r_a_dio",
+        aliases=("radio", "r-a-d.io", "r/a/dio"),
+    ),
+    "gensokyo": RadioStation(
+        key="gensokyo",
+        display_name="Gensokyo Radio",
+        stream_url="https://stream.gensokyoradio.net/1/",
+        source="gensokyoradio.net",
+        image="https://cdn.gensokyoradio.net/images/assets/gr-logo-placeholder.png",
+        website="https://gensokyoradio.net/",
+        genre_key="music.radio.genre.gensokyo",
+        aliases=("gensokyoradio", "gensokyo-radio", "touhou"),
+    ),
+    "nightwave-plaza": RadioStation(
+        key="nightwave-plaza",
+        display_name="Nightwave Plaza",
+        stream_url="https://radio.plaza.one/mp3",
+        source="plaza.one",
+        image="https://plaza.one/icons/circle.png",
+        website="https://plaza.one/",
+        genre_key="music.radio.genre.nightwave_plaza",
+        aliases=("plaza", "nightwave", "plaza.one"),
+    ),
+    "lautfm-lofi": RadioStation(
+        key="lautfm-lofi",
+        display_name="laut.fm Lofi",
+        stream_url="https://stream.laut.fm/lofi",
+        source="laut.fm",
+        image="https://assets.laut.fm/2589a089fedf5732fc8eb21f943aa73f",
+        website="https://laut.fm/lofi",
+        genre_key="music.radio.genre.lautfm_lofi",
+        aliases=("lofi", "lo-fi", "laut.fm"),
+    ),
+    "radioparadise": RadioStation(
+        key="radioparadise",
+        display_name="Radio Paradise",
+        stream_url="https://stream.radioparadise.com/mp3-192",
+        source="radioparadise.com",
+        image="https://vsh-smedia.radioparadise.com/uploads/RP_Logo_Flat_HCR_Green_1_18a033c355.png",
+        website="https://radioparadise.com/",
+        genre_key="music.radio.genre.radioparadise",
+        aliases=("rp", "radio-paradise", "paradise"),
+    ),
+    "radioparadise-mellow": RadioStation(
+        key="radioparadise-mellow",
+        display_name="Radio Paradise Mellow",
+        stream_url="https://stream.radioparadise.com/mellow-192",
+        source="radioparadise.com",
+        image="https://vsh-smedia.radioparadise.com/uploads/RP_Logo_Flat_HCR_Green_1_18a033c355.png",
+        website="https://radioparadise.com/",
+        genre_key="music.radio.genre.radioparadise_mellow",
+        aliases=("rp-mellow", "mellow", "radio-paradise-mellow"),
     ),
 }
+
+# LISTEN.moe 的各頻道用同一套 websocket 協定
+LISTEN_MOE_GATEWAYS = {
+    "listenmoe": "wss://listen.moe/gateway_v2",
+    "listenmoe-kpop": "wss://listen.moe/kpop/gateway_v2",
+}
+
+# 沒有推送通道的電台：定時查詢正在播放的 API
+RADIO_POLL_DEFAULT_SECONDS = 15
+RADIO_POLL_MIN_SECONDS = 5
+RADIO_POLL_MAX_SECONDS = 30
+RADIO_POLL_TIMEOUT_SECONDS = 15
+
+
+def resolve_station_key(name: str) -> Optional[str]:
+    """文字指令的電台名稱 -> 電台 key；接受 key、把 - 換成 _ 的寫法與別名。"""
+    text = (name or "").strip().lower()
+    for station in RADIO_STATIONS.values():
+        if text in (station.key, station.key.replace("-", "_"), *station.aliases):
+            return station.key
+    return None
+
+
+def _number(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
+
+
+def _iso_from_epoch(seconds: Any) -> Optional[str]:
+    value = _number(seconds)
+    return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
+
+
+def _radio_song(title: Any, artist: Any, **extra: Any) -> Optional[dict[str, Any]]:
+    """組成面板與 Rich Presence 共用的電台歌曲資訊；沒有歌名時回傳 None。"""
+    title = str(title or "").strip()
+    artist = str(artist or "").strip()
+    if not title:
+        return None
+    info: dict[str, Any] = {"title": title, "display": f"{artist} - {title}" if artist else title}
+    if artist:
+        info["artist"] = artist
+    for key, value in extra.items():
+        if value not in (None, "", 0):
+            info[key] = value
+    return info
+
+
+def _parse_plaza_status(payload: Any) -> Optional[dict[str, Any]]:
+    """Nightwave Plaza：https://api.plaza.one/status"""
+    if not isinstance(payload, dict) or not isinstance(payload.get("song"), dict):
+        return None
+    song = payload["song"]
+    length = _number(song.get("length"))
+    updated_at = _number(payload.get("updated_at"))
+    started = updated_at - _number(song.get("position")) if updated_at and length else 0
+    return _radio_song(
+        song.get("title"),
+        song.get("artist"),
+        album=str(song.get("album") or "").strip(),
+        thumbnail=song.get("artwork_src"),
+        duration=int(length * 1000),
+        start_time=_iso_from_epoch(started),
+        listeners=int(_number(payload.get("listeners"))) if "listeners" in payload else None,
+    )
+
+
+def _parse_gensokyo_status(payload: Any) -> Optional[dict[str, Any]]:
+    """Gensokyo Radio：https://gensokyoradio.net/api/station/playing/"""
+    if not isinstance(payload, dict) or not isinstance(payload.get("SONGINFO"), dict):
+        return None
+    song = payload["SONGINFO"]
+    times = payload.get("SONGTIMES") if isinstance(payload.get("SONGTIMES"), dict) else {}
+    data = payload.get("SONGDATA") if isinstance(payload.get("SONGDATA"), dict) else {}
+    misc = payload.get("MISC") if isinstance(payload.get("MISC"), dict) else {}
+    server = payload.get("SERVERINFO") if isinstance(payload.get("SERVERINFO"), dict) else {}
+    album_art = str(misc.get("ALBUMART") or "").strip()
+    album_id = int(_number(data.get("ALBUMID")))
+    return _radio_song(
+        song.get("TITLE"),
+        song.get("ARTIST"),
+        album=str(song.get("ALBUM") or "").strip(),
+        thumbnail=f"https://cdn.gensokyoradio.net/images/albums/500/{quote(album_art)}" if album_art else None,
+        duration=int(_number(times.get("DURATION")) * 1000),
+        start_time=_iso_from_epoch(times.get("SONGSTART")),
+        listeners=int(_number(server.get("LISTENERS"))) if "LISTENERS" in server else None,
+        url=f"https://gensokyoradio.net/music/album/{album_id}/" if album_id else None,
+    )
+
+
+def _parse_radio_paradise_status(payload: Any) -> Optional[dict[str, Any]]:
+    """Radio Paradise：https://api.radioparadise.com/api/nowplaying_list_v2022?chan=N&list_num=1"""
+    if not isinstance(payload, dict):
+        return None
+    songs = payload.get("song")
+    if isinstance(songs, dict):
+        songs = list(songs.values())
+    if not isinstance(songs, list) or not songs or not isinstance(songs[0], dict):
+        return None
+    song = songs[0]
+    cover = str(song.get("cover") or "").strip()
+    base = str(payload.get("cover_base_url") or "https://img.radioparadise.com/")
+    if cover and not cover.startswith(("http://", "https://")):
+        cover = f"{base.rstrip('/')}/{cover.lstrip('/')}"
+    return _radio_song(
+        song.get("title"),
+        song.get("artist"),
+        album=str(song.get("album") or "").strip(),
+        thumbnail=cover or None,
+        duration=int(_number(song.get("duration"))),
+        start_time=_iso_from_epoch(_number(song.get("play_time")) / 1000),
+    )
+
+
+def _parse_laut_fm_song(payload: Any) -> Optional[dict[str, Any]]:
+    """laut.fm：https://api.laut.fm/station/<name>/current_song"""
+    if not isinstance(payload, dict):
+        return None
+    artist = payload.get("artist")
+    started = None
+    try:
+        started = datetime.strptime(str(payload.get("started_at") or ""), "%Y-%m-%d %H:%M:%S %z").isoformat()
+    except ValueError:
+        pass
+    return _radio_song(
+        payload.get("title"),
+        artist.get("name") if isinstance(artist, dict) else artist,
+        album=str(payload.get("album") or "").strip(),
+        duration=int(_number(payload.get("length")) * 1000),
+        start_time=started,
+    )
+
+
+RADIO_POLLERS: dict[str, tuple[str, Callable[[Any], Optional[dict[str, Any]]]]] = {
+    "gensokyo": ("https://gensokyoradio.net/api/station/playing/", _parse_gensokyo_status),
+    "nightwave-plaza": ("https://api.plaza.one/status", _parse_plaza_status),
+    "lautfm-lofi": ("https://api.laut.fm/station/lofi/current_song", _parse_laut_fm_song),
+    "radioparadise": ("https://api.radioparadise.com/api/nowplaying_list_v2022?chan=0&list_num=1", _parse_radio_paradise_status),
+    "radioparadise-mellow": ("https://api.radioparadise.com/api/nowplaying_list_v2022?chan=1&list_num=1", _parse_radio_paradise_status),
+}
+
+
+def _radio_poll_delay(info: Optional[dict[str, Any]], now: Optional[float] = None) -> float:
+    """下次查詢前等幾秒：知道這首什麼時候結束就在換曲後不久再查，否則固定間隔。"""
+    started_ms = music_presence.parse_iso_ms((info or {}).get("start_time"))
+    duration_ms = _number((info or {}).get("duration"))
+    if not started_ms or not duration_ms:
+        return RADIO_POLL_DEFAULT_SECONDS
+    remaining = (started_ms + duration_ms) / 1000 - (time.time() if now is None else now)
+    if remaining <= 0:
+        return RADIO_POLL_MIN_SECONDS  # API 還沒換到下一首
+    return min(max(remaining + 2, RADIO_POLL_MIN_SECONDS), RADIO_POLL_MAX_SECONDS)
 
 
 # ========== 介面元件 ==========
@@ -2530,13 +2751,18 @@ class Music(commands.GroupCog,
         if task and not task.done():
             return
 
-        loop_map = {
-            "listenmoe": self._listen_moe_loop,
-            "r-a-dio": self._r_a_dio_loop,
-        }
-        loop_factory = loop_map.get(station_key)
+        loop_factory = self._radio_loop_factory(station_key)
         if loop_factory:
             self._start_background_task(station_key, loop_factory())
+
+    def _radio_loop_factory(self, station_key: str) -> Optional[Callable[[], Awaitable[None]]]:
+        if station_key in LISTEN_MOE_GATEWAYS:
+            return partial(self._listen_moe_loop, station_key)
+        if station_key == "r-a-dio":
+            return self._r_a_dio_loop
+        if station_key in RADIO_POLLERS:
+            return partial(self._poll_radio_loop, station_key)
+        return None
 
     async def _stop_radio_listener_if_unused(self, station_key: str):
         if self._has_active_radio_station(station_key):
@@ -2768,11 +2994,12 @@ class Music(commands.GroupCog,
         except Exception as e:
             log(f"Radio stream reconnect failed: {e}", level=logging.ERROR, module_name="Music", guild=guild)
 
-    async def _listen_moe_loop(self):
-        while self._has_active_radio_station("listenmoe"):
+    async def _listen_moe_loop(self, station_key: str = "listenmoe"):
+        gateway = LISTEN_MOE_GATEWAYS[station_key]
+        while self._has_active_radio_station(station_key):
             try:
                 session = await self._get_http_session()
-                async with session.ws_connect("wss://listen.moe/gateway_v2") as ws:
+                async with session.ws_connect(gateway) as ws:
                     heartbeat_task: Optional[asyncio.Task] = None
                     try:
                         async for msg in ws:
@@ -2801,7 +3028,7 @@ class Music(commands.GroupCog,
                             payload = data.get("d", {})
                             parsed = self._parse_listen_moe_payload(payload)
                             if parsed:
-                                self._set_radio_info("listenmoe", parsed)
+                                self._set_radio_info(station_key, parsed)
                     finally:
                         if heartbeat_task:
                             heartbeat_task.cancel()
@@ -2809,13 +3036,45 @@ class Music(commands.GroupCog,
                 raise
             except Exception as e:
                 log(
-                    f"LISTEN.moe websocket disconnected: {type(e).__name__}: {e!r}",
+                    f"{RADIO_STATIONS[station_key].display_name} websocket disconnected: {type(e).__name__}: {e!r}",
                     level=logging.WARNING,
                     module_name="Music",
                 )
-                if not self._has_active_radio_station("listenmoe"):
+                if not self._has_active_radio_station(station_key):
                     break
                 await asyncio.sleep(5)
+
+    async def _poll_radio_loop(self, station_key: str):
+        """沒有推送通道的電台：查詢正在播放的 API，換曲時間已知時等到換曲後再查。"""
+        url, parser = RADIO_POLLERS[station_key]
+        failures = 0
+        while self._has_active_radio_station(station_key):
+            try:
+                session = await self._get_http_session()
+                async with session.get(
+                    url,
+                    headers={"Accept": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=RADIO_POLL_TIMEOUT_SECONDS),
+                ) as response:
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
+                info = parser(payload)
+                if info:
+                    self._set_radio_info(station_key, info)
+                failures = 0
+                delay = _radio_poll_delay(info)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                failures += 1
+                if failures == 1 or failures % 10 == 0:
+                    log(
+                        f"{RADIO_STATIONS[station_key].display_name} now-playing lookup failed ({failures}x): {type(e).__name__}: {e!r}",
+                        level=logging.WARNING,
+                        module_name="Music",
+                    )
+                delay = min(5 * failures, RADIO_POLL_MAX_SECONDS * 2)
+            await asyncio.sleep(delay)
 
     async def _r_a_dio_loop(self):
         while self._has_active_radio_station("r-a-dio"):
@@ -4296,6 +4555,7 @@ class Music(commands.GroupCog,
                         label=_truncate(t("music.select.switch_station", station=other.display_name), 100),
                         value=f"radio:{other.key}",
                         emoji="📻",
+                        description=_truncate(t(other.genre_key), 100) if other.genre_key else None,
                     ))
         options.append(discord.SelectOption(
             label=t("music.select.filter"),
@@ -4966,7 +5226,13 @@ class Music(commands.GroupCog,
     @app_commands.describe(station=app_commands.locale_str("The station to play", i18n_key="cmd.music.music.radio.param.station"))
     @app_commands.choices(station=[
         app_commands.Choice(name=app_commands.locale_str("LISTEN.moe", i18n_key="cmd.music.music.radio.choice.listenmoe"), value="listenmoe"),
+        app_commands.Choice(name=app_commands.locale_str("LISTEN.moe KPOP", i18n_key="cmd.music.music.radio.choice.listenmoe_kpop"), value="listenmoe-kpop"),
         app_commands.Choice(name=app_commands.locale_str("R/a/dio", i18n_key="cmd.music.music.radio.choice.r_a_dio"), value="r-a-dio"),
+        app_commands.Choice(name=app_commands.locale_str("Gensokyo Radio", i18n_key="cmd.music.music.radio.choice.gensokyo"), value="gensokyo"),
+        app_commands.Choice(name=app_commands.locale_str("Nightwave Plaza", i18n_key="cmd.music.music.radio.choice.nightwave_plaza"), value="nightwave-plaza"),
+        app_commands.Choice(name=app_commands.locale_str("laut.fm Lofi", i18n_key="cmd.music.music.radio.choice.lautfm_lofi"), value="lautfm-lofi"),
+        app_commands.Choice(name=app_commands.locale_str("Radio Paradise", i18n_key="cmd.music.music.radio.choice.radioparadise"), value="radioparadise"),
+        app_commands.Choice(name=app_commands.locale_str("Radio Paradise Mellow", i18n_key="cmd.music.music.radio.choice.radioparadise_mellow"), value="radioparadise-mellow"),
     ])
     async def radio(self, interaction: discord.Interaction, station: str):
         """切換到電台模式。"""
@@ -5395,19 +5661,10 @@ class Music(commands.GroupCog,
     @commands.guild_only()
     async def text_radio(self, ctx: commands.Context, station: str):
         """切換到電台模式。"""
-        station_aliases = {
-            "listenmoe": "listenmoe",
-            "listen.moe": "listenmoe",
-            "listen-moe": "listenmoe",
-            "r-a-dio": "r-a-dio",
-            "radio": "r-a-dio",
-            "r_a_dio": "r-a-dio",
-            "r-a-d.io": "r-a-dio",
-        }
-        key = station.strip().lower()
-        key = station_aliases.get(key, key)
-        if key not in RADIO_STATIONS:
-            await ctx.send(t("music.err.available_radio_stations"), allowed_mentions=NO_PINGS)
+        key = resolve_station_key(station)
+        if key is None:
+            available = ", ".join(f"`{station_key}`" for station_key in RADIO_STATIONS)
+            await ctx.send(t("music.err.available_radio_stations", stations=available), allowed_mentions=NO_PINGS)
             return
         await self._run_ctx(ctx, lambda ack: self.op_radio(ctx.guild, ctx.author, ctx.channel, key, ack=ack))
 

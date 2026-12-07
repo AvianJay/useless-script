@@ -6,7 +6,7 @@
 | --- | --- |
 | `/music play <query>` | 播放歌名、網址或播放清單（有自動完成）；打關鍵字會直接播第一個搜尋結果 |
 | `/music search <query>` | 從 YouTube 搜尋，列出最多 10 筆結果讓你複選要加入的歌（結果只有你看得到） |
-| `/music radio <station>` | 切換到電台模式：LISTEN.moe 或 R/a/dio |
+| `/music radio <station>` | 切換到電台模式，可選的電台見下方「電台」 |
 | `/music pause` `/music resume` | 暫停／繼續播放 |
 | `/music skip` | 跳過目前的歌；沒有控制權的人改成投票 |
 | `/music previous` | 重播上一首 |
@@ -41,7 +41,7 @@
 | 指令 | 說明 |
 | --- | --- |
 | `y!play [query]`（`y!p`） | 點歌；不帶參數等於繼續播放 |
-| `y!radio <station>` | 切換電台，填 `listen.moe` 或 `r-a-d.io` |
+| `y!radio <station>` | 切換電台，可以填的名稱見下方「電台」 |
 | `y!pause` `y!resume` | 暫停／繼續 |
 | `y!skip`（`y!sk`）`y!previous`（`y!prev`、`y!back`） | 跳過或投票跳過／重播上一首 |
 | `y!stop`（`y!leave`） | 停止並離開 |
@@ -58,6 +58,21 @@
 | `y!claim` | 擁有者不在時接手 |
 
 搜尋挑歌、工作階段資訊／轉交／鎖定、回復播放狀態和節點狀態只有斜線版。
+
+## 電台
+
+電台模式會一直播電台的直播串流，面板顯示電台正在播的歌、歌手和封面，換曲時自動更新。
+
+| 電台 | 類型 | `y!radio` 可以填 |
+| --- | --- | --- |
+| LISTEN.moe | 日本流行・動畫歌曲 | `listenmoe`、`jpop` |
+| LISTEN.moe KPOP | 韓國流行 | `listenmoe-kpop`、`kpop` |
+| R/a/dio | 動畫與日系音樂，不定時有 DJ 直播 | `r-a-dio`、`radio` |
+| Gensokyo Radio | 東方 Project 同人編曲 | `gensokyo`、`touhou` |
+| Nightwave Plaza | 蒸氣波・City Pop | `nightwave-plaza`、`plaza` |
+| laut.fm Lofi | Lo-fi 嘻哈 | `lautfm-lofi`、`lofi` |
+| Radio Paradise | 搖滾、獨立與世界音樂混搭，無廣告 | `radioparadise`、`rp` |
+| Radio Paradise Mellow | 輕柔混搭，無廣告 | `radioparadise-mellow`、`mellow` |
 
 ## 播放面板
 

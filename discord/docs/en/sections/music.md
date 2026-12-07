@@ -6,7 +6,7 @@ Your voice channel's resident DJ has entered the chat owo I play YouTube, SoundC
 | --- | --- |
 | `/music play <query>` | Play a song name, URL or playlist (autocomplete supported); a keyword plays the first search result |
 | `/music search <query>` | Search YouTube and pick any of up to 10 results to queue (only you see the results) |
-| `/music radio <station>` | Switch to radio mode: LISTEN.moe or R/a/dio |
+| `/music radio <station>` | Switch to radio mode; see "Radio stations" below |
 | `/music pause` `/music resume` | Pause / resume playback |
 | `/music skip` | Skip the current track; people without control vote instead |
 | `/music previous` | Play the previous track again |
@@ -41,7 +41,7 @@ Slash commands too long? Most features have a `y!` version, and every one also h
 | Command | Description |
 | --- | --- |
 | `y!play [query]` (`y!p`) | Queue a song; with no argument it resumes playback |
-| `y!radio <station>` | Switch stations: `listen.moe` or `r-a-d.io` |
+| `y!radio <station>` | Switch stations; see "Radio stations" below for the names |
 | `y!pause` `y!resume` | Pause / resume |
 | `y!skip` (`y!sk`) `y!previous` (`y!prev`, `y!back`) | Skip or vote to skip / replay the previous track |
 | `y!stop` (`y!leave`) | Stop and leave |
@@ -58,6 +58,21 @@ Slash commands too long? Most features have a `y!` version, and every one also h
 | `y!claim` | Take over while the owner is away |
 
 Search-and-pick, session info / transfer / lock, restoring the saved state and node status are slash-only.
+
+## Radio stations
+
+Radio mode plays the station's live stream, and the panel shows the song, artist and cover the station is playing, updating when the song changes.
+
+| Station | Genre | `y!radio` name |
+| --- | --- | --- |
+| LISTEN.moe | J-pop & anime songs | `listenmoe`, `jpop` |
+| LISTEN.moe KPOP | K-pop | `listenmoe-kpop`, `kpop` |
+| R/a/dio | Anime & Japanese music, sometimes live DJs | `r-a-dio`, `radio` |
+| Gensokyo Radio | Touhou Project arrangements | `gensokyo`, `touhou` |
+| Nightwave Plaza | Vaporwave & city pop | `nightwave-plaza`, `plaza` |
+| laut.fm Lofi | Lo-fi hip hop | `lautfm-lofi`, `lofi` |
+| Radio Paradise | Eclectic rock, indie & world music, no ads | `radioparadise`, `rp` |
+| Radio Paradise Mellow | Mellow mix, no ads | `radioparadise-mellow`, `mellow` |
 
 ## Player panel
 

@@ -125,7 +125,7 @@ Admins can add server background, reply style or preferences, up to 1,800 charac
 
 When "Music" is enabled on the server, you can just say "play this song", "set the volume to 35" or "skip this one". I act **as you**: same-voice-channel checks, the session owner, request locks and skip votes all still apply. If I get denied, I'll tell you straight up instead of sneaking around it.
 
-- What I can do: play songs, switch radio (LISTEN.moe / R/a/dio), pause/resume, skip, previous, stop, shuffle, clear the queue, loop, volume (0–100), seek, audio filters, autoplay, request lock, recommend similar songs (1–10), remove/jump to/move queue entries, and claim or transfer the session.
+- What I can do: play songs, switch radio (8 stations, including LISTEN.moe, Gensokyo Radio and Nightwave Plaza), pause/resume, skip, previous, stop, shuffle, clear the queue, loop, volume (0–100), seek, audio filters, autoplay, request lock, recommend similar songs (1–10), remove/jump to/move queue entries, and claim or transfer the session.
 - Asking "what's playing?" only checks status and never changes playback. The player can't be controlled from DMs.
 - When you ask by song name, I compare up to 5 candidates by title, artist and version. A clear match goes straight into the queue. If I can't tell the original from a cover or live version, I ask you first, and nothing gets queued if you don't answer. Song or playlist links you paste yourself play directly.
 - Only your explicit request this time counts. Quoted messages, track info or chat history can't authorize me to do anything.
