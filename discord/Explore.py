@@ -23,6 +23,8 @@ import re
 import math
 from collections import deque
 from casino_service import CasinoError, default_casino_service, init_casino_tables
+import atexit
+import explore_metrics
 import i18n
 from i18n import t
 
@@ -84,7 +86,62 @@ def init_db():
             )
         ''')
         init_casino_tables(conn)
+        explore_metrics.init_metrics_table(conn)
         conn.commit()
+
+
+# --- Anonymous aggregate metrics (see explore_metrics.py for the privacy constraints) ---
+
+_metrics = explore_metrics.MetricsBuffer(lambda: db.db_path, EXPLORE_BUILD_ID)
+
+
+def _flush_metrics_at_exit() -> None:
+    try:
+        _metrics.flush()
+    except Exception:
+        pass
+
+
+atexit.register(_flush_metrics_at_exit)
+
+
+def _metrics_session_start(user_id: int, platform: str) -> None:
+    """Runs off the event loop: counts a session start and updates the last-active day."""
+    try:
+        last_seen = get_user_data(0, user_id, explore_metrics.LAST_SEEN_DAY_KEY, None)
+        today = explore_metrics.record_session_start(_metrics, platform, last_seen)
+        if last_seen != today:
+            set_user_data(0, user_id, explore_metrics.LAST_SEEN_DAY_KEY, today)
+    except Exception as exc:
+        log(f"Explore metrics session_start failed: {exc}", level=logging.DEBUG, module_name="Explore")
+
+
+def _metrics_switch_map(sess: dict | None, map_id) -> None:
+    """Close the dwell timer of the session's previous map and start one for map_id."""
+    if sess is None:
+        return
+    now = time.time()
+    previous_map = sess.get("metrics_map_id")
+    if previous_map == map_id:
+        return
+    since = sess.get("metrics_map_since")
+    if previous_map is not None and since:
+        explore_metrics.record_map_dwell(_metrics, previous_map, now - since)
+    sess["metrics_map_id"] = map_id
+    sess["metrics_map_since"] = now if map_id is not None else None
+
+
+def _metrics_session_end(sess: dict | None) -> None:
+    if not sess:
+        return
+    try:
+        _metrics_switch_map(sess, None)
+        connected_at = sess.get("connected_at")
+        if connected_at:
+            explore_metrics.record_session_end(_metrics, sess.get("platform"), time.time() - connected_at)
+    except Exception as exc:
+        log(f"Explore metrics session_end failed: {exc}", level=logging.DEBUG, module_name="Explore")
+
 
 # --- ASGI Socket.IO (real WebSocket under Hypercorn) ---
 
@@ -279,6 +336,18 @@ def _parse_token_from_query(environ: dict) -> str | None:
 def _get_socket_session(sid: str) -> dict | None:
     with _session_lock:
         return socket_sessions.get(sid)
+
+
+def _socket_room(sess: dict | None) -> str | None:
+    """
+    The room this socket actually joined through on_join (which enforces the access checks).
+    Room-scoped events must use this instead of a client-supplied guild_id; otherwise any
+    authenticated client could act inside a guild it never joined.
+    """
+    if not sess:
+        return None
+    room = sess.get("guild_id")
+    return str(room) if room else None
 
 
 def _music_room_name(guild_id: int | str) -> str:
@@ -923,42 +992,76 @@ def _quest_prerequisites_met(quest_id: str, completed: set[str]) -> bool:
     return all(req in completed for req in quest.get("requires", []))
 
 
+# Serializes "check ownership/completion -> move coins -> persist" for quests and skin purchases.
+_reward_lock = threading.Lock()
+
+
 def complete_user_quest(user_id: int, quest_id: str) -> tuple[bool, str | dict]:
     """
     Server-side one-time quest completion.
     Returns (True, result_dict) or (False, error_message).
     """
-    quest = QUEST_CATALOG.get(str(quest_id))
+    quest_id = str(quest_id)
+    quest = QUEST_CATALOG.get(quest_id)
     if not quest:
         return False, t("explore.err.unknown_quest")
-
-    completed = get_user_completed_quests(user_id)
-    if quest_id in completed:
-        return False, t("explore.err.quest_already_completed")
-    if not _quest_prerequisites_met(quest_id, completed):
-        return False, t("explore.err.quest_prerequisites_not_met")
-
-    completed.add(str(quest_id))
-    set_user_data(0, user_id, EXPLORE_QUESTS_KEY, sorted(completed))
 
     reward_coins = int(quest.get("reward_coins") or 0)
     reward_xp = int(quest.get("reward_xp") or 0)
 
-    coins_awarded = 0
-    if reward_coins > 0 and _economy_available:
+    # Pay first (atomically), then persist completion. A failed payout leaves the quest
+    # claimable instead of silently losing the reward; the lock stops a double claim.
+    with _reward_lock:
+        completed = get_user_completed_quests(user_id)
+        if quest_id in completed:
+            return False, t("explore.err.quest_already_completed")
+        if not _quest_prerequisites_met(quest_id, completed):
+            return False, t("explore.err.quest_prerequisites_not_met")
+
+        coins_awarded = 0
+        if reward_coins > 0 and _economy_available:
+            try:
+                paid, _before, _after = _economy_mod.mutate_balance_atomic(
+                    _economy_mod.GLOBAL_GUILD_ID, user_id, reward_coins,
+                )
+            except Exception as e:
+                log(f"Quest coin reward failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
+                paid = False
+            if not paid:
+                return False, t("explore.err.quest_reward_failed")
+            coins_awarded = reward_coins
+
+        completed.add(quest_id)
         try:
-            balance = float(_economy_mod.get_global_balance(user_id))
-            _economy_mod.set_global_balance(user_id, balance + reward_coins)
+            persisted = set_user_data(0, user_id, EXPLORE_QUESTS_KEY, sorted(completed)) is not False
+        except Exception as e:
+            log(f"Quest completion write failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
+            persisted = False
+        if not persisted:
+            # Take the payout back so the quest can be claimed exactly once later.
+            if coins_awarded:
+                try:
+                    _economy_mod.mutate_balance_atomic(_economy_mod.GLOBAL_GUILD_ID, user_id, -coins_awarded)
+                except Exception as e:
+                    log(f"Quest reward rollback failed for user {user_id}: {e}", level=logging.ERROR, module_name="Explore")
+            return False, t("explore.err.quest_reward_failed")
+
+    if coins_awarded:
+        try:
             _economy_mod.log_transaction(
                 _economy_mod.GLOBAL_GUILD_ID, user_id, 'explore_quest',
                 reward_coins, getattr(_economy_mod, 'GLOBAL_CURRENCY_NAME', t('explore.value.global_currency_fallback')),
                 f"完成 Explore 任務 {_quest_name(quest, locale='zh-TW')} ({quest_id})",  # i18n: skip (stored tx data)
             )
-            coins_awarded = reward_coins
         except Exception as e:
-            log(f"Quest coin reward failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
+            log(f"Quest transaction log failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
 
-    xp, level, leveled_up = add_user_xp(user_id, reward_xp)
+    try:
+        xp, level, leveled_up = add_user_xp(user_id, reward_xp)
+    except Exception as e:
+        log(f"Quest XP reward failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
+        xp = get_user_xp(user_id)
+        level, leveled_up = xp_to_level(xp), False
 
     return True, {
         "quest_id": str(quest_id),
@@ -1351,10 +1454,10 @@ def _verify_user_in_voice_channel(guild_id: int, user_id: int) -> bool:
 
 @app.route("/api/explore/authenticate", methods=["POST"])
 def explore_authenticate():
-    code = request.json.get("code")
+    code = (request.get_json(silent=True) or {}).get("code")
     if not code:
         return jsonify({"error": "Missing code"}), 400
-    
+
     # Exchange code for token
     data = {
         "client_id": bot.application_id,
@@ -1363,7 +1466,11 @@ def explore_authenticate():
         "code": code,
         "redirect_uri": "https://url.truc/"
     }
-    response = requests.post("https://discord.com/api/oauth2/token", data=data)
+    try:
+        response = requests.post("https://discord.com/api/oauth2/token", data=data, timeout=10)
+    except requests.RequestException as exc:
+        log(f"Discord token exchange failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return jsonify({"error": "Failed to exchange code for token"}), 502
     if response.status_code == 200:
         token_data = response.json()
         access_token = token_data.get("access_token")
@@ -1581,13 +1688,30 @@ def explore_buy_skin():
     if not _economy_available:
         return jsonify({'error': t('explore.err.economy_disabled')}), 503
 
-    success, balance_before, balance_after = _economy_mod.mutate_balance_atomic(
-        _economy_mod.GLOBAL_GUILD_ID,
-        user_id,
-        -price,
-    )
-    if not success:
-        return jsonify({'error': t('explore.err.insufficient_currency', price=price, balance=f'{balance_before:.0f}'), 'balance': balance_before}), 400
+    # Charge and grant under one lock: concurrent requests cannot double-charge, and a
+    # failed grant refunds the payment instead of keeping the coins.
+    with _reward_lock:
+        if user_owns_skin(user_id, skin_id):
+            return jsonify({'error': t('explore.err.skin_already_owned')}), 400
+        success, balance_before, balance_after = _economy_mod.mutate_balance_atomic(
+            _economy_mod.GLOBAL_GUILD_ID,
+            user_id,
+            -price,
+        )
+        if not success:
+            return jsonify({'error': t('explore.err.insufficient_currency', price=price, balance=f'{balance_before:.0f}'), 'balance': balance_before}), 400
+        try:
+            add_user_owned_skin(user_id, skin_id)
+            granted = user_owns_skin(user_id, skin_id)
+        except Exception as exc:
+            log(f"Skin grant failed for user {user_id} ({skin_id}): {exc}", level=logging.WARNING, module_name="Explore")
+            granted = False
+        if not granted:
+            try:
+                _economy_mod.mutate_balance_atomic(_economy_mod.GLOBAL_GUILD_ID, user_id, price)
+            except Exception as exc:
+                log(f"Skin refund failed for user {user_id} ({skin_id}): {exc}", level=logging.ERROR, module_name="Explore")
+            return jsonify({'error': 'Purchase failed, payment refunded', 'balance': balance_before}), 500
     try:
         _economy_mod.log_transaction(
             _economy_mod.GLOBAL_GUILD_ID, user_id, 'explore_skin',
@@ -1596,7 +1720,6 @@ def explore_buy_skin():
         )
     except Exception:
         pass
-    add_user_owned_skin(user_id, skin_id)
     return jsonify({
         'success': True,
         'skin_id': skin_id,
@@ -1680,7 +1803,7 @@ def explore_save_skin():
     else:
         # Verify
         try:
-            r = requests.get("https://discord.com/api/users/@me", headers={"Authorization": auth_header})
+            r = requests.get("https://discord.com/api/users/@me", headers={"Authorization": auth_header}, timeout=10)
             if r.status_code == 200:
                 uid = int(r.json()['id'])
         except:
@@ -1700,15 +1823,56 @@ def explore_save_skin():
     set_user_skin(int(uid), normalized)
     return jsonify({"success": True, "skin_id": normalized})
 
+ICON_FETCH_TIMEOUT_SECONDS = 5
+ICON_CACHE_TTL_SECONDS = 60 * 60
+ICON_CACHE_MAX_ENTRIES = 300
+ICON_MAX_BYTES = 2 * 1024 * 1024
+# "<guild_id>:<icon hash>" -> (expires_at, body, content_type)
+_icon_cache: dict[str, tuple[float, bytes, str]] = {}
+_icon_cache_lock = threading.Lock()
+
+
 @app.route("/api/explore/icon/guild/<guild_id>", methods=["GET"])
 def explore_guild_icon(guild_id):
-    # Proxy guild icon
-    guild = bot.get_guild(int(guild_id))
+    # Proxy guild icon. Unauthenticated because it is loaded as a plain image URL, so it must
+    # never be able to tie up the shared WSGI worker: bounded timeout, size cap, short cache.
+    try:
+        guild = bot.get_guild(int(guild_id))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Guild not found"}), 404
     if not guild:
         return jsonify({"error": "Guild not found"}), 404
     if not guild.icon:
         return jsonify({"error": "Guild has no icon"}), 404
-    return requests.get(guild.icon.url).content, 200, {'Content-Type': 'image/png'}
+
+    cache_key = f"{guild.id}:{guild.icon.key}"
+    now = time.time()
+    with _icon_cache_lock:
+        cached = _icon_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1], 200, {'Content-Type': cached[2], 'Cache-Control': f'public, max-age={ICON_CACHE_TTL_SECONDS}'}
+
+    try:
+        resp = requests.get(guild.icon.url, timeout=ICON_FETCH_TIMEOUT_SECONDS, stream=True)
+        if resp.status_code != 200:
+            return jsonify({"error": "Upstream error"}), 502
+        content_type = resp.headers.get('Content-Type', 'image/png')
+        if not content_type.startswith('image/'):
+            content_type = 'image/png'
+        body = resp.raw.read(ICON_MAX_BYTES + 1, decode_content=True)
+    except requests.RequestException:
+        return jsonify({"error": "Upstream error"}), 502
+    if len(body) > ICON_MAX_BYTES:
+        return jsonify({"error": "Icon too large"}), 502
+
+    with _icon_cache_lock:
+        if len(_icon_cache) >= ICON_CACHE_MAX_ENTRIES:
+            for stale_key in [k for k, v in _icon_cache.items() if v[0] <= now]:
+                del _icon_cache[stale_key]
+            if len(_icon_cache) >= ICON_CACHE_MAX_ENTRIES:
+                _icon_cache.clear()
+        _icon_cache[cache_key] = (now + ICON_CACHE_TTL_SECONDS, body, content_type)
+    return body, 200, {'Content-Type': content_type, 'Cache-Control': f'public, max-age={ICON_CACHE_TTL_SECONDS}'}
 
 
 # --- Music API ---
@@ -1944,6 +2108,7 @@ async def connect(sid, environ, auth):
     if not entry:
         return False
 
+    platform = explore_metrics.normalize_platform(auth.get("platform") if isinstance(auth, dict) else None)
     with _session_lock:
         socket_sessions[sid] = {
             "user_id": str(entry["user_id"]),
@@ -1952,7 +2117,14 @@ async def connect(sid, environ, auth):
             "music_guild_id": None,
             "auth_token": token,
             "guild_ids": [str(x) for x in (entry.get("guild_ids") or [])],
+            "platform": platform,
+            "connected_at": time.time(),
         }
+    try:
+        # Two small SQLite calls; keep them off the event loop and never block the handshake.
+        asyncio.get_running_loop().run_in_executor(None, _metrics_session_start, int(entry["user_id"]), platform)
+    except Exception:
+        pass
     log(f"User {entry.get('username','Unknown')} ({entry['user_id']}) connected (sid={sid})", module_name="Explore")
 
 
@@ -1963,6 +2135,8 @@ async def disconnect(sid):
 
     if not sess:
         return
+
+    _metrics_session_end(sess)
 
     gid = sess.get("guild_id")
     uid = sess.get("user_id")
@@ -1998,7 +2172,12 @@ async def on_join(sid, data=None):
             await sio.emit("error", {"message": "Server not enabled"}, to=sid)
             return
 
-        allowed = _refresh_socket_session_guild_ids(sid)
+        # Refreshing membership calls the Discord API with a blocking HTTP client; run it in a
+        # worker thread so one slow request cannot freeze the bot's event loop.
+        allowed = await asyncio.to_thread(_refresh_socket_session_guild_ids, sid)
+        sess = _get_socket_session(sid)
+        if not sess:
+            return  # disconnected while the membership check was in flight
         if str(guild_id) not in allowed and server.get("require_join"):
             await sio.emit(
                 "error",
@@ -2028,6 +2207,7 @@ async def on_join(sid, data=None):
     with _session_lock:
         if sid in socket_sessions:
             socket_sessions[sid]["guild_id"] = guild_id
+            _metrics_switch_map(socket_sessions[sid], map_id)
 
     await sio.enter_room(sid, guild_id)
 
@@ -2047,7 +2227,9 @@ async def on_join(sid, data=None):
             "moveSpeed": move_speed if move_speed is not None else previous_state.get("moveSpeed"),
             "moveFrequency": move_frequency if move_frequency is not None else previous_state.get("moveFrequency"),
         }
-        snapshot_players = list(players.values())
+        snapshot_players = [dict(p) for p in players.values()]
+        # Copy under the lock: a concurrent disconnect may delete players[uid] during the awaits below.
+        me = dict(players[uid])
 
     await sio.emit("joined", {"guild_id": guild_id, "user_id": uid, "name": username, "skin_id": skin_id, "level": level, "map_id": map_id}, to=sid)
     await sio.emit("room_state", {"guild_id": guild_id, "players": snapshot_players}, to=sid)
@@ -2060,11 +2242,11 @@ async def on_join(sid, data=None):
             "skin_id": skin_id,
             "level": level,
             "map_id": map_id,
-            "x": players[uid].get("x", 0),
-            "y": players[uid].get("y", 0),
-            "direction": players[uid].get("direction", 2),
-            "moveSpeed": players[uid].get("moveSpeed"),
-            "moveFrequency": players[uid].get("moveFrequency"),
+            "x": me.get("x", 0),
+            "y": me.get("y", 0),
+            "direction": me.get("direction", 2),
+            "moveSpeed": me.get("moveSpeed"),
+            "moveFrequency": me.get("moveFrequency"),
         },
         room=guild_id,
         skip_sid=sid,
@@ -2097,6 +2279,10 @@ async def on_leave(sid, data=None):
         await sio.emit("user_left", {"guild_id": guild_id, "user_id": uid}, room=guild_id, skip_sid=sid)
 
 
+# Largest RMMZ map is 256x256; anything far outside is a broken or hostile client.
+MOVE_COORD_LIMIT = 1024
+
+
 @sio.on("move")
 async def on_move(sid, data=None):
     sess = _get_socket_session(sid)
@@ -2105,7 +2291,9 @@ async def on_move(sid, data=None):
         return
 
     payload = data or {}
-    guild_id = str(payload.get("guild_id") or sess.get("guild_id") or "world")
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return  # not in a room yet; on_join is the only way in
     map_id = _parse_optional_int(payload.get("map_id"))
     x = payload.get("x")
     y = payload.get("y")
@@ -2121,6 +2309,11 @@ async def on_move(sid, data=None):
         idir = int(direction) if direction is not None else None
     except Exception:
         return
+    if not (-MOVE_COORD_LIMIT <= ix <= MOVE_COORD_LIMIT and -MOVE_COORD_LIMIT <= iy <= MOVE_COORD_LIMIT):
+        return
+
+    with _session_lock:
+        _metrics_switch_map(socket_sessions.get(sid), map_id)
 
     with _presence_lock:
         players = space_players.setdefault(guild_id, {})
@@ -2155,12 +2348,20 @@ async def on_edit_map(sid, data=None):
         return
 
     payload = data or {}
-    guild_id = str(payload.get("guild_id") or sess.get("guild_id") or "world")
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return
     x = payload.get("x")
     y = payload.get("y")
     z = payload.get("z", 0)
     tile_id = payload.get("tile_id")
     if x is None or y is None or tile_id is None:
+        return
+    try:
+        ix, iy, iz = int(x), int(y), int(z)
+    except (TypeError, ValueError):
+        return
+    if not (0 <= ix <= MOVE_COORD_LIMIT and 0 <= iy <= MOVE_COORD_LIMIT and 0 <= iz <= 8) or len(str(tile_id)) > 32:
         return
 
     # Only guild admins (manage_guild/administrator) may edit; world map is bot-owner only.
@@ -2168,11 +2369,11 @@ async def on_edit_map(sid, data=None):
         await sio.emit("error", {"message": "Edit permission denied", "guild_id": guild_id}, to=sid)
         return
 
-    set_space_tile(0 if guild_id == "world" else int(guild_id), int(x), int(y), int(z), str(tile_id))
+    set_space_tile(0 if guild_id == "world" else int(guild_id), ix, iy, iz, str(tile_id))
 
     await sio.emit(
         "map_edited",
-        {"guild_id": guild_id, "x": int(x), "y": int(y), "z": int(z), "tile_id": str(tile_id)},
+        {"guild_id": guild_id, "x": ix, "y": iy, "z": iz, "tile_id": str(tile_id)},
         room=guild_id,
         skip_sid=sid,
     )
@@ -2196,7 +2397,9 @@ async def on_skin_change(sid, data=None):
             await sio.emit("error", {"message": t("explore.err.skin_not_owned")}, to=sid)
         return
     set_user_skin(uid, str(skin_id))
-    guild_id = str(payload.get("guild_id") or sess.get("guild_id") or "world")
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return  # skin is saved; nobody to broadcast to until the socket joins a room
     map_id = _parse_optional_int(payload.get("map_id"))
 
     with _presence_lock:
@@ -2228,7 +2431,9 @@ async def on_emote(sid, data=None):
         return
 
     payload = data or {}
-    guild_id = str(payload.get("guild_id") or sess.get("guild_id") or "world")
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return
     map_id = _parse_optional_int(payload.get("map_id"))
     try:
         balloon_id = int(payload.get("balloon_id"))
@@ -2265,7 +2470,11 @@ async def on_chat_send(sid, data=None):
         return
 
     payload = data or {}
-    guild_id = str(payload.get("guild_id") or sess.get("guild_id") or "world")
+    # Always the room this socket joined: a client-supplied guild_id would let anyone inject
+    # messages into any guild's chat and its bridged Discord channel.
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return
     text = str(payload.get("text") or "").strip()
     if not text:
         return
@@ -2297,6 +2506,24 @@ async def on_chat_send(sid, data=None):
         await _broadcast_level_up(guild_id, uid, level)
 
     await _forward_chat_to_discord(guild_id, username, filtered_text)
+
+
+@sio.on("telemetry_boot")
+async def on_telemetry_boot(sid, data=None):
+    """
+    Boot timing reported once per connection: cumulative milliseconds from page start to each
+    boot phase. Only the bucketed distribution per platform is kept (no user or guild id).
+    """
+    with _session_lock:
+        sess = socket_sessions.get(sid)
+        if not sess or sess.get("boot_reported"):
+            return
+        sess["boot_reported"] = True
+        platform = sess.get("platform")
+    try:
+        explore_metrics.record_boot(_metrics, platform, (data or {}).get("phases") if isinstance(data, dict) else None)
+    except Exception as exc:
+        log(f"Explore metrics boot report failed: {exc}", level=logging.DEBUG, module_name="Explore")
 
 
 # --- Music Socket.IO Events ---

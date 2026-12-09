@@ -25,6 +25,7 @@
         "no_channel_permission": "{channel} でメッセージを表示または送信する権限がありません。最初にチャンネル権限を調整してください。",
         "quest_already_completed": "このクエストはすでに完了しています",
         "quest_prerequisites_not_met": "前提クエストがまだ完了していない",
+        "quest_reward_failed": "報酬を付与できなかったため、クエストは未完了のままです。しばらくしてからもう一度お試しください",
         "skin_already_owned": "あなたはすでにこのスキンを所有しています",
         "skin_is_free": "このスキンは無料なので、購入する必要はありません",
         "skin_not_owned": "あなたはまだこのスキンを所有していません",
