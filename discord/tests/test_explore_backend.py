@@ -26,6 +26,8 @@ finally:
 import database
 import explore_metrics
 
+_real_ensure_growth_task = Explore._ensure_growth_task
+
 
 class FakeEconomy:
     GLOBAL_GUILD_ID = 0
@@ -85,6 +87,8 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             (Explore.sio, "emit", self.emit),
             (Explore.sio, "enter_room", AsyncMock()),
             (Explore.sio, "leave_room", AsyncMock()),
+            # 共同成長的計時迴圈要在真的伺服器裡才跑；測試直接呼叫 _growth_tick
+            (Explore, "_ensure_growth_task", lambda: None),
         ):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -657,17 +661,32 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False})
-        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False})
+        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0})
+        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0})
         self.assertFalse(catalog["bookshelf"]["seat"])
-        self.assertEqual(catalog["guestbook"], {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True})
+        self.assertEqual(catalog["guestbook"], {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True, "unlock": 0})
+
+    def test_game_catalog_unlocks(self):
+        if not Path(Explore.EXPLORE_FURNITURE_PATH).is_file():
+            self.skipTest("Explore 子模組沒有 checkout")
+        catalog = Explore._load_furniture_catalog()
+        locked = sorted((item["unlock"], item_id) for item_id, item in catalog.items() if item["unlock"])
+        self.assertGreaterEqual(len(locked), 8)
+        self.assertEqual(locked[0][0], 1)
+        self.assertEqual(len({hours for hours, _ in locked}), len(locked))  # 每個門檻解鎖一件
+        # 原本就有的家具不上鎖，已經擺好的也不受影響
+        for item_id in ("sofa", "bookshelf", "guestbook", "throne", "piano", "statue_gold"):
+            self.assertEqual(catalog[item_id]["unlock"], 0)
 
     def test_bad_catalog_files_load_as_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "catalog.json"
             self.assertEqual(Explore._load_furniture_catalog(str(path)), {})
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
-            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False}})
+            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0}})
+            path.write_text('{"items": [{"id": "typo", "unlock": "soon"}, {"id": "neg", "unlock": -3}]}', encoding="utf-8")
+            self.assertEqual(list(Explore._load_furniture_catalog(str(path))), ["neg"])
+            self.assertEqual(Explore._load_furniture_catalog(str(path))["neg"]["unlock"], 0)
 
 
 class MetricsTests(ExploreBackendTestCase):
@@ -1091,3 +1110,130 @@ class NoteTests(ExploreBackendTestCase):
         self.assertEqual(data["board"]["can_post"], True)
         self.assertEqual(data["board"]["can_manage"], False)
         self.assertEqual(data["board"]["max_length"], Explore.NOTE_MAX_LENGTH)
+
+
+class GrowthTests(ExploreBackendTestCase):
+    GUILD = "111"
+    ADMIN = "1"
+    NOW = 100_000.0
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1, "seat": True, "board": False, "unlock": 0},
+        "statue": {"id": "statue", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 2},
+        "dragon": {"id": "dragon", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 5},
+    }
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enter(self, user_id, *, idle=0.0, seat=None, guild=None):
+        """A player in the room whose last action was `idle` seconds before NOW."""
+        Explore.space_players.setdefault(guild or self.GUILD, {})[user_id] = {
+            "user_id": user_id, "x": 1, "y": 1, "direction": 2, "seat": seat, "active_at": self.NOW - idle,
+        }
+
+    def growth_events(self):
+        return [call.args[1] for call in self.emitted("space_growth")]
+
+    def minutes(self):
+        return Explore.get_space_growth_minutes(self.GUILD)
+
+    async def test_each_active_player_adds_a_minute_and_the_room_is_told(self):
+        self.enter("2")
+        self.enter("3", idle=60)
+        await Explore._growth_tick(self.NOW)
+
+        self.assertEqual(self.minutes(), 2)
+        events = self.emitted("space_growth")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].args[1], {"guild_id": self.GUILD, "minutes": 2, "unlocked": []})
+        self.assertEqual(events[0].kwargs["room"], self.GUILD)
+
+    async def test_idle_players_stop_counting_unless_seated_with_company(self):
+        idle = Explore.GROWTH_IDLE_SECONDS + 1
+        self.enter("2", idle=idle, seat={"x": 1, "y": 1})
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(self.minutes(), 0)  # 一個人坐著掛機不算
+        self.assertEqual(self.growth_events(), [])
+
+        self.enter("3", idle=idle)
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(self.minutes(), 1)  # 有人陪著坐的那位算，站著閒置的不算
+
+    async def test_the_lobby_does_not_grow(self):
+        self.enter("2", guild="world")
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(self.growth_events(), [])
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM explore_space_growth").fetchone()[0], 0)
+
+    async def test_spaces_grow_separately(self):
+        self.enter("2")
+        self.enter("3", guild="222")
+        self.enter("4", guild="222")
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual((self.minutes(), Explore.get_space_growth_minutes("222")), (1, 2))
+        self.assertEqual(sorted(call.kwargs["room"] for call in self.emitted("space_growth")), ["111", "222"])
+
+    async def test_crossing_a_threshold_reports_what_was_unlocked(self):
+        Explore.add_space_growth({self.GUILD: 2 * 60 - 1})
+        self.enter("2")
+        await Explore._growth_tick(self.NOW)
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(
+            [(event["minutes"], event["unlocked"]) for event in self.growth_events()],
+            [(120, ["statue"]), (121, [])],
+        )
+
+    async def test_locked_furniture_cannot_be_placed_even_by_admins(self):
+        sid = self.add_session(sid="sid-admin", user_id=self.ADMIN, room=self.GUILD)
+        await Explore.on_object_place(sid, {"item_id": "statue", "x": 3, "y": 4})
+        await Explore.on_object_place(sid, {"item_id": "chair", "x": 5, "y": 4})
+        self.assertEqual([call.args[1]["code"] for call in self.emitted("decor_error")], ["locked"])
+        self.assertEqual([o["item_id"] for o in Explore.get_space_objects(self.GUILD)], ["chair"])
+
+        Explore.add_space_growth({self.GUILD: 120})
+        await Explore.on_object_place(sid, {"item_id": "statue", "x": 3, "y": 4})
+        self.assertEqual([o["item_id"] for o in Explore.get_space_objects(self.GUILD)], ["chair", "statue"])
+
+    async def test_moving_and_emoting_keep_a_player_active(self):
+        sid = self.add_session(sid="sid-2", user_id="2", room=self.GUILD)
+        self.enter("2", idle=self.NOW)  # active_at == 0
+        await Explore.on_move(sid, {"map_id": 2, "x": 2, "y": 2})
+        self.assertGreater(Explore.space_players[self.GUILD]["2"]["active_at"], self.NOW)
+
+        Explore.space_players[self.GUILD]["2"]["active_at"] = 0
+        await Explore.on_emote(sid, {"balloon_id": 1})
+        self.assertGreater(Explore.space_players[self.GUILD]["2"]["active_at"], self.NOW)
+
+    async def test_only_space_totals_are_stored(self):
+        Explore.add_space_growth({self.GUILD: 5})
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_space_growth)")]
+            rows = conn.execute("SELECT * FROM explore_space_growth").fetchall()
+        self.assertEqual(columns, ["space_key", "minutes"])  # 沒有 user_id：不記誰待了多久
+        self.assertEqual(rows, [("guild:111", 5)])
+
+    async def test_space_endpoint_returns_growth(self):
+        Explore.add_space_growth({self.GUILD: 42})
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(2, "tester", {self.GUILD})
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            space = client.get(f"/api/explore/space/{self.GUILD}", headers={"Authorization": f"Bearer {token}"}).get_json()
+            lobby = client.get("/api/explore/space/world", headers={"Authorization": f"Bearer {token}"}).get_json()
+        self.assertEqual(space["growth"], {"minutes": 42})
+        self.assertIsNone(lobby["growth"])
+
+    async def test_the_timer_starts_once(self):
+        start = MagicMock()
+        with patch.object(Explore, "_growth_task_started", False), patch.object(Explore.sio, "start_background_task", start):
+            _real_ensure_growth_task()
+            _real_ensure_growth_task()
+        start.assert_called_once_with(Explore._growth_loop)
