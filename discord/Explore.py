@@ -103,6 +103,23 @@ def init_db():
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_explore_space_objects_space ON explore_space_objects (space_key)"
         )
+        # 留言簿：留言屬於空間，不屬於某一件留言簿家具（收起來再擺回去，留言還在）。
+        # 轉貼到 Discord 橋接頻道時記下訊息位置，遊戲裡刪除留言時一起刪掉。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_space_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                space_key TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                discord_channel_id INTEGER,
+                discord_message_id INTEGER,
+                created_at INTEGER NOT NULL
+            )
+        ''')
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_explore_space_notes_space ON explore_space_notes (space_key, id)"
+        )
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -1322,7 +1339,13 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             continue
         if not item_id or not (1 <= fw <= _FURNITURE_MAX_FOOTPRINT and 1 <= fh <= _FURNITURE_MAX_FOOTPRINT):
             continue
-        catalog[item_id] = {"id": item_id, "fw": fw, "fh": fh, "seat": bool(entry.get("seat"))}
+        catalog[item_id] = {
+            "id": item_id,
+            "fw": fw,
+            "fh": fh,
+            "seat": bool(entry.get("seat")),
+            "board": bool(entry.get("board")),
+        }
     return catalog
 
 
@@ -1451,6 +1474,114 @@ def _build_space_decor_payload(guild_id, user_id, guild_ids, server: dict) -> di
         "can_manage": is_admin,
         "space_limit": SPACE_OBJECT_LIMIT,
         "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
+    }
+
+
+# --- 留言簿 ---
+# 聊天是「當下的對話」：只在記憶體、雙向橋接 Discord、有聊天 XP。
+# 留言是「留下來的東西」：存在資料庫、跟著空間（不跟著某件家具）、不給 XP；
+# 新留言單向轉貼到同一個橋接頻道，遊戲裡刪掉時連同 Discord 上的那則一起刪。
+
+NOTE_MAX_LENGTH = 140
+NOTE_VISIBLE = 30
+NOTE_PER_USER = 3  # 每人在同一個空間最多同時留幾則；不自動刪舊的，要自己收掉
+NOTE_COOLDOWN_SECONDS = 30.0
+
+_notes_lock = threading.Lock()
+# user_id(str) -> 上次留言時間（只在記憶體，重啟後歸零）
+_note_last_posted: dict[str, float] = {}
+
+
+def space_has_board(guild_id) -> bool:
+    catalog = _get_furniture_catalog()
+    return any(catalog[o["item_id"]].get("board") for o in get_space_objects(guild_id))
+
+
+def get_space_notes(guild_id, limit: int = NOTE_VISIBLE) -> list[dict]:
+    """最新的幾則留言，依時間由舊到新。"""
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, user_id, name, text, created_at FROM explore_space_notes "
+            "WHERE space_key = ? ORDER BY id DESC LIMIT ?",
+            (_space_key(guild_id), int(limit)),
+        ).fetchall()
+    return [
+        {"id": int(r[0]), "user_id": str(r[1]), "name": r[2], "text": r[3], "ts": int(r[4])}
+        for r in reversed(rows)
+    ]
+
+
+def post_space_note(guild_id, user_id, name: str, text: str, *, now: float | None = None) -> dict:
+    """過濾禁字後存一則留言並回傳；權限（成員）由呼叫端判斷，不符合時丟出 SpaceObjectError。"""
+    text = str(text or "").strip()[:NOTE_MAX_LENGTH]
+    if not text:
+        raise SpaceObjectError("empty")
+    if not space_has_board(guild_id):
+        raise SpaceObjectError("no_board")
+    text, _was_filtered = filter_chat_text(text, str(int(guild_id)))
+    uid = str(int(user_id))
+    name = str(name or "")[:64]
+    now = time.time() if now is None else float(now)
+    with _notes_lock:
+        if now - _note_last_posted.get(uid, float("-inf")) < NOTE_COOLDOWN_SECONDS:
+            raise SpaceObjectError("too_fast")
+        with db.get_connection() as conn:
+            (count,) = conn.execute(
+                "SELECT COUNT(*) FROM explore_space_notes WHERE space_key = ? AND user_id = ?",
+                (_space_key(guild_id), int(uid)),
+            ).fetchone()
+            if count >= NOTE_PER_USER:
+                raise SpaceObjectError("note_limit")
+            cursor = conn.execute(
+                "INSERT INTO explore_space_notes (space_key, user_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                (_space_key(guild_id), int(uid), name, text, int(now)),
+            )
+            conn.commit()
+            note_id = int(cursor.lastrowid)
+        _note_last_posted[uid] = now
+    return {"id": note_id, "user_id": uid, "name": name, "text": text, "ts": int(now)}
+
+
+def remove_space_note(guild_id, user_id, note_id: int, *, is_admin: bool) -> dict:
+    """管理員可以刪任何留言，其他人只能刪自己的。回傳被刪的留言與它在 Discord 的轉貼位置。"""
+    with _notes_lock:
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT user_id, discord_channel_id, discord_message_id FROM explore_space_notes "
+                "WHERE id = ? AND space_key = ?",
+                (int(note_id), _space_key(guild_id)),
+            ).fetchone()
+            if not row:
+                raise SpaceObjectError("not_found")
+            if not is_admin and str(row[0]) != str(user_id):
+                raise SpaceObjectError("not_owner")
+            conn.execute("DELETE FROM explore_space_notes WHERE id = ?", (int(note_id),))
+            conn.commit()
+    return {"id": int(note_id), "user_id": str(row[0]), "discord_channel_id": row[1], "discord_message_id": row[2]}
+
+
+def _set_note_discord_copy(note_id: int, channel_id: int, message_id: int) -> bool:
+    """記下轉貼位置。回傳 False 代表留言在轉貼途中被刪了，呼叫端要把剛貼出去的那則刪掉。"""
+    with _notes_lock:
+        with db.get_connection() as conn:
+            cursor = conn.execute(
+                "UPDATE explore_space_notes SET discord_channel_id = ?, discord_message_id = ? WHERE id = ?",
+                (int(channel_id), int(message_id), int(note_id)),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+
+def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
+    is_admin = _is_explore_guild_admin(guild_id, user_id)
+    return {
+        "can_post": is_admin or _is_explore_server_member(guild_id, guild_ids),
+        "can_manage": is_admin,
+        "per_user": NOTE_PER_USER,
+        "max_length": NOTE_MAX_LENGTH,
+        "cooldown": int(NOTE_COOLDOWN_SECONDS),
+        # 讓遊戲告訴玩家：新留言也會貼到 Discord
+        "bridged": bool(_get_chat_bridge_channel_id(str(guild_id))),
     }
 
 
@@ -1891,11 +2022,13 @@ def explore_get_space_data(guild_id: str):
 
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
     if gid == 'world':
-        return jsonify({'tiles': tiles, 'objects': [], 'decor': None})
+        return jsonify({'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None})
     return jsonify({
         'tiles': tiles,
         'objects': get_space_objects(gid),
         'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
+        'notes': get_space_notes(gid),
+        'board': _build_space_board_payload(gid, g.explore_user["user_id"], guild_ids),
     })
 
 
@@ -2870,6 +3003,90 @@ async def on_decor_settings(sid, data=None):
     member_decor = bool(payload.get("member_decor"))
     await asyncio.to_thread(_update_explore_server_config, int(guild_id), member_decor=member_decor)
     await sio.emit("space_settings", {"guild_id": guild_id, "member_decor": member_decor}, room=guild_id)
+
+
+async def _emit_note_error(sid, guild_id: str, code: str) -> None:
+    await sio.emit("note_error", {"guild_id": guild_id, "code": code}, to=sid)
+
+
+async def _forward_note_to_discord(guild_id: str, note: dict) -> None:
+    """新留言轉貼到橋接頻道（單向：Discord 上的訊息不會變成留言）。"""
+    channel_id = _get_chat_bridge_channel_id(guild_id)
+    if not channel_id:
+        return
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        return
+    try:
+        message = await channel.send(
+            f"📌 **{note['name']}**: {note['text']}",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (discord.Forbidden, discord.HTTPException) as e:
+        log(f"Note bridge send failed for guild {guild_id}: {e}", level=logging.WARNING, module_name="Explore")
+        return
+    if not await asyncio.to_thread(_set_note_discord_copy, note["id"], channel_id, message.id):
+        await _delete_note_discord_copy(channel_id, message.id)
+
+
+async def _delete_note_discord_copy(channel_id, message_id) -> None:
+    if not channel_id or not message_id:
+        return
+    channel = bot.get_channel(int(channel_id))
+    if channel is None:
+        return
+    try:
+        await channel.get_partial_message(int(message_id)).delete()
+    except discord.NotFound:
+        pass
+    except (discord.Forbidden, discord.HTTPException) as e:
+        log(f"Note bridge delete failed for channel {channel_id}: {e}", level=logging.WARNING, module_name="Explore")
+
+
+@sio.on("note_post")
+async def on_note_post(sid, data=None):
+    """在空間的留言簿留言。伺服器成員才能留言，公開空間的訪客只能看。"""
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    payload = data if isinstance(data, dict) else {}
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return
+    uid = sess["user_id"]
+    guild_ids = set(sess.get("guild_ids") or [])
+    if not (_is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
+        await _emit_note_error(sid, guild_id, "forbidden")
+        return
+    try:
+        note = await asyncio.to_thread(post_space_note, guild_id, uid, sess.get("username", "Unknown"), text)
+    except SpaceObjectError as exc:
+        await _emit_note_error(sid, guild_id, exc.code)
+        return
+    await sio.emit("note_posted", {"guild_id": guild_id, "note": note}, room=guild_id)
+    await _forward_note_to_discord(guild_id, note)
+
+
+@sio.on("note_remove")
+async def on_note_remove(sid, data=None):
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    payload = data if isinstance(data, dict) else {}
+    try:
+        note_id = int(payload.get("id"))
+    except (TypeError, ValueError):
+        return
+    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    try:
+        removed = await asyncio.to_thread(remove_space_note, guild_id, sess["user_id"], note_id, is_admin=is_admin)
+    except SpaceObjectError as exc:
+        await _emit_note_error(sid, guild_id, exc.code)
+        return
+    await sio.emit("note_removed", {"guild_id": guild_id, "id": note_id}, room=guild_id)
+    await _delete_note_discord_copy(removed["discord_channel_id"], removed["discord_message_id"])
 
 
 @sio.on("skin_change")

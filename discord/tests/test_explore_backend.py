@@ -657,16 +657,17 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True})
-        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True})
+        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False})
+        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False})
         self.assertFalse(catalog["bookshelf"]["seat"])
+        self.assertEqual(catalog["guestbook"], {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True})
 
     def test_bad_catalog_files_load_as_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "catalog.json"
             self.assertEqual(Explore._load_furniture_catalog(str(path)), {})
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
-            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False}})
+            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False}})
 
 
 class MetricsTests(ExploreBackendTestCase):
@@ -911,3 +912,182 @@ class SeatTests(ExploreBackendTestCase):
         await self.take(sid, 3, 4)
         self.assertEqual(self.emitted("user_seated"), [])
         self.assertEqual(self.emitted("seat_error"), [])
+
+
+class NoteTests(ExploreBackendTestCase):
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "guestbook": {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True},
+        "table": {"id": "table", "fw": 1, "fh": 1, "seat": False, "board": False},
+    }
+
+    def setUp(self):
+        super().setUp()
+        Explore._note_last_posted.clear()
+        self.addCleanup(Explore._note_last_posted.clear)
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+            ("_get_chat_bridge_channel_id", lambda guild_id: None),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def join(self, user_id, *, member=True, room=None):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=room or self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        return sid
+
+    def board(self, x=3, y=4):
+        return Explore.place_space_object(self.GUILD, self.ADMIN, "guestbook", x, y, is_admin=True)
+
+    def note_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("note_error")]
+
+    async def post(self, sid, text):
+        await Explore.on_note_post(sid, {"text": text})
+
+    async def test_members_leave_notes_and_the_room_is_told(self):
+        self.board()
+        await self.post(self.join("2"), "  see you tomorrow  ")
+
+        notes = Explore.get_space_notes(self.GUILD)
+        self.assertEqual([(n["user_id"], n["name"], n["text"]) for n in notes], [("2", "tester", "see you tomorrow")])
+        posted = self.emitted("note_posted")
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0].args[1], {"guild_id": self.GUILD, "note": notes[0]})
+        self.assertEqual(posted[0].kwargs["room"], self.GUILD)
+        self.assertNotIn("skip_sid", posted[0].kwargs)  # 自己也要收到，才知道留言的 id
+        self.assertEqual(self.emitted("chat_message"), [])  # 留言不會跑進聊天
+
+    async def test_notes_need_a_board_but_outlive_it(self):
+        member = self.join("2")
+        await self.post(member, "hello")
+        self.assertEqual(self.note_errors(), ["no_board"])
+
+        board = self.board()
+        await self.post(member, "hello")
+        Explore.remove_space_object(self.GUILD, self.ADMIN, board["id"], is_admin=True)
+        self.assertEqual([n["text"] for n in Explore.get_space_notes(self.GUILD)], ["hello"])
+        self.board(10, 2)  # 換個地方擺回去，留言還在
+        self.assertEqual(len(Explore.get_space_notes(self.GUILD)), 1)
+
+    async def test_visitors_can_read_but_not_post(self):
+        self.board()
+        await self.post(self.join("3", member=False), "hi")
+        self.assertEqual(self.note_errors(), ["forbidden"])
+        self.assertEqual(Explore.get_space_notes(self.GUILD), [])
+        visitor = Explore._build_space_board_payload(self.GUILD, "3", set())
+        admin = Explore._build_space_board_payload(self.GUILD, self.ADMIN, set())
+        self.assertEqual((visitor["can_post"], visitor["can_manage"]), (False, False))
+        self.assertEqual((admin["can_post"], admin["can_manage"], admin["bridged"]), (True, True, False))
+        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
+            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
+
+    async def test_cooldown_and_per_user_limit(self):
+        self.board()
+        post = lambda user_id, now: Explore.post_space_note(self.GUILD, user_id, "n", f"t{now}", now=now)
+        post("2", 1000)
+        with self.assertRaises(Explore.SpaceObjectError) as ctx:
+            post("2", 1010)
+        self.assertEqual(ctx.exception.code, "too_fast")
+        post("4", 1010)  # 冷卻是每個人分開算
+        post("2", 1031)
+        post("2", 1062)
+        with self.assertRaises(Explore.SpaceObjectError) as ctx:
+            post("2", 2000)
+        self.assertEqual(ctx.exception.code, "note_limit")
+        self.assertEqual(len(Explore.get_space_notes(self.GUILD)), Explore.NOTE_PER_USER + 1)
+
+    async def test_text_is_filtered_capped_and_blank_is_ignored(self):
+        self.board()
+        member = self.join("2")
+        await self.post(member, "   ")
+        await Explore.on_note_post(member, None)
+        self.assertEqual(self.emitted("note_posted"), [])
+        await self.post(member, "fuck " + "a" * 300)
+        text = Explore.get_space_notes(self.GUILD)[0]["text"]
+        self.assertTrue(text.startswith("**** a"))
+        self.assertEqual(len(text), Explore.NOTE_MAX_LENGTH)
+
+    async def test_remove_rules(self):
+        self.board()
+        author, other, admin = self.join("2"), self.join("4"), self.join(self.ADMIN)
+        first = Explore.post_space_note(self.GUILD, "2", "a", "one", now=1)["id"]
+        second = Explore.post_space_note(self.GUILD, "4", "b", "two", now=1)["id"]
+
+        await Explore.on_note_remove(other, {"id": first})
+        await Explore.on_note_remove(author, {"id": first})
+        await Explore.on_note_remove(admin, {"id": second})
+        await Explore.on_note_remove(admin, {"id": second})
+        await Explore.on_note_remove(admin, {"id": "x"})
+        self.assertEqual(self.note_errors(), ["not_owner", "not_found"])
+        self.assertEqual(Explore.get_space_notes(self.GUILD), [])
+        removed = self.emitted("note_removed")
+        self.assertEqual([call.args[1]["id"] for call in removed], [first, second])
+        self.assertEqual(removed[0].kwargs["room"], self.GUILD)
+
+    async def test_notes_are_scoped_and_the_lobby_has_none(self):
+        self.board()
+        note = Explore.post_space_note(self.GUILD, "2", "a", "one", now=1)
+        await Explore.on_note_remove(self.join(self.ADMIN, room="222"), {"id": note["id"]})
+        self.assertEqual(self.note_errors(), ["not_found"])
+        await self.post(self.join("5", room="world"), "hi")
+        self.assertEqual(self.emitted("note_posted"), [])
+        self.assertEqual(len(Explore.get_space_notes(self.GUILD)), 1)
+
+    async def test_bridge_gets_a_copy_that_is_deleted_with_the_note(self):
+        self.board()
+        partial = SimpleNamespace(delete=AsyncMock())
+        channel = SimpleNamespace(
+            send=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_partial_message=MagicMock(return_value=partial),
+        )
+        fake_bot = SimpleNamespace(get_channel=MagicMock(return_value=channel))
+        with patch.object(Explore, "bot", fake_bot), \
+                patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
+            member = self.join("2")
+            await self.post(member, "@everyone hi")
+            content = channel.send.await_args.args[0]
+            self.assertEqual(content, "\U0001F4CC **tester**: @everyone hi")
+            mentions = channel.send.await_args.kwargs["allowed_mentions"]
+            self.assertFalse(mentions.everyone)
+
+            note_id = Explore.get_space_notes(self.GUILD)[0]["id"]
+            await Explore.on_note_remove(member, {"id": note_id})
+        fake_bot.get_channel.assert_called_with(555)
+        channel.get_partial_message.assert_called_once_with(999)
+        partial.delete.assert_awaited_once()
+
+    async def test_copy_is_deleted_if_the_note_went_away_while_posting(self):
+        partial = SimpleNamespace(delete=AsyncMock())
+        channel = SimpleNamespace(
+            send=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_partial_message=MagicMock(return_value=partial),
+        )
+        with patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=channel))), \
+                patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
+            await Explore._forward_note_to_discord(self.GUILD, {"id": 12345, "name": "a", "text": "gone"})
+        partial.delete.assert_awaited_once()
+
+    async def test_space_endpoint_returns_latest_notes_and_rights(self):
+        self.board()
+        for i in range(Explore.NOTE_VISIBLE + 2):
+            Explore.post_space_note(self.GUILD, str(100 + i), "n", f"note {i}", now=i)
+        client = Explore.app.test_client()
+
+        def fetch(user_id):
+            token = Explore._issue_explore_auth_token(int(user_id), "tester", {self.GUILD})
+            with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+                return client.get(f"/api/explore/space/{self.GUILD}", headers={"Authorization": f"Bearer {token}"}).get_json()
+
+        data = fetch("2")
+        texts = [n["text"] for n in data["notes"]]
+        self.assertEqual(len(texts), Explore.NOTE_VISIBLE)
+        self.assertEqual((texts[0], texts[-1]), ("note 2", f"note {Explore.NOTE_VISIBLE + 1}"))
+        self.assertEqual(data["board"]["can_post"], True)
+        self.assertEqual(data["board"]["can_manage"], False)
+        self.assertEqual(data["board"]["max_length"], Explore.NOTE_MAX_LENGTH)

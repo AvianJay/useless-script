@@ -113,6 +113,39 @@ class _FakeBot:
     def get_guild(self, guild_id):
         return GUILDS.get(int(guild_id))
 
+    def get_channel(self, channel_id):
+        if int(channel_id) == BRIDGE_CHANNEL_ID:
+            return _bridge_channel
+        return self._real.get_channel(channel_id)
+
+
+# The Discord channel bridged to the home server's chat (off until /__test/bridge/1).
+BRIDGE_CHANNEL_ID = 9090
+bridge_log = []  # ["send", message_id, content] / ["delete", message_id]
+
+
+class _FakeBridgeMessage:
+    def __init__(self, message_id):
+        self.id = message_id
+
+    async def delete(self):
+        bridge_log.append(["delete", self.id])
+
+
+class _FakeBridgeChannel:
+    id = BRIDGE_CHANNEL_ID
+
+    async def send(self, content, **kwargs):
+        message_id = 70000 + len(bridge_log)
+        bridge_log.append(["send", message_id, content])
+        return _FakeBridgeMessage(message_id)
+
+    def get_partial_message(self, message_id):
+        return _FakeBridgeMessage(int(message_id))
+
+
+_bridge_channel = _FakeBridgeChannel()
+
 
 Explore.bot = _FakeBot(Explore.bot)
 for _guild_id, _is_public in ((GUILD_HOME, False), (GUILD_PUBLIC, True), (GUILD_PRIVATE, False)):
@@ -161,6 +194,8 @@ def _test_state():
         "objects": {str(guild_id): Explore.get_space_objects(guild_id) for guild_id in GUILDS},
         "member_decor": {str(guild_id): Explore.get_explore_server(guild_id)["member_decor"] for guild_id in GUILDS},
         "players": players,
+        "notes": {str(guild_id): Explore.get_space_notes(guild_id) for guild_id in GUILDS},
+        "bridge": bridge_log,
     })
 
 
@@ -177,6 +212,7 @@ _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
+    "note_posted", "note_removed", "note_error",
 )
 
 
@@ -205,6 +241,12 @@ def _test_peer_sit(x, y):
     return jsonify({"ok": True})
 
 
+@app.route("/__test/peer/note/<text>", methods=["POST"])
+def _test_peer_note(text):
+    _peer["client"].emit("note_post", {"text": text})
+    return jsonify({"ok": True})
+
+
 @app.route("/__test/peer/events")
 def _test_peer_events():
     return jsonify(_peer["events"])
@@ -224,6 +266,19 @@ def _test_place_object(item_id, x, y):
     """Another member's furniture in the home server."""
     placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True)
     return jsonify(placed)
+
+
+@app.route("/__test/add-note/<int:user_id>/<text>", methods=["POST"])
+def _test_add_note(user_id, text):
+    """A note another member left earlier (no cooldown, no bridge copy)."""
+    return jsonify(Explore.post_space_note(GUILD_HOME, user_id, f"member{user_id}", text))
+
+
+@app.route("/__test/bridge/<int:value>", methods=["POST"])
+def _test_bridge(value):
+    """Bridge the home server's chat to the fake Discord channel (or stop bridging)."""
+    Explore.set_server_config(GUILD_HOME, Explore.CHAT_CHANNEL_CONFIG_KEY, str(BRIDGE_CHANNEL_ID) if value else None)
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/forget-tokens", methods=["POST"])
