@@ -30,6 +30,7 @@ finally:
     globalenv.modules[:] = _modules
 
 import database  # noqa: E402
+import socketio as socketio_client  # noqa: E402
 from flask import jsonify  # noqa: E402
 from hypercorn.asyncio import serve  # noqa: E402
 from hypercorn.config import Config  # noqa: E402
@@ -138,6 +139,11 @@ def _test_state():
             "SELECT metric, dim, bucket, SUM(count) FROM explore_metrics_daily"
             " GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
         ).fetchall()
+    with Explore._presence_lock:
+        players = {
+            guild_id: {uid: {key: p.get(key) for key in ("x", "y", "direction", "seat")} for uid, p in room.items()}
+            for guild_id, room in Explore.space_players.items()
+        }
     with Explore._session_lock:
         sessions = [
             {key: sess.get(key) for key in ("user_id", "guild_id", "platform")}
@@ -154,6 +160,7 @@ def _test_state():
         "tiles": {str(guild_id): Explore.get_space_tiles(guild_id) for guild_id in GUILDS},
         "objects": {str(guild_id): Explore.get_space_objects(guild_id) for guild_id in GUILDS},
         "member_decor": {str(guild_id): Explore.get_explore_server(guild_id)["member_decor"] for guild_id in GUILDS},
+        "players": players,
     })
 
 
@@ -161,6 +168,54 @@ def _test_state():
 def _test_set_admin(value):
     """Give or take the smoke user's Manage Server permission in the home server."""
     GUILDS[GUILD_HOME].smoke_perms.manage_guild = bool(value)
+    return jsonify({"ok": True})
+
+
+# --- A second player: a Socket.IO client inside this process, in the home server's room. ---
+PEER_USER_ID = 5151
+_peer = {"client": None, "events": []}
+_PEER_EVENTS = (
+    "joined", "room_state", "user_joined", "user_moved", "user_left",
+    "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
+)
+
+
+@app.route("/__test/peer/start/<int:x>/<int:y>", methods=["POST"])
+def _test_peer_start(x, y):
+    _test_peer_stop()
+    events = []
+    client = socketio_client.Client()
+    for name in _PEER_EVENTS:
+        client.on(name, (lambda event: lambda data=None: events.append([event, data]))(name))
+    token = Explore._issue_explore_auth_token(PEER_USER_ID, "peer", {str(GUILD_HOME)})
+    client.connect(
+        f"http://127.0.0.1:{port}",
+        auth={"token": token, "platform": "desktop"},
+        transports=["polling"],
+        socketio_path="explore/socket.io",
+    )
+    client.emit("join", {"guild_id": str(GUILD_HOME), "map_id": 2, "x": x, "y": y, "direction": 8})
+    _peer.update(client=client, events=events)
+    return jsonify({"ok": True, "user_id": str(PEER_USER_ID)})
+
+
+@app.route("/__test/peer/sit/<int:x>/<int:y>", methods=["POST"])
+def _test_peer_sit(x, y):
+    _peer["client"].emit("seat_take", {"x": x, "y": y})
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/peer/events")
+def _test_peer_events():
+    return jsonify(_peer["events"])
+
+
+@app.route("/__test/peer/stop", methods=["POST"])
+def _test_peer_stop():
+    client = _peer.get("client")
+    _peer["client"] = None
+    if client is not None:
+        client.disconnect()
     return jsonify({"ok": True})
 
 
