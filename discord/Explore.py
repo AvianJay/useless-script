@@ -120,6 +120,13 @@ def init_db():
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_explore_space_notes_space ON explore_space_notes (space_key, id)"
         )
+        # 共同成長：只存每個空間的總分鐘數，不存誰貢獻了多少
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_space_growth (
+                space_key TEXT PRIMARY KEY,
+                minutes INTEGER NOT NULL DEFAULT 0
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -1335,8 +1342,9 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
         try:
             fw = int(entry.get("fw") or entry.get("w") or 1)
             fh = int(entry.get("fh") or entry.get("h") or 1)
+            unlock = int(entry.get("unlock") or 0)
         except (TypeError, ValueError):
-            continue
+            continue  # 寫錯的 unlock 寧可整件不能用，也不要變成直接解鎖
         if not item_id or not (1 <= fw <= _FURNITURE_MAX_FOOTPRINT and 1 <= fh <= _FURNITURE_MAX_FOOTPRINT):
             continue
         catalog[item_id] = {
@@ -1345,6 +1353,7 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             "fh": fh,
             "seat": bool(entry.get("seat")),
             "board": bool(entry.get("board")),
+            "unlock": max(0, unlock),  # 空間要累積幾小時才能擺；0 = 一開始就能擺
         }
     return catalog
 
@@ -1420,6 +1429,9 @@ def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_ad
         raise SpaceObjectError("out_of_bounds")
     if cells & SPACE_RESERVED_CELLS:
         raise SpaceObjectError("reserved")
+    # 管理員也一樣：解鎖靠大家一起待的時間，不靠權限
+    if item.get("unlock") and get_space_growth_minutes(guild_id) < item["unlock"] * 60:
+        raise SpaceObjectError("locked")
 
     with _space_objects_lock:
         existing = get_space_objects(guild_id)
@@ -1583,6 +1595,125 @@ def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
         # 讓遊戲告訴玩家：新留言也會貼到 Discord
         "bridged": bool(_get_chat_bridge_channel_id(str(guild_id))),
     }
+
+
+# --- 共同成長 ---
+# 大家在空間裡一起活動的時間（人×分鐘）累積起來，解鎖目錄裡 unlock > 0 的家具。
+# 資料庫只存每個空間的總分鐘數；誰最近有沒有活動只在記憶體裡判斷，不寫進資料庫。
+# 這是遊戲狀態，和 explore_metrics 的匿名每日彙總分開。分鐘數只會增加，
+# 所以已經擺好的家具不受影響；XP 與經濟系統完全不碰。
+
+GROWTH_TICK_SECONDS = 60  # 每一輪替每位有在活動的玩家加一分鐘
+# 超過這麼久沒有移動、聊天、表情、坐下、留言或佈置，就不算在「一起待著」；
+# 但坐在座位上、而且空間裡還有別人時照算（用語音聊天時常常整段時間都不按鍵）。
+GROWTH_IDLE_SECONDS = 30 * 60
+
+_growth_lock = threading.Lock()
+_growth_task_started = False
+
+
+def get_space_growth_minutes(guild_id) -> int:
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT minutes FROM explore_space_growth WHERE space_key = ?", (_space_key(guild_id),)
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def add_space_growth(increments: dict) -> dict[str, tuple[int, int]]:
+    """把每個空間這一輪的分鐘數加上去，回傳 {guild_id: (加之前, 加之後)}。"""
+    results: dict[str, tuple[int, int]] = {}
+    with _growth_lock:
+        with db.get_connection() as conn:
+            for guild_id, minutes in increments.items():
+                minutes = int(minutes)
+                if minutes <= 0:
+                    continue
+                key = _space_key(guild_id)
+                row = conn.execute("SELECT minutes FROM explore_space_growth WHERE space_key = ?", (key,)).fetchone()
+                before = int(row[0]) if row else 0
+                conn.execute(
+                    "INSERT OR REPLACE INTO explore_space_growth (space_key, minutes) VALUES (?, ?)",
+                    (key, before + minutes),
+                )
+                results[str(guild_id)] = (before, before + minutes)
+            conn.commit()
+    return results
+
+
+def _growth_unlocks_between(before: int, after: int) -> list[str]:
+    """分鐘數從 before 變成 after 時，剛好跨過門檻而解鎖的家具。"""
+    return [
+        item["id"]
+        for item in _get_furniture_catalog().values()
+        if item.get("unlock") and before < item["unlock"] * 60 <= after
+    ]
+
+
+def _build_space_growth_payload(guild_id) -> dict:
+    # 門檻寫在遊戲端的目錄裡（unlock），這裡只給目前的總量
+    return {"minutes": get_space_growth_minutes(guild_id)}
+
+
+def _mark_space_active(guild_id, user_id, now: float | None = None) -> None:
+    """玩家在空間裡做了事：記下時間，用來判斷有沒有閒置。"""
+    if not guild_id or not user_id:
+        return
+    with _presence_lock:
+        player = (space_players.get(str(guild_id)) or {}).get(str(user_id))
+        if player is not None:
+            player["active_at"] = time.time() if now is None else now
+
+
+def _active_space_counts(now: float) -> dict[str, int]:
+    """每個空間這一輪有幾個人算在「一起待著」。大廳（world）不算。"""
+    counts: dict[str, int] = {}
+    with _presence_lock:
+        for guild_id, players in space_players.items():
+            if not str(guild_id).isdigit():
+                continue
+            together = len(players) >= 2
+            count = sum(
+                1
+                for player in players.values()
+                if now - float(player.get("active_at") or 0) <= GROWTH_IDLE_SECONDS
+                or (together and player.get("seat"))
+            )
+            if count:
+                counts[str(guild_id)] = count
+    return counts
+
+
+async def _growth_tick(now: float | None = None) -> None:
+    """一輪計時：加上分鐘數，並告訴房間裡的人目前的總量與剛解鎖的家具。"""
+    counts = _active_space_counts(time.time() if now is None else now)
+    if not counts:
+        return
+    results = await asyncio.to_thread(add_space_growth, counts)
+    for guild_id, (before, after) in results.items():
+        await sio.emit(
+            "space_growth",
+            {"guild_id": guild_id, "minutes": after, "unlocked": _growth_unlocks_between(before, after)},
+            room=guild_id,
+        )
+
+
+async def _growth_loop() -> None:
+    while True:
+        await sio.sleep(GROWTH_TICK_SECONDS)
+        try:
+            await _growth_tick()
+        except Exception as exc:
+            log(f"Explore growth tick failed: {exc}", level=logging.WARNING, module_name="Explore")
+
+
+def _ensure_growth_task() -> None:
+    """第一位玩家連上來時才開始計時；那時伺服器的事件迴圈一定在跑。"""
+    global _growth_task_started
+    if _growth_task_started:
+        return
+    _growth_task_started = True
+    sio.start_background_task(_growth_loop)
 
 
 def get_available_skins(user_id: int | None = None) -> list[dict]:
@@ -2022,13 +2153,14 @@ def explore_get_space_data(guild_id: str):
 
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
     if gid == 'world':
-        return jsonify({'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None})
+        return jsonify({'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None})
     return jsonify({
         'tiles': tiles,
         'objects': get_space_objects(gid),
         'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
         'notes': get_space_notes(gid),
         'board': _build_space_board_payload(gid, g.explore_user["user_id"], guild_ids),
+        'growth': _build_space_growth_payload(gid),
     })
 
 
@@ -2555,6 +2687,7 @@ async def connect(sid, environ, auth):
         asyncio.get_running_loop().run_in_executor(None, _metrics_session_start, int(entry["user_id"]), platform)
     except Exception:
         pass
+    _ensure_growth_task()
     log(f"User {entry.get('username','Unknown')} ({entry['user_id']}) connected (sid={sid})", module_name="Explore")
 
 
@@ -2657,6 +2790,7 @@ async def on_join(sid, data=None):
             "moveSpeed": move_speed if move_speed is not None else previous_state.get("moveSpeed"),
             "moveFrequency": move_frequency if move_frequency is not None else previous_state.get("moveFrequency"),
             "seat": None,  # 重新加入房間一律是站著的
+            "active_at": time.time(),  # 共同成長用來判斷閒置；只在記憶體
         }
         snapshot_players = [dict(p) for p in players.values()]
         # Copy under the lock: a concurrent disconnect may delete players[uid] during the awaits below.
@@ -2765,6 +2899,7 @@ async def on_move(sid, data=None):
         seat = existing.get("seat")
         if seat and (seat["x"], seat["y"]) != (ix, iy):
             existing["seat"] = None  # 走開就不算坐著了
+        existing["active_at"] = time.time()
         players[sess["user_id"]] = existing
 
     out = {"guild_id": guild_id, "user_id": sess["user_id"], "map_id": map_id, "x": ix, "y": iy, "moveSpeed": moveSpeed, "moveFrequency": moveFrequency}
@@ -2858,6 +2993,7 @@ async def on_object_place(sid, data=None):
     except SpaceObjectError as exc:
         await _emit_decor_error(sid, guild_id, exc.code)
         return
+    _mark_space_active(guild_id, sess["user_id"])
     await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
 
 
@@ -2880,6 +3016,7 @@ async def on_object_remove(sid, data=None):
     except SpaceObjectError as exc:
         await _emit_decor_error(sid, guild_id, exc.code)
         return
+    _mark_space_active(guild_id, sess["user_id"])
     await sio.emit("object_removed", {"guild_id": guild_id, "id": object_id}, room=guild_id)
     await _release_seats(guild_id, removed)
 
@@ -2944,7 +3081,7 @@ async def on_seat_take(sid, data=None):
         elif any(p.get("seat") == {"x": ix, "y": iy} for other, p in players.items() if other != uid):
             code = "occupied"
         else:
-            me.update({"seat": {"x": ix, "y": iy}, "x": ix, "y": iy, "direction": SEAT_DIRECTION})
+            me.update({"seat": {"x": ix, "y": iy}, "x": ix, "y": iy, "direction": SEAT_DIRECTION, "active_at": time.time()})
     if code:
         await _emit_seat_error(sid, guild_id, code)
         return
@@ -3064,6 +3201,7 @@ async def on_note_post(sid, data=None):
     except SpaceObjectError as exc:
         await _emit_note_error(sid, guild_id, exc.code)
         return
+    _mark_space_active(guild_id, uid)
     await sio.emit("note_posted", {"guild_id": guild_id, "note": note}, room=guild_id)
     await _forward_note_to_discord(guild_id, note)
 
@@ -3162,6 +3300,7 @@ async def on_emote(sid, data=None):
             return
         per_user["emote_rate"] = now
 
+    _mark_space_active(guild_id, uid, now)
     add_user_xp(int(uid), EMOTE_XP_AMOUNT, source="emote", cooldown=EMOTE_XP_COOLDOWN_SECONDS)
 
     await sio.emit(
@@ -3203,6 +3342,7 @@ async def on_chat_send(sid, data=None):
             return
         _chat_last_sent[uid] = now
 
+    _mark_space_active(guild_id, uid, now)
     filtered_text, was_filtered = filter_chat_text(text, guild_id)
 
     _xp, level, leveled_up = add_user_xp(int(uid), CHAT_XP_AMOUNT, source="chat", cooldown=CHAT_XP_COOLDOWN_SECONDS)
