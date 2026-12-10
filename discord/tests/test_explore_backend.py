@@ -657,15 +657,16 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1})
-        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2})
+        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True})
+        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True})
+        self.assertFalse(catalog["bookshelf"]["seat"])
 
     def test_bad_catalog_files_load_as_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "catalog.json"
             self.assertEqual(Explore._load_furniture_catalog(str(path)), {})
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
-            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1}})
+            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False}})
 
 
 class MetricsTests(ExploreBackendTestCase):
@@ -780,3 +781,133 @@ class MetricsTests(ExploreBackendTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeatTests(ExploreBackendTestCase):
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "sofa": {"id": "sofa", "fw": 2, "fh": 1, "seat": True},
+        "bed": {"id": "bed", "fw": 1, "fh": 2, "seat": True},
+        "table": {"id": "table", "fw": 1, "fh": 1, "seat": False},
+    }
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enter(self, user_id, x, y):
+        """A player standing at (x, y) in the room, as on_join and on_move would leave them."""
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD]
+        Explore.space_players.setdefault(self.GUILD, {})[user_id] = {
+            "user_id": user_id, "x": x, "y": y, "direction": 2, "seat": None,
+        }
+        return sid
+
+    def place(self, item_id, x, y):
+        return Explore.place_space_object(self.GUILD, self.ADMIN, item_id, x, y, is_admin=True)
+
+    def seat_of(self, user_id):
+        return Explore.space_players[self.GUILD][user_id]["seat"]
+
+    def seat_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("seat_error")]
+
+    async def take(self, sid, x, y):
+        await Explore.on_seat_take(sid, {"x": x, "y": y})
+
+    async def test_sitting_down_is_announced_to_the_whole_room(self):
+        self.place("sofa", 3, 4)
+        sid = self.enter("2", 4, 5)
+        await self.take(sid, 4, 4)
+
+        me = Explore.space_players[self.GUILD]["2"]
+        self.assertEqual((me["seat"], me["x"], me["y"]), ({"x": 4, "y": 4}, 4, 4))
+        seated = self.emitted("user_seated")
+        self.assertEqual(len(seated), 1)
+        self.assertEqual(seated[0].args[1], {"guild_id": self.GUILD, "user_id": "2", "x": 4, "y": 4, "direction": 2})
+        self.assertEqual(seated[0].kwargs["room"], self.GUILD)
+        self.assertNotIn("skip_sid", seated[0].kwargs)  # 自己也要收到，才知道有沒有搶到位子
+
+    async def test_only_the_bottom_row_of_seat_furniture_can_be_sat_on(self):
+        self.place("table", 3, 4)
+        self.place("bed", 6, 3)  # 佔 (6,3) 與 (6,4)，能坐的是 (6,4)
+        sid = self.enter("2", 5, 4)
+        for x, y in ((3, 4), (6, 3), (5, 5)):
+            await self.take(sid, x, y)
+        self.assertEqual(self.seat_errors(), ["not_a_seat"] * 3)
+        await self.take(sid, 6, 4)
+        self.assertEqual(self.seat_of("2"), {"x": 6, "y": 4})
+
+    async def test_one_person_per_seat_and_only_from_nearby(self):
+        self.place("sofa", 3, 4)
+        first, second, far = self.enter("2", 3, 5), self.enter("3", 4, 5), self.enter("4", 10, 10)
+        await self.take(first, 3, 4)
+        await self.take(second, 3, 4)
+        await self.take(far, 4, 4)
+        await self.take(second, 4, 4)
+        self.assertEqual(self.seat_errors(), ["occupied", "too_far"])
+        self.assertEqual((self.seat_of("2"), self.seat_of("3"), self.seat_of("4")), ({"x": 3, "y": 4}, {"x": 4, "y": 4}, None))
+
+    async def test_walking_away_frees_the_seat(self):
+        self.place("sofa", 3, 4)
+        sid = self.enter("2", 3, 5)
+        await self.take(sid, 3, 4)
+        await Explore.on_move(sid, {"map_id": 2, "x": 3, "y": 4, "direction": 2})
+        self.assertEqual(self.seat_of("2"), {"x": 3, "y": 4})
+        await Explore.on_move(sid, {"map_id": 2, "x": 3, "y": 5, "direction": 2})
+        self.assertIsNone(self.seat_of("2"))
+        await self.take(self.enter("3", 4, 5), 3, 4)
+        self.assertEqual(self.seat_errors(), [])
+
+    async def test_standing_up_is_announced_to_the_others(self):
+        self.place("sofa", 3, 4)
+        sid = self.enter("2", 3, 5)
+        await self.take(sid, 3, 4)
+        await Explore.on_seat_leave(sid, {"x": 2, "y": 4, "direction": 4})
+        await Explore.on_seat_leave(sid, {"x": 2, "y": 4, "direction": 4})  # 已經站著：忽略
+
+        me = Explore.space_players[self.GUILD]["2"]
+        self.assertEqual((me["seat"], me["x"], me["y"], me["direction"]), (None, 2, 4, 4))
+        stood = self.emitted("user_stood")
+        self.assertEqual(len(stood), 1)
+        self.assertEqual(stood[0].args[1], {"guild_id": self.GUILD, "user_id": "2", "x": 2, "y": 4, "direction": 4})
+        self.assertEqual(stood[0].kwargs["skip_sid"], sid)
+
+    async def test_picking_up_furniture_stands_its_sitters_up(self):
+        sofa = self.place("sofa", 3, 4)
+        first, second = self.enter("2", 3, 5), self.enter("3", 4, 5)
+        await self.take(first, 3, 4)
+        await self.take(second, 4, 4)
+        await Explore.on_object_remove(self.enter(self.ADMIN, 1, 1), {"id": sofa["id"]})
+
+        self.assertEqual((self.seat_of("2"), self.seat_of("3")), (None, None))
+        stood = self.emitted("user_stood")
+        self.assertEqual(sorted(call.args[1]["user_id"] for call in stood), ["2", "3"])
+        self.assertEqual({(call.args[1]["x"], call.args[1]["y"]) for call in stood}, {(3, 4), (4, 4)})
+
+    async def test_rejoining_the_room_resets_the_seat(self):
+        self.place("sofa", 3, 4)
+        sid = self.enter("2", 3, 5)
+        await self.take(sid, 3, 4)
+        server = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
+        with patch.object(Explore, "get_explore_server", return_value=server), \
+                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value={self.GUILD}):
+            await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2, "x": 3, "y": 4})
+        self.assertIsNone(self.seat_of("2"))
+        snapshot = self.emitted("room_state")[0].args[1]["players"]
+        self.assertTrue(all("seat" in player for player in snapshot))
+
+    async def test_no_seats_in_the_lobby(self):
+        sid = self.add_session(sid="sid-w", user_id="2", room="world")
+        await self.take(sid, 3, 4)
+        self.assertEqual(self.emitted("user_seated"), [])
+        self.assertEqual(self.emitted("seat_error"), [])
