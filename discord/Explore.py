@@ -1322,7 +1322,7 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             continue
         if not item_id or not (1 <= fw <= _FURNITURE_MAX_FOOTPRINT and 1 <= fh <= _FURNITURE_MAX_FOOTPRINT):
             continue
-        catalog[item_id] = {"id": item_id, "fw": fw, "fh": fh}
+        catalog[item_id] = {"id": item_id, "fw": fw, "fh": fh, "seat": bool(entry.get("seat"))}
     return catalog
 
 
@@ -1352,6 +1352,22 @@ def _space_key(guild_id) -> str:
 
 def _object_cells(item: dict, x: int, y: int) -> set[tuple[int, int]]:
     return {(x + dx, y + dy) for dx in range(item["fw"]) for dy in range(item["fh"])}
+
+
+def _seat_cells(item: dict, x: int, y: int) -> set[tuple[int, int]]:
+    """可以坐的格子：有 seat 的家具，佔地的最下排每一格都能坐一個人。"""
+    if not item.get("seat"):
+        return set()
+    bottom = y + item["fh"] - 1
+    return {(x + dx, bottom) for dx in range(item["fw"])}
+
+
+def find_space_seat(guild_id, x: int, y: int) -> dict | None:
+    catalog = _get_furniture_catalog()
+    for obj in get_space_objects(guild_id):
+        if (x, y) in _seat_cells(catalog[obj["item_id"]], obj["x"], obj["y"]):
+            return obj
+    return None
 
 
 def get_space_objects(guild_id) -> list[dict]:
@@ -1401,12 +1417,12 @@ def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_ad
     return {"id": object_id, "item_id": item["id"], "x": x, "y": y, "variant": 0, "placed_by": str(user_id)}
 
 
-def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) -> None:
-    """管理員可以移除任何物件，其他人只能移除自己放的。"""
+def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) -> dict:
+    """管理員可以移除任何物件，其他人只能移除自己放的。回傳被移除的物件。"""
     with _space_objects_lock:
         with db.get_connection() as conn:
             row = conn.execute(
-                "SELECT placed_by FROM explore_space_objects WHERE id = ? AND space_key = ?",
+                "SELECT placed_by, item_id, x, y FROM explore_space_objects WHERE id = ? AND space_key = ?",
                 (int(object_id), _space_key(guild_id)),
             ).fetchone()
             if not row:
@@ -1415,6 +1431,7 @@ def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) ->
                 raise SpaceObjectError("not_owner")
             conn.execute("DELETE FROM explore_space_objects WHERE id = ?", (int(object_id),))
             conn.commit()
+    return {"id": int(object_id), "item_id": row[1], "x": int(row[2]), "y": int(row[3]), "placed_by": str(row[0])}
 
 
 def _space_decor_access(guild_id, user_id, guild_ids, server: dict) -> tuple[bool, bool]:
@@ -2506,6 +2523,7 @@ async def on_join(sid, data=None):
             "direction": direction if direction is not None else previous_state.get("direction", 2),
             "moveSpeed": move_speed if move_speed is not None else previous_state.get("moveSpeed"),
             "moveFrequency": move_frequency if move_frequency is not None else previous_state.get("moveFrequency"),
+            "seat": None,  # 重新加入房間一律是站著的
         }
         snapshot_players = [dict(p) for p in players.values()]
         # Copy under the lock: a concurrent disconnect may delete players[uid] during the awaits below.
@@ -2611,6 +2629,9 @@ async def on_move(sid, data=None):
             existing["moveSpeed"] = moveSpeed
         if moveFrequency is not None:
             existing["moveFrequency"] = moveFrequency
+        seat = existing.get("seat")
+        if seat and (seat["x"], seat["y"]) != (ix, iy):
+            existing["seat"] = None  # 走開就不算坐著了
         players[sess["user_id"]] = existing
 
     out = {"guild_id": guild_id, "user_id": sess["user_id"], "map_id": map_id, "x": ix, "y": iy, "moveSpeed": moveSpeed, "moveFrequency": moveFrequency}
@@ -2722,11 +2743,118 @@ async def on_object_remove(sid, data=None):
     # 自己放的東西即使之後被關掉成員佈置，也還是可以收回
     is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
     try:
-        await asyncio.to_thread(remove_space_object, guild_id, sess["user_id"], object_id, is_admin=is_admin)
+        removed = await asyncio.to_thread(remove_space_object, guild_id, sess["user_id"], object_id, is_admin=is_admin)
     except SpaceObjectError as exc:
         await _emit_decor_error(sid, guild_id, exc.code)
         return
     await sio.emit("object_removed", {"guild_id": guild_id, "id": object_id}, room=guild_id)
+    await _release_seats(guild_id, removed)
+
+
+async def _release_seats(guild_id: str, obj: dict) -> None:
+    """家具被收走時，坐在上面的人改成站在原地。"""
+    item = _get_furniture_catalog().get(obj["item_id"])
+    cells = _seat_cells(item, obj["x"], obj["y"]) if item else set()
+    if not cells:
+        return
+    stood = []
+    with _presence_lock:
+        for uid, player in (space_players.get(guild_id) or {}).items():
+            seat = player.get("seat")
+            if seat and (seat["x"], seat["y"]) in cells:
+                player["seat"] = None
+                stood.append({
+                    "guild_id": guild_id,
+                    "user_id": uid,
+                    "x": player.get("x"),
+                    "y": player.get("y"),
+                    "direction": player.get("direction", 2),
+                })
+    for payload in stood:
+        await sio.emit("user_stood", payload, room=guild_id)
+
+
+# 坐下時要站在座位旁邊；多留一格給位置同步的延遲
+SEAT_REACH = 2
+SEAT_DIRECTION = 2  # 坐下後面向下方
+
+
+async def _emit_seat_error(sid, guild_id: str, code: str) -> None:
+    await sio.emit("seat_error", {"guild_id": guild_id, "code": code}, to=sid)
+
+
+@sio.on("seat_take")
+async def on_seat_take(sid, data=None):
+    """坐上家具。誰坐在哪裡由伺服器決定，同一格只能坐一個人；訪客也可以坐。"""
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    payload = data if isinstance(data, dict) else {}
+    try:
+        ix, iy = int(payload.get("x")), int(payload.get("y"))
+    except (TypeError, ValueError):
+        return
+    if not await asyncio.to_thread(find_space_seat, guild_id, ix, iy):
+        await _emit_seat_error(sid, guild_id, "not_a_seat")
+        return
+
+    uid = sess["user_id"]
+    code = None
+    with _presence_lock:
+        players = space_players.get(guild_id) or {}
+        me = players.get(uid)
+        if me is None:
+            code = "not_in_room"
+        elif abs(int(me.get("x") or 0) - ix) + abs(int(me.get("y") or 0) - iy) > SEAT_REACH:
+            code = "too_far"
+        elif any(p.get("seat") == {"x": ix, "y": iy} for other, p in players.items() if other != uid):
+            code = "occupied"
+        else:
+            me.update({"seat": {"x": ix, "y": iy}, "x": ix, "y": iy, "direction": SEAT_DIRECTION})
+    if code:
+        await _emit_seat_error(sid, guild_id, code)
+        return
+    # 也送給自己：用戶端等伺服器確認才坐下，兩個人搶同一個位子時不會兩邊都以為自己坐到了
+    await sio.emit(
+        "user_seated",
+        {"guild_id": guild_id, "user_id": uid, "x": ix, "y": iy, "direction": SEAT_DIRECTION},
+        room=guild_id,
+    )
+
+
+@sio.on("seat_leave")
+async def on_seat_leave(sid, data=None):
+    """起身，站到用戶端選好的旁邊格子。"""
+    sess = _get_socket_session(sid)
+    if not sess:
+        return
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return
+    payload = data if isinstance(data, dict) else {}
+    try:
+        ix, iy = int(payload.get("x")), int(payload.get("y"))
+    except (TypeError, ValueError):
+        return
+    if not (-MOVE_COORD_LIMIT <= ix <= MOVE_COORD_LIMIT and -MOVE_COORD_LIMIT <= iy <= MOVE_COORD_LIMIT):
+        return
+    direction = _parse_optional_int(payload.get("direction"))
+    uid = sess["user_id"]
+    with _presence_lock:
+        me = (space_players.get(guild_id) or {}).get(uid)
+        if not me or not me.get("seat"):
+            return
+        me.update({"seat": None, "x": ix, "y": iy})
+        if direction is not None:
+            me["direction"] = direction
+        out_direction = me.get("direction", SEAT_DIRECTION)
+    await sio.emit(
+        "user_stood",
+        {"guild_id": guild_id, "user_id": uid, "x": ix, "y": iy, "direction": out_direction},
+        room=guild_id,
+        skip_sid=sid,
+    )
 
 
 @sio.on("decor_settings")
