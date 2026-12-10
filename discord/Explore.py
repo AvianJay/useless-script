@@ -419,9 +419,22 @@ def _parse_token_from_query(environ: dict) -> str | None:
     return t or None
 
 
+def _auth_token_valid(token: str | None, now: float | None = None) -> bool:
+    if not token:
+        return False
+    now = time.time() if now is None else now
+    with _auth_lock:
+        entry = auth_tokens.get(token)
+        return bool(entry and entry.get("expires_at", 0) > now)
+
+
 def _get_socket_session(sid: str) -> dict | None:
+    """連線的 session；登入 token 過期或被移除後就不算數（連上之後 token 一樣會到期）。"""
     with _session_lock:
-        return socket_sessions.get(sid)
+        sess = socket_sessions.get(sid)
+    if sess is None or not _auth_token_valid(sess.get("auth_token")):
+        return None
+    return sess
 
 
 def _socket_room(sess: dict | None) -> str | None:
@@ -492,10 +505,18 @@ def _save_explore_server_config(guild_id: int, guild_config: dict) -> dict:
     return normalized
 
 
+# 會影響誰能待在空間裡的設定；改了就要重新檢查已經在空間裡的連線
+EXPLORE_ACCESS_KEYS = ("enabled", "is_public", "require_join")
+
+
 def _update_explore_server_config(guild_id: int, **changes) -> dict:
     guild_config = get_explore_server(guild_id)
+    before = {key: guild_config.get(key) for key in EXPLORE_ACCESS_KEYS}
     guild_config.update(changes)
-    return _save_explore_server_config(guild_id, guild_config)
+    saved = _save_explore_server_config(guild_id, guild_config)
+    if any(saved.get(key) != before[key] for key in EXPLORE_ACCESS_KEYS):
+        _schedule_access_check(guild_id)
+    return saved
 
 
 def _normalize_discord_invite_url(value: str | None) -> str | None:
@@ -690,24 +711,186 @@ def _get_request_explore_guild_ids(refresh: bool = False) -> set[str]:
     return guild_ids
 
 
-def _refresh_socket_session_guild_ids(sid: str) -> set[str]:
+def _refresh_socket_membership(sid: str) -> tuple[set[str], bool]:
+    """
+    重新向 Discord 查玩家加入的伺服器。回傳 (伺服器 id, 有沒有真的查到)。
+    查詢失敗（或沒有 Discord token 可查）時回傳舊清單和 False：舊清單可能已經過時，
+    受限的空間不能只靠它放行（見 on_join）。
+    """
     with _session_lock:
         sess = socket_sessions.get(sid)
         if not sess:
-            return set()
+            return set(), False
         auth_token = sess.get("auth_token")
         existing = {str(x) for x in (sess.get("guild_ids") or [])}
 
-    refreshed = _refresh_explore_auth_guild_ids(auth_token)
-    if refreshed is None:
-        return existing
+    with _auth_lock:
+        entry = auth_tokens.get(auth_token) if auth_token else None
+        discord_token = entry.get("discord_token") if entry else None
+    if not discord_token:
+        return existing, False
+    ok, guild_ids = _fetch_discord_user_guild_ids_result(str(discord_token))
+    if not ok:
+        return existing, False
 
-    refreshed_list = sorted(str(x) for x in refreshed)
+    refreshed_list = sorted(str(x) for x in guild_ids)
+    with _auth_lock:
+        current_entry = auth_tokens.get(auth_token)
+        if current_entry:
+            current_entry["guild_ids"] = set(refreshed_list)
     with _session_lock:
         sess = socket_sessions.get(sid)
         if sess is not None:
             sess["guild_ids"] = refreshed_list
-    return set(refreshed_list)
+    return set(refreshed_list), True
+
+
+def _refresh_socket_session_guild_ids(sid: str) -> set[str]:
+    return _refresh_socket_membership(sid)[0]
+
+
+MEMBER_LOOKUP_TIMEOUT_SECONDS = 5.0
+
+
+async def _lookup_guild_member(guild_id: int | str, user_id: int | str):
+    """
+    由 bot 查玩家是不是這個伺服器的成員。回傳 (是不是成員, member)；查不出結果（逾時、API 錯誤、
+    bot 不在伺服器裡）時第一個值是 None。bot 開機時不載入全部成員（chunk_guilds_at_startup=False），
+    所以快取裡沒有時用 query_members 向 gateway 查，查到的成員會放進快取，之後算頻道權限也用得到。
+    """
+    try:
+        guild = bot.get_guild(int(guild_id))
+        member_id = int(user_id)
+    except (TypeError, ValueError):
+        return None, None
+    if guild is None:
+        return None, None
+    member = guild.get_member(member_id)
+    if member is not None:
+        return True, member
+    try:
+        found = await asyncio.wait_for(
+            guild.query_members(user_ids=[member_id], cache=True), MEMBER_LOOKUP_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        log(f"Explore member lookup failed for guild {guild_id}: {exc}", level=logging.WARNING, module_name="Explore")
+        return None, None
+    member = next((m for m in found or [] if getattr(m, "id", None) == member_id), None)
+    return member is not None, member
+
+
+def _forget_guild_membership(guild_id: int | str, user_id: int | str) -> None:
+    """玩家離開伺服器：從他的登入資料與每條連線的伺服器清單裡拿掉這個伺服器。"""
+    gid, uid = str(guild_id), str(user_id)
+    with _auth_lock:
+        for entry in auth_tokens.values():
+            if str(entry.get("user_id")) == uid:
+                entry["guild_ids"] = {str(x) for x in (entry.get("guild_ids") or set()) if str(x) != gid}
+    with _session_lock:
+        for sess in socket_sessions.values():
+            if str(sess.get("user_id")) == uid:
+                sess["guild_ids"] = [str(x) for x in (sess.get("guild_ids") or []) if str(x) != gid]
+
+
+# --- 撤銷已經在空間裡的連線 ---
+# 權限在 join 時檢查；之後設定改了、玩家離開伺服器、登入 token 到期，都要把已經在裡面的連線請出去，
+# 不然他們會繼續收到房間的廣播與橋接聊天。三個時機：設定變更（_update_explore_server_config）、
+# 成員離開（on_raw_member_remove）、每分鐘的背景迴圈（_growth_loop，順便處理 token 到期）。
+
+def _socket_access_problem(sess: dict, servers: dict | None = None) -> dict | None:
+    """這條連線還能不能待在它的房間；不行時回傳要送給玩家的 error（和 on_join 拒絕時一樣）。"""
+    if not _auth_token_valid(sess.get("auth_token")):
+        return {"message": "Session expired"}
+    gid = _socket_room(sess)
+    if not gid or gid == "world":
+        return None
+    servers = {} if servers is None else servers
+    if gid not in servers:
+        try:
+            servers[gid] = get_explore_server(int(gid))
+        except Exception:
+            servers[gid] = None
+    server = servers[gid]
+    if not server or not server.get("enabled"):
+        return {"message": "Server not enabled", "guild_id": gid}
+    if gid in {str(x) for x in (sess.get("guild_ids") or [])}:
+        return None
+    if server.get("require_join"):
+        return {"message": "Membership required", "guild_id": gid, "invite_link": server.get("invite_link")}
+    if not server.get("is_public"):
+        return {"message": "Forbidden", "guild_id": gid}
+    return None
+
+
+async def _evict_from_space(sid: str, guild_id: str, error: dict) -> bool:
+    """把連線請出房間（玩家端收到 error 會回到大廳）。連線已經換到別的房間時不動。"""
+    with _session_lock:
+        sess = socket_sessions.get(sid)
+        if not sess or str(sess.get("guild_id") or "") != str(guild_id):
+            return False
+        sess["guild_id"] = None
+        uid = str(sess.get("user_id"))
+        in_music_room = str(sess.get("music_guild_id") or "") == str(guild_id)
+    await sio.leave_room(sid, guild_id)
+    if in_music_room:
+        await _set_socket_music_room(sid, None)
+    removed = _remove_user_from_space(guild_id, uid)
+    await sio.emit("error", error, to=sid)
+    if removed:
+        await sio.emit("user_left", {"guild_id": guild_id, "user_id": uid}, room=guild_id, skip_sid=sid)
+    return True
+
+
+async def _revalidate_space_sockets(guild_id: str | None = None) -> None:
+    """重新檢查連線（guild_id=None 是全部）：不能再待的請出房間，token 過期的斷線。"""
+    with _session_lock:
+        targets = [
+            (sid, dict(sess))
+            for sid, sess in socket_sessions.items()
+            if guild_id is None or str(sess.get("guild_id") or "") == str(guild_id)
+        ]
+    if not targets:
+        return
+
+    def judge():
+        servers = {}
+        return [(sid, sess, _socket_access_problem(sess, servers)) for sid, sess in targets]
+
+    for sid, sess, error in await asyncio.to_thread(judge):
+        if not error:
+            continue
+        if error["message"] == "Session expired":
+            await sio.emit("error", error, to=sid)
+            await sio.disconnect(sid)  # disconnect 事件會把玩家移出空間
+        else:
+            await _evict_from_space(sid, _socket_room(sess), error)
+
+
+_access_check_tasks: set = set()
+
+
+def _schedule_access_check(guild_id) -> None:
+    """設定改了：盡快重新檢查這個空間裡的連線。從事件迴圈或其他執行緒呼叫都可以；排不進去時由每分鐘的檢查補上。"""
+    coro = _revalidate_space_sockets(str(guild_id))
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            task = loop.create_task(coro)
+            _access_check_tasks.add(task)
+            task.add_done_callback(_access_check_tasks.discard)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, bot.loop)
+    except Exception as exc:
+        coro.close()
+        log(f"Explore access check not scheduled for guild {guild_id}: {exc}", level=logging.WARNING, module_name="Explore")
+
+
+async def _on_member_left(guild_id: int | str, user_id: int | str) -> None:
+    _forget_guild_membership(guild_id, user_id)
+    await _revalidate_space_sockets(str(guild_id))
 
 
 def _build_explore_server_payload(guild: discord.Guild, server: dict, viewer_guild_ids: set[str], viewer_user_id: int | str | None = None) -> dict:
@@ -1729,12 +1912,17 @@ async def _growth_tick(now: float | None = None) -> None:
 
 
 async def _growth_loop() -> None:
+    """每分鐘一次：共同成長計時，順便重新檢查所有連線（token 到期、漏掉的權限變更）。"""
     while True:
         await sio.sleep(GROWTH_TICK_SECONDS)
         try:
             await _growth_tick()
         except Exception as exc:
             log(f"Explore growth tick failed: {exc}", level=logging.WARNING, module_name="Explore")
+        try:
+            await _revalidate_space_sockets()
+        except Exception as exc:
+            log(f"Explore access check failed: {exc}", level=logging.WARNING, module_name="Explore")
 
 
 def _ensure_growth_task() -> None:
@@ -2777,10 +2965,21 @@ async def on_join(sid, data=None):
 
         # Refreshing membership calls the Discord API with a blocking HTTP client; run it in a
         # worker thread so one slow request cannot freeze the bot's event loop.
-        allowed = await asyncio.to_thread(_refresh_socket_session_guild_ids, sid)
+        allowed, verified = await asyncio.to_thread(_refresh_socket_membership, sid)
         sess = _get_socket_session(sid)
         if not sess:
             return  # disconnected while the membership check was in flight
+        if not verified and (server.get("require_join") or not server.get("is_public")):
+            # 查不到最新的伺服器清單時，舊清單可能已經過時（例如已經退出伺服器）。
+            # 受限的空間改由 bot 查成員；還是查不出來就不放行。
+            is_member, _member = await _lookup_guild_member(guild_id, sess["user_id"])
+            sess = _get_socket_session(sid)
+            if not sess:
+                return
+            if is_member is None:
+                await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
+                return
+            allowed = (allowed | {guild_id}) if is_member else (allowed - {guild_id})
         if str(guild_id) not in allowed and server.get("require_join"):
             await sio.emit(
                 "error",
@@ -3554,6 +3753,11 @@ async def explore_command(interaction: discord.Interaction):
 class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-settings", i18n_key="cmd.explore.explore_settings.root.name")):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    @commands.Cog.listener()
+    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent):
+        """離開或被踢出伺服器：立刻收回這個伺服器空間的存取（raw 事件不管成員在不在快取都會觸發）。"""
+        await _on_member_left(payload.guild_id, payload.user.id)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):

@@ -88,6 +88,7 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             (Explore.sio, "emit", self.emit),
             (Explore.sio, "enter_room", AsyncMock()),
             (Explore.sio, "leave_room", AsyncMock()),
+            (Explore.sio, "disconnect", AsyncMock()),
             # 共同成長的計時迴圈要在真的伺服器裡才跑；測試直接呼叫 _growth_tick
             (Explore, "_ensure_growth_task", lambda: None),
         ):
@@ -95,13 +96,15 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def add_session(self, sid="sid-1", user_id="42", room=None):
+    def add_session(self, sid="sid-1", user_id="42", room=None, token="tok"):
+        # 連線的登入 token 要有效：token 過期或不存在時，所有事件都當作未登入
+        Explore.auth_tokens.setdefault(token, {"user_id": int(user_id), "guild_ids": set(), "expires_at": time.time() + 3600})
         Explore.socket_sessions[sid] = {
             "user_id": user_id,
             "username": "tester",
             "guild_id": room,
             "music_guild_id": None,
-            "auth_token": "tok",
+            "auth_token": token,
             "guild_ids": [],
             "platform": "desktop",
             "connected_at": 1.0,
@@ -196,10 +199,10 @@ class JoinTests(ExploreBackendTestCase):
 
         def fake_refresh(_sid):
             seen["thread"] = threading.get_ident()
-            return {"111"}
+            return {"111"}, True
 
         with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+                patch.object(Explore, "_refresh_socket_membership", fake_refresh):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2, "x": 5, "y": 6})
 
         self.assertIn("thread", seen)
@@ -214,10 +217,10 @@ class JoinTests(ExploreBackendTestCase):
 
         def fake_refresh(_sid):
             Explore.socket_sessions.pop(sid, None)
-            return {"111"}
+            return {"111"}, True
 
         with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+                patch.object(Explore, "_refresh_socket_membership", fake_refresh):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
 
         self.assertEqual(Explore.space_players, {})
@@ -227,7 +230,7 @@ class JoinTests(ExploreBackendTestCase):
         sid = self.add_session(room=None)
         server = dict(self.SERVER, is_public=False)
         with patch.object(Explore, "get_explore_server", return_value=server), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value=set()):
+                patch.object(Explore, "_refresh_socket_membership", return_value=(set(), True)):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
 
         self.assertIsNone(Explore.socket_sessions[sid]["guild_id"])
@@ -921,7 +924,7 @@ class SeatTests(ExploreBackendTestCase):
         await self.take(sid, 3, 4)
         server = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
         with patch.object(Explore, "get_explore_server", return_value=server), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value={self.GUILD}):
+                patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)):
             await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2, "x": 3, "y": 4})
         self.assertIsNone(self.seat_of("2"))
         snapshot = self.emitted("room_state")[0].args[1]["players"]
@@ -1391,3 +1394,127 @@ class ChatLockTests(ExploreBackendTestCase):
                     if isinstance(inner, (ast.Await, ast.AsyncWith, ast.AsyncFor)):
                         problems.append(f"{node.lineno}: {ast.unparse(inner)[:60]}")
         self.assertEqual(problems, [])
+
+
+class SocketRevocationTests(ExploreBackendTestCase):
+    """P1：權限不能只在 join 時檢查。設定改了、離開伺服器、token 到期，已經在空間裡的連線都要被請出去。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore.set_server_config(int(self.GUILD), "explore_config", {"enabled": True, "is_public": True})
+
+    def enter(self, sid, user_id, member):
+        self.add_session(sid, user_id, room=self.GUILD, token=f"tok-{user_id}")
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        if member:
+            Explore.auth_tokens[f"tok-{user_id}"]["guild_ids"] = {self.GUILD}
+        Explore.space_players.setdefault(self.GUILD, {})[user_id] = {"user_id": user_id, "x": 1, "y": 1}
+        return sid
+
+    def errors_to(self, sid):
+        return [call.args[1] for call in self.emitted("error") if call.kwargs.get("to") == sid]
+
+    async def settle(self):
+        while Explore._access_check_tasks:
+            await asyncio.gather(*list(Explore._access_check_tasks))
+
+    async def test_expired_token_stops_working_after_connect(self):
+        sid = self.enter("sid-v", "7", member=True)
+        Explore.auth_tokens["tok-7"]["expires_at"] = time.time() - 1
+        with patch.object(Explore, "_forward_chat_to_discord", AsyncMock()) as forward:
+            await Explore.on_chat_send(sid, {"text": "still here?"})
+        self.assertEqual(self.emitted("chat_message"), [])
+        forward.assert_not_awaited()
+        self.assertEqual(self.errors_to(sid), [{"message": "Unauthorized"}])
+
+    async def test_making_the_space_private_removes_visitors_but_not_members(self):
+        visitor = self.enter("sid-v", "7", member=False)
+        member = self.enter("sid-m", "8", member=True)
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+
+        self.assertIsNone(Explore.socket_sessions[visitor]["guild_id"])
+        self.assertEqual(self.errors_to(visitor), [{"message": "Forbidden", "guild_id": self.GUILD}])
+        Explore.sio.leave_room.assert_any_await(visitor, self.GUILD)
+        self.assertNotIn("7", Explore.space_players[self.GUILD])
+        self.assertEqual(Explore.socket_sessions[member]["guild_id"], self.GUILD)
+        self.assertEqual(self.errors_to(member), [])
+        left = [call.args[1] for call in self.emitted("user_left")]
+        self.assertEqual(left, [{"guild_id": self.GUILD, "user_id": "7"}])
+
+    async def test_disabling_the_space_removes_everyone(self):
+        member = self.enter("sid-m", "8", member=True)
+        Explore.toggle_explore_server(int(self.GUILD), False)
+        await self.settle()
+        self.assertIsNone(Explore.socket_sessions[member]["guild_id"])
+        self.assertEqual(self.errors_to(member)[0]["message"], "Server not enabled")
+
+    async def test_leaving_the_server_removes_access_to_a_private_space(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        member = self.enter("sid-m", "8", member=True)
+        other = self.enter("sid-o", "9", member=True)
+        await Explore._on_member_left(int(self.GUILD), 8)
+
+        self.assertIsNone(Explore.socket_sessions[member]["guild_id"])
+        self.assertEqual(self.errors_to(member)[0]["message"], "Forbidden")
+        self.assertEqual(Explore.socket_sessions[other]["guild_id"], self.GUILD)
+        # 登入資料也一起更新，之後的 join 與 HTTP API 不會再用舊清單放行
+        self.assertNotIn(self.GUILD, Explore.auth_tokens["tok-8"]["guild_ids"])
+        self.assertIn(self.GUILD, Explore.auth_tokens["tok-9"]["guild_ids"])
+
+    async def test_the_minute_loop_disconnects_expired_sessions(self):
+        sid = self.enter("sid-v", "7", member=True)
+        lobby = self.add_session("sid-l", "6", room=None, token="tok-6")
+        Explore.auth_tokens["tok-7"]["expires_at"] = time.time() - 1
+        Explore.auth_tokens["tok-6"]["expires_at"] = time.time() - 1
+        ticks = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        with patch.object(Explore.sio, "sleep", ticks), patch.object(Explore, "_growth_tick", AsyncMock()):
+            with self.assertRaises(asyncio.CancelledError):
+                await Explore._growth_loop()
+        disconnected = {call.args[0] for call in Explore.sio.disconnect.await_args_list}
+        self.assertEqual(disconnected, {sid, lobby})
+
+    async def test_a_stale_membership_list_does_not_open_a_private_space(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        stale = (({self.GUILD}), False)  # Discord 查詢失敗，只剩登入時的舊清單
+        for lookup, joined in (((None, None), False), ((False, None), False), ((True, object()), True)):
+            with self.subTest(lookup=lookup[0]):
+                self.emit.reset_mock()
+                Explore.space_players.clear()
+                sid = self.add_session("sid-j", "5", room=None, token="tok-5")
+                with patch.object(Explore, "_refresh_socket_membership", return_value=stale), \
+                        patch.object(Explore, "_lookup_guild_member", AsyncMock(return_value=lookup)):
+                    await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+                self.assertEqual(Explore.socket_sessions[sid]["guild_id"], self.GUILD if joined else None)
+                self.assertEqual(bool(self.emitted("joined")), joined)
+
+    async def test_a_verified_list_still_opens_without_asking_the_bot(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        sid = self.add_session("sid-j", "5", room=None, token="tok-5")
+        lookup = AsyncMock()
+        with patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)), \
+                patch.object(Explore, "_lookup_guild_member", lookup):
+            await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+        lookup.assert_not_awaited()
+        self.assertEqual(Explore.socket_sessions[sid]["guild_id"], self.GUILD)
+
+    async def test_membership_lookup_uses_the_cache_then_the_gateway(self):
+        cached = SimpleNamespace(id=8)
+        queried = SimpleNamespace(id=9)
+        guild = SimpleNamespace(
+            get_member=lambda uid: cached if uid == 8 else None,
+            query_members=AsyncMock(side_effect=lambda user_ids, cache: [queried] if user_ids == [9] else []),
+        )
+        with patch.object(Explore.bot, "get_guild", lambda gid: guild if gid == 111 else None):
+            self.assertEqual(await Explore._lookup_guild_member("111", "8"), (True, cached))
+            self.assertEqual(await Explore._lookup_guild_member("111", "9"), (True, queried))
+            self.assertEqual(await Explore._lookup_guild_member("111", "10"), (False, None))
+            self.assertEqual(await Explore._lookup_guild_member("222", "8"), (None, None))
+            guild.query_members.side_effect = asyncio.TimeoutError()
+            self.assertEqual(await Explore._lookup_guild_member("111", "10"), (None, None))
+        self.assertTrue(all(call.kwargs.get("cache") for call in guild.query_members.await_args_list))
