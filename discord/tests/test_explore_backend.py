@@ -1237,3 +1237,27 @@ class GrowthTests(ExploreBackendTestCase):
             _real_ensure_growth_task()
             _real_ensure_growth_task()
         start.assert_called_once_with(Explore._growth_loop)
+
+
+class CurrencyNameTests(ExploreBackendTestCase):
+    async def test_casino_responses_show_the_global_currency_in_the_players_language(self):
+        self.economy.display_currency = lambda name: "Global Coins" if name == "coin" else name
+        with Explore.app.app_context():
+            casino = Explore._casino_response(lambda: {"balance": 5, "currency_name": "coin"}).get_json()
+            custom = Explore._casino_response(lambda: {"currency_name": "Gold"}).get_json()
+            plain = Explore._casino_response(lambda: {"balance": 5}).get_json()
+        self.assertEqual(casino, {"balance": 5, "currency_name": "Global Coins"})
+        self.assertEqual(custom["currency_name"], "Gold")  # 伺服器自訂的名稱不翻
+        self.assertNotIn("currency_name", plain)
+
+    async def test_the_real_economy_maps_its_global_token(self):
+        import Economy
+        with patch.object(Explore, "_economy_mod", Economy):
+            with Explore.i18n.use_locale("en"):
+                english = Explore._display_currency_name(Economy.GLOBAL_CURRENCY_NAME)
+                custom = Explore._display_currency_name("Gold")
+            with Explore.i18n.use_locale("zh-TW"):
+                chinese = Explore._display_currency_name(Economy.GLOBAL_CURRENCY_NAME)
+        self.assertTrue(english.isascii() and english, english)
+        self.assertEqual(chinese, Economy.GLOBAL_CURRENCY_NAME)
+        self.assertEqual(custom, "Gold")
