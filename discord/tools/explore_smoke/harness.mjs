@@ -1,0 +1,120 @@
+// Shared helpers for the Explore smoke scenarios: backend lifecycle, fake Discord SDK, small utilities.
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const PORT = Number(process.env.SMOKE_PORT || 8766);
+export const ORIGIN = `http://127.0.0.1:${PORT}`;
+export const RUN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "explore-smoke-"));
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const DB_PATH = path.join(RUN_DIR, "explore.db");
+let backend = null;
+
+/** Start (or restart) the backend. The database survives restarts, like production. */
+export async function startBackend() {
+  const log = fs.openSync(path.join(RUN_DIR, "backend.log"), "a");
+  const windows = process.platform === "win32";
+  const python = process.env.PYTHON || (windows ? "py" : "python3");
+  const args = [...(python === "py" ? ["-3"] : []), path.join(HERE, "mock_backend.py"), String(PORT), DB_PATH];
+  backend = spawn(python, args, { stdio: ["ignore", log, log] });
+  for (let i = 0; i < 80; i++) {
+    try {
+      const r = await fetch(`${ORIGIN}/__test/state`);
+      if (r.ok) return await r.json();
+    } catch (_) {}
+    await sleep(500);
+  }
+  throw new Error(`backend did not start; see ${path.join(RUN_DIR, "backend.log")}`);
+}
+
+/** Kill the backend the hard way, like a crashed or restarted bot. */
+export function stopBackend() {
+  if (!backend) return;
+  try {
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(backend.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      backend.kill("SIGKILL");
+    }
+  } catch (_) {}
+  backend = null;
+}
+
+export const state = async () => (await fetch(`${ORIGIN}/__test/state`)).json();
+export const post = (route) => fetch(`${ORIGIN}${route}`, { method: "POST" });
+
+export async function until(fn, timeoutMs, label) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const value = await fn();
+      if (value) return { value, ms: Date.now() - start };
+    } catch (_) {}
+    await sleep(250);
+  }
+  throw new Error("timeout waiting for: " + label);
+}
+
+/** URL of the game as served by the backend. Extra params switch off dev mode (instance_id). */
+export const gameUrl = (build, params = "") => `${ORIGIN}/explore/build/${build}/${params ? "?" + params : ""}`;
+
+export const ON_MAP = "SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive()";
+/** Left the wait room (map 3) and the boot event has finished: the player can act. */
+export const IN_WORLD = `typeof $gameMap !== 'undefined' && $gameMap && $gameMap.mapId() > 0 && $gameMap.mapId() !== 3 && ${ON_MAP} && !$gameMap.isEventRunning()`;
+
+// Stands in for js/libs/embedded-app-sdk/index.mjs. Records every call in window.__sdkCalls and
+// keeps event handlers in window.__sdkSubs so a scenario can fire Discord events by hand.
+const FAKE_SDK = `
+const calls = (window.__sdkCalls = window.__sdkCalls || []);
+const subs = (window.__sdkSubs = window.__sdkSubs || {});
+export const Common = {
+  OrientationLockStateTypeObject: { UNHANDLED: -1, UNLOCKED: 1, PORTRAIT: 2, LANDSCAPE: 3 },
+  LayoutModeTypeObject: { UNHANDLED: -1, FOCUSED: 0, PIP: 1, GRID: 2 },
+};
+export const Events = { ACTIVITY_LAYOUT_MODE_UPDATE: "ACTIVITY_LAYOUT_MODE_UPDATE" };
+export class DiscordSDK {
+  constructor(clientId) {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.get("frame_id")) throw new Error("frame_id query param is not defined");
+    this.clientId = clientId;
+    this.platform = params.get("platform");
+    const record = (name, result) => async (args) => {
+      calls.push([name, args === undefined ? null : args]);
+      return result();
+    };
+    this.commands = {
+      authorize: record("authorize", () => ({ code: "fake-code" })),
+      authenticate: record("authenticate", () => ({ user: { id: "4242", username: "smoke" } })),
+      setActivity: record("setActivity", () => ({})),
+      setOrientationLockState: record("setOrientationLockState", () => null),
+      openExternalLink: record("openExternalLink", () => ({})),
+    };
+  }
+  async ready() { calls.push(["ready", null]); }
+  async subscribe(event, handler) {
+    calls.push(["subscribe", event]);
+    (subs[event] = subs[event] || []).push(handler);
+  }
+}
+`;
+
+/** Serve the fake SDK instead of the real one (which needs a Discord client to talk to). */
+export async function installFakeDiscordSdk(page) {
+  await page.send("Fetch.enable", {
+    patterns: [{ urlPattern: "*embedded-app-sdk/index.mjs*", requestStage: "Request" }],
+  });
+  page.on("Fetch.requestPaused", (paused) => page.send("Fetch.fulfillRequest", {
+    requestId: paused.requestId,
+    responseCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "text/javascript" }],
+    body: Buffer.from(FAKE_SDK).toString("base64"),
+  }));
+}
+
+export function check(condition, label) {
+  if (!condition) throw new Error("check failed: " + label);
+}
