@@ -239,7 +239,9 @@ def _require_explore_auth(fn):
             return jsonify({'error': 'Unauthorized'}), 401
         g.explore_user = entry
         g.explore_auth_token = token
-        return fn(*args, **kwargs)
+        # The player's Yee Bot language, not the browser's Accept-Language.
+        with i18n.use_locale(entry.get('locale') or i18n.DEFAULT_LOCALE):
+            return fn(*args, **kwargs)
     return wrapper
 
 
@@ -295,6 +297,14 @@ def _fetch_discord_user_guild_ids_result(discord_token: str) -> tuple[bool, set[
         return False, set()
 
 
+def _resolve_explore_locale(user_id: int) -> str:
+    """The language Yee Bot would use for this user: personal setting, then their Discord language."""
+    try:
+        return i18n.resolve_locale(user_id=int(user_id))
+    except Exception:
+        return i18n.DEFAULT_LOCALE
+
+
 def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], discord_token: str | None = None) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
@@ -302,6 +312,8 @@ def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], 
         auth_tokens[token] = {
             'user_id': int(user_id),
             'username': username,
+            # Resolved once per login so the game client and the API answer in the same language.
+            'locale': _resolve_explore_locale(user_id),
             'guild_ids': set(guild_ids),
             'discord_token': str(discord_token).strip() if discord_token else None,
             'issued_at': now,
@@ -1504,6 +1516,7 @@ def explore_me():
     return jsonify({
         'name': username,
         'skin_id': skin_id,
+        'locale': g.explore_user.get('locale') or i18n.DEFAULT_LOCALE,
     })
 
 
@@ -1600,6 +1613,9 @@ def explore_auth_session():
         discord_token=discord_token,
     )
     has_save, save_data = get_explore_save_data(user_id)
+    locale = auth_tokens[auth_token]['locale']
+    with i18n.use_locale(locale):
+        quests = build_quest_state_payload(user_id)
     payload = {
         'auth_token': auth_token,
         'expires_in': AUTH_TOKEN_TTL_SECONDS,
@@ -1607,9 +1623,10 @@ def explore_auth_session():
             'id': str(user_id),
             'name': username,
             'skin_id': get_user_skin(user_id),
+            'locale': locale,
         },
         'save': {'has_save': has_save, **save_data},
-        'quests': build_quest_state_payload(user_id),
+        'quests': quests,
     }
     if exchanged:
         # The client hands this to the Discord SDK; a token it sent us is not echoed back.
