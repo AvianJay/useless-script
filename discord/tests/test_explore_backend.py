@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -1261,3 +1262,75 @@ class CurrencyNameTests(ExploreBackendTestCase):
         self.assertTrue(english.isascii() and english, english)
         self.assertEqual(chinese, Economy.GLOBAL_CURRENCY_NAME)
         self.assertEqual(custom, "Gold")
+
+
+async def asgi_get(app, path="/", query=b""):
+    """One GET through an ASGI app; returns (status, body)."""
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": query, "root_path": "", "headers": [],
+        "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80),
+    }
+    await app(scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+
+
+class FlaskThreadTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def slow_app(environ, start_response):
+        time.sleep(0.3)
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [threading.current_thread().name.encode()]
+
+    async def test_requests_do_not_wait_for_each_other(self):
+        app = Explore.ThreadPoolWsgiToAsgi(self.slow_app)
+        start = time.perf_counter()
+        results = await asyncio.gather(*(asgi_get(app) for _ in range(3)))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.6)  # 排隊的話至少 0.9 秒
+        self.assertEqual([status for status, _ in results], [200, 200, 200])
+        self.assertTrue(all(body.startswith(b"explore-flask") for _, body in results))
+
+    async def test_each_request_keeps_its_own_locale(self):
+        def app(environ, start_response):
+            with Explore.i18n.use_locale(environ["QUERY_STRING"]):
+                time.sleep(0.2)
+                locale = Explore.i18n.current_locale()
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [locale.encode()]
+
+        wrapped = Explore.ThreadPoolWsgiToAsgi(app)
+        results = await asyncio.gather(asgi_get(wrapped, query=b"en"), asgi_get(wrapped, query=b"ja"))
+        self.assertEqual([body for _, body in results], [b"en", b"ja"])
+
+    async def test_only_matching_paths_use_the_thread_pool(self):
+        app = Explore.ThreadPoolWsgiToAsgi(self.slow_app, ("/api/explore/",))
+
+        async def timed(path):
+            start = time.perf_counter()
+            results = await asyncio.gather(*(asgi_get(app, path) for _ in range(2)))
+            return time.perf_counter() - start, {body for _, body in results}
+
+        explore_time, explore_threads = await timed("/api/explore/state")
+        other_time, other_threads = await timed("/dashboard")
+        self.assertLess(explore_time, 0.5)
+        self.assertTrue(all(name.startswith(b"explore-flask") for name in explore_threads))
+        # 網站其他模組的路由維持原本的單一執行緒（有些共享狀態沒有 lock）
+        self.assertGreaterEqual(other_time, 0.55)
+        self.assertFalse(any(name.startswith(b"explore-flask") for name in other_threads))
+
+    async def test_the_site_is_served_through_the_thread_pool(self):
+        self.assertIsInstance(Explore.flask_asgi, Explore.ThreadPoolWsgiToAsgi)
+        self.assertEqual(Explore.flask_asgi.prefixes, ("/api/explore/", "/explore/"))
+        status, body = await asgi_get(Explore.asgi_app, "/api/explore/space/world")
+        self.assertEqual(status, 401)
+        self.assertIn(b"Unauthorized", body)

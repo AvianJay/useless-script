@@ -31,7 +31,8 @@ from i18n import t
 
 import socketio as socketio_asgi
 
-from asgiref.wsgi import WsgiToAsgi
+from asgiref.sync import SyncToAsync
+from asgiref.wsgi import WsgiToAsgi, WsgiToAsgiInstance
 
 if "Website" in modules:
     from Website import app
@@ -194,8 +195,37 @@ sio = socketio_asgi.AsyncServer(
     engineio_logger=False,
 )
 
+# WsgiToAsgi 預設用 thread_sensitive 的 sync_to_async：外層是 async 時，所有 Flask 請求
+# （整個網站，不只 Explore）都在同一條執行緒上排隊，一個要等 Discord 回應的登入就會擋住其他人。
+# Explore 的處理函式不依賴執行緒：共享狀態都有 lock、語言用 ContextVar、資料庫每次開新連線，
+# 所以 Explore 的路由改用專用的執行緒池。網站其他模組的路由維持原本的單一執行緒：
+# 其中有些共享狀態（例如 Contribute／ServerWebVerify 的 token 表、投稿冷卻）沒有 lock，要先處理才能並行。
+FLASK_WORKER_THREADS = 16
+EXPLORE_PATH_PREFIXES = ("/api/explore/", "/explore/")
+_flask_executor = ThreadPoolExecutor(max_workers=FLASK_WORKER_THREADS, thread_name_prefix="explore-flask")
+
+
+class _ThreadPoolWsgiToAsgiInstance(WsgiToAsgiInstance):
+    run_wsgi_app = SyncToAsync(
+        WsgiToAsgiInstance.__dict__["run_wsgi_app"].func, thread_sensitive=False, executor=_flask_executor
+    )
+
+
+class ThreadPoolWsgiToAsgi(WsgiToAsgi):
+    """和 WsgiToAsgi 相同，但路徑符合 prefixes 的請求在執行緒池裡跑，彼此不用排隊；其餘照舊。"""
+
+    def __init__(self, wsgi_application, prefixes=("/",)):
+        super().__init__(wsgi_application)
+        self.prefixes = tuple(prefixes)
+
+    async def __call__(self, scope, receive, send):
+        threaded = scope.get("type") == "http" and str(scope.get("path") or "").startswith(self.prefixes)
+        instance = _ThreadPoolWsgiToAsgiInstance if threaded else WsgiToAsgiInstance
+        await instance(self.wsgi_application)(scope, receive, send)
+
+
 # Compose ASGI app: Socket.IO first, then fall through to Flask (WSGI wrapped into ASGI)
-flask_asgi = WsgiToAsgi(app)
+flask_asgi = ThreadPoolWsgiToAsgi(app, EXPLORE_PATH_PREFIXES)
 
 # socketio_path must NOT start with '/'
 asgi_app = socketio_asgi.ASGIApp(sio, other_asgi_app=flask_asgi, socketio_path="explore/socket.io")
