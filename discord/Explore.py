@@ -86,6 +86,23 @@ def init_db():
                 PRIMARY KEY (guild_id, x, y, z)
             )
         ''')
+        # 空間裡擺放的家具。space_key 目前是 guild:<id>，之後的個人房間可以用 user:<id>。
+        # 圖塊表（explore_space_tiles）不動，是房間的底層。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_space_objects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                space_key TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                variant INTEGER NOT NULL DEFAULT 0,
+                placed_by INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_explore_space_objects_space ON explore_space_objects (space_key)"
+        )
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -397,6 +414,8 @@ def _default_explore_server_config() -> dict:
         "map_type": 1,
         "require_join": False,
         "invite_link": None,
+        # 預設只有管理員能佈置空間；管理員可以在遊戲裡開放給成員。
+        "member_decor": False,
     }
 
 
@@ -407,6 +426,7 @@ def _normalize_explore_server_config(value) -> dict:
     config_value["enabled"] = bool(config_value.get("enabled"))
     config_value["is_public"] = bool(config_value.get("is_public"))
     config_value["require_join"] = bool(config_value.get("require_join"))
+    config_value["member_decor"] = bool(config_value.get("member_decor"))
     invite_link = str(config_value.get("invite_link") or "").strip()
     config_value["invite_link"] = invite_link or None
     return config_value
@@ -1256,6 +1276,167 @@ def set_space_tile(guild_id: int, x: int, y: int, z: int, tile_id: str):
         conn.commit()
 
 
+# --- Space objects (furniture) ---
+# 家具目錄放在遊戲端的 data/ExploreFurniture.json：畫圖用的欄位只有遊戲需要，
+# 後端只讀 id 與佔地大小（fw×fh）來驗證擺放，兩邊不會各寫一份而對不上。
+
+EXPLORE_FURNITURE_PATH = os.path.join(EXPLORE_GAME_DIR, "data", "ExploreFurniture.json")
+EXPLORE_SPACE_MAP_PATH = os.path.join(EXPLORE_GAME_DIR, "data", "Map002.json")
+SPACE_OBJECT_LIMIT = 60
+SPACE_MEMBER_OBJECT_LIMIT = 5
+# 出生點（11,11）與門（11,12）要空著，玩家才進得來、出得去。
+SPACE_RESERVED_CELLS = frozenset({(11, 11), (11, 12)})
+_SPACE_DEFAULT_SIZE = (23, 13)
+_FURNITURE_MAX_FOOTPRINT = 6
+
+_space_objects_lock = threading.Lock()
+_furniture_catalog: dict[str, dict] | None = None
+_space_map_size: tuple[int, int] | None = None
+
+
+class SpaceObjectError(Exception):
+    """擺放或移除被拒絕；code 會原樣傳給遊戲端顯示對應訊息。"""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dict]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log(f"Explore furniture catalog unavailable: {exc}", level=logging.WARNING, module_name="Explore")
+        return {}
+    entries = raw.get("items") if isinstance(raw, dict) else None
+    catalog: dict[str, dict] = {}
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") or "").strip()
+        try:
+            fw = int(entry.get("fw") or entry.get("w") or 1)
+            fh = int(entry.get("fh") or entry.get("h") or 1)
+        except (TypeError, ValueError):
+            continue
+        if not item_id or not (1 <= fw <= _FURNITURE_MAX_FOOTPRINT and 1 <= fh <= _FURNITURE_MAX_FOOTPRINT):
+            continue
+        catalog[item_id] = {"id": item_id, "fw": fw, "fh": fh}
+    return catalog
+
+
+def _get_furniture_catalog() -> dict[str, dict]:
+    global _furniture_catalog
+    if _furniture_catalog is None:
+        _furniture_catalog = _load_furniture_catalog()
+    return _furniture_catalog
+
+
+def _get_space_map_size() -> tuple[int, int]:
+    global _space_map_size
+    if _space_map_size is None:
+        try:
+            with open(EXPLORE_SPACE_MAP_PATH, encoding="utf-8") as fh:
+                data = json.load(fh)
+            _space_map_size = (int(data["width"]), int(data["height"]))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f"Explore space map size unavailable, using default: {exc}", level=logging.WARNING, module_name="Explore")
+            _space_map_size = _SPACE_DEFAULT_SIZE
+    return _space_map_size
+
+
+def _space_key(guild_id) -> str:
+    return f"guild:{int(guild_id)}"
+
+
+def _object_cells(item: dict, x: int, y: int) -> set[tuple[int, int]]:
+    return {(x + dx, y + dy) for dx in range(item["fw"]) for dy in range(item["fh"])}
+
+
+def get_space_objects(guild_id) -> list[dict]:
+    """空間裡的物件；目錄裡已經沒有的物品不回傳，也不佔位置。"""
+    catalog = _get_furniture_catalog()
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, item_id, x, y, variant, placed_by FROM explore_space_objects WHERE space_key = ? ORDER BY id",
+            (_space_key(guild_id),),
+        ).fetchall()
+    return [
+        {"id": int(r[0]), "item_id": r[1], "x": int(r[2]), "y": int(r[3]), "variant": int(r[4]), "placed_by": str(r[5])}
+        for r in rows
+        if r[1] in catalog
+    ]
+
+
+def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_admin: bool) -> dict:
+    """驗證後存檔並回傳新物件；不符合時丟出 SpaceObjectError。權限由呼叫端判斷。"""
+    catalog = _get_furniture_catalog()
+    item = catalog.get(str(item_id))
+    if not item:
+        raise SpaceObjectError("unknown_item")
+    width, height = _get_space_map_size()
+    cells = _object_cells(item, x, y)
+    if any(not (0 <= cx < width and 0 <= cy < height) for cx, cy in cells):
+        raise SpaceObjectError("out_of_bounds")
+    if cells & SPACE_RESERVED_CELLS:
+        raise SpaceObjectError("reserved")
+
+    with _space_objects_lock:
+        existing = get_space_objects(guild_id)
+        if len(existing) >= SPACE_OBJECT_LIMIT:
+            raise SpaceObjectError("space_full")
+        if not is_admin and sum(1 for o in existing if o["placed_by"] == str(user_id)) >= SPACE_MEMBER_OBJECT_LIMIT:
+            raise SpaceObjectError("member_limit")
+        for other in existing:
+            if cells & _object_cells(catalog[other["item_id"]], other["x"], other["y"]):
+                raise SpaceObjectError("occupied")
+        with db.get_connection() as conn:
+            cursor = conn.execute(
+                "INSERT INTO explore_space_objects (space_key, item_id, x, y, variant, placed_by) VALUES (?, ?, ?, ?, 0, ?)",
+                (_space_key(guild_id), item["id"], x, y, int(user_id)),
+            )
+            conn.commit()
+            object_id = int(cursor.lastrowid)
+    return {"id": object_id, "item_id": item["id"], "x": x, "y": y, "variant": 0, "placed_by": str(user_id)}
+
+
+def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) -> None:
+    """管理員可以移除任何物件，其他人只能移除自己放的。"""
+    with _space_objects_lock:
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT placed_by FROM explore_space_objects WHERE id = ? AND space_key = ?",
+                (int(object_id), _space_key(guild_id)),
+            ).fetchone()
+            if not row:
+                raise SpaceObjectError("not_found")
+            if not is_admin and str(row[0]) != str(user_id):
+                raise SpaceObjectError("not_owner")
+            conn.execute("DELETE FROM explore_space_objects WHERE id = ?", (int(object_id),))
+            conn.commit()
+
+
+def _space_decor_access(guild_id, user_id, guild_ids, server: dict) -> tuple[bool, bool]:
+    """回傳 (能不能佈置, 是不是管理員)。成員要在管理員開放後才能佈置。"""
+    if _is_explore_guild_admin(guild_id, user_id):
+        return True, True
+    allowed = bool(server.get("member_decor")) and _is_explore_server_member(guild_id, guild_ids)
+    return allowed, False
+
+
+def _build_space_decor_payload(guild_id, user_id, guild_ids, server: dict) -> dict:
+    can_decorate, is_admin = _space_decor_access(guild_id, user_id, guild_ids, server)
+    return {
+        "member_decor": bool(server.get("member_decor")),
+        "is_member": _is_explore_server_member(guild_id, guild_ids),
+        "can_decorate": can_decorate,
+        "can_manage": is_admin,
+        "space_limit": SPACE_OBJECT_LIMIT,
+        "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
+    }
+
+
 def get_available_skins(user_id: int | None = None) -> list[dict]:
     """Full skin catalog; when user_id is given, mark ownership."""
     owned = get_user_owned_skins(int(user_id)) if user_id is not None else set()
@@ -1680,7 +1861,7 @@ def explore_get_server_info(guild_id: str):
 @app.route('/api/explore/space/<guild_id>', methods=['GET'])
 @_require_explore_auth
 def explore_get_space_data(guild_id: str):
-    """Return server space tile data as list[{x,y,z,tile_id}]."""
+    """Return the space: tiles list[{x,y,z,tile_id}], placed objects and decoration rights."""
     gid = str(guild_id)
     if gid != 'world':
         server = get_explore_server(int(gid))
@@ -1692,7 +1873,13 @@ def explore_get_space_data(guild_id: str):
         return jsonify({'error': 'Forbidden'}), 403
 
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
-    return jsonify({'tiles': tiles})
+    if gid == 'world':
+        return jsonify({'tiles': tiles, 'objects': [], 'decor': None})
+    return jsonify({
+        'tiles': tiles,
+        'objects': get_space_objects(gid),
+        'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
+    })
 
 
 def _casino_response(callable_):
@@ -2470,6 +2657,91 @@ async def on_edit_map(sid, data=None):
         room=guild_id,
         skip_sid=sid,
     )
+
+
+async def _decor_context(sid):
+    """佈置事件共用：回傳 (session, guild_id, server)；不在可佈置的空間裡則回傳 None。"""
+    sess = _get_socket_session(sid)
+    if not sess:
+        await sio.emit("error", {"message": "Unauthorized"}, to=sid)
+        return None
+    guild_id = _socket_room(sess)
+    if not guild_id or guild_id == "world":
+        return None
+    try:
+        server = get_explore_server(int(guild_id))
+    except Exception:
+        server = None
+    if not server or not server.get("enabled"):
+        return None
+    return sess, guild_id, server
+
+
+async def _emit_decor_error(sid, guild_id: str, code: str) -> None:
+    # 不用 "error" 事件：遊戲收到 Forbidden 會把玩家送回大廳
+    await sio.emit("decor_error", {"guild_id": guild_id, "code": code}, to=sid)
+
+
+@sio.on("object_place")
+async def on_object_place(sid, data=None):
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, server = ctx
+    payload = data if isinstance(data, dict) else {}
+    item_id = str(payload.get("item_id") or "")[:64]
+    try:
+        ix, iy = int(payload.get("x")), int(payload.get("y"))
+    except (TypeError, ValueError):
+        return
+
+    can_decorate, is_admin = _space_decor_access(guild_id, sess["user_id"], set(sess.get("guild_ids") or []), server)
+    if not can_decorate:
+        await _emit_decor_error(sid, guild_id, "forbidden")
+        return
+    try:
+        placed = await asyncio.to_thread(place_space_object, guild_id, sess["user_id"], item_id, ix, iy, is_admin=is_admin)
+    except SpaceObjectError as exc:
+        await _emit_decor_error(sid, guild_id, exc.code)
+        return
+    await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
+
+
+@sio.on("object_remove")
+async def on_object_remove(sid, data=None):
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    payload = data if isinstance(data, dict) else {}
+    try:
+        object_id = int(payload.get("id"))
+    except (TypeError, ValueError):
+        return
+
+    # 自己放的東西即使之後被關掉成員佈置，也還是可以收回
+    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    try:
+        await asyncio.to_thread(remove_space_object, guild_id, sess["user_id"], object_id, is_admin=is_admin)
+    except SpaceObjectError as exc:
+        await _emit_decor_error(sid, guild_id, exc.code)
+        return
+    await sio.emit("object_removed", {"guild_id": guild_id, "id": object_id}, room=guild_id)
+
+
+@sio.on("decor_settings")
+async def on_decor_settings(sid, data=None):
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    if not _is_explore_guild_admin(guild_id, sess["user_id"]):
+        await _emit_decor_error(sid, guild_id, "forbidden")
+        return
+    payload = data if isinstance(data, dict) else {}
+    member_decor = bool(payload.get("member_decor"))
+    await asyncio.to_thread(_update_explore_server_config, int(guild_id), member_decor=member_decor)
+    await sio.emit("space_settings", {"guild_id": guild_id, "member_decor": member_decor}, room=guild_id)
 
 
 @sio.on("skin_change")
