@@ -1334,3 +1334,60 @@ class FlaskThreadTests(unittest.IsolatedAsyncioTestCase):
         status, body = await asgi_get(Explore.asgi_app, "/api/explore/space/world")
         self.assertEqual(status, 401)
         self.assertIn(b"Unauthorized", body)
+
+
+class ChatLockTests(ExploreBackendTestCase):
+    """P1：聊天限流的同步鎖裡不能 await，不然同一個 event loop 上的下一個事件會卡死整個 bot。"""
+
+    async def test_rate_limit_notice_is_sent_without_holding_the_lock(self):
+        sid = self.add_session(room="111")
+        held = []
+
+        async def emit(event, *args, **kwargs):
+            if event == "chat_error":
+                acquired = Explore._chat_lock.acquire(blocking=False)
+                if acquired:
+                    Explore._chat_lock.release()
+                held.append(not acquired)
+
+        with patch.object(Explore.sio, "emit", emit), patch.object(Explore, "_forward_chat_to_discord", AsyncMock()):
+            await Explore.on_chat_send(sid, {"text": "one"})
+            await Explore.on_chat_send(sid, {"text": "two"})  # 限流
+        self.assertEqual(held, [False])
+
+    async def test_a_slow_notice_does_not_block_other_chat(self):
+        first, second = self.add_session("sid-a", "1", room="111"), self.add_session("sid-b", "2", room="111")
+        Explore._chat_last_sent["1"] = time.time()  # 讓第一個人被限流
+        release = asyncio.Event()
+
+        async def emit(event, *args, **kwargs):
+            if event == "chat_error":
+                await release.wait()  # 提示還在傳送
+
+        with patch.object(Explore.sio, "emit", emit), patch.object(Explore, "_forward_chat_to_discord", AsyncMock()):
+            slow = asyncio.create_task(Explore.on_chat_send(first, {"text": "too fast"}))
+            try:
+                await asyncio.sleep(0)
+                # 提示還在傳送時，鎖必須是空的。修正前鎖被佔住：在 event loop 上直接拿會把整個 loop 卡死，
+                # 所以這裡在另一條執行緒用逾時去拿，修正前會在這裡失敗而不是卡住。
+                acquired = await asyncio.to_thread(Explore._chat_lock.acquire, True, 1)
+                if acquired:
+                    Explore._chat_lock.release()
+                self.assertTrue(acquired, "the chat lock is held while the rate-limit notice is being sent")
+                await asyncio.wait_for(Explore.on_chat_send(second, {"text": "hi"}), 2)
+                self.assertIn("2", Explore._chat_last_sent)
+            finally:
+                release.set()
+                await slow
+
+    def test_no_await_while_holding_a_sync_lock(self):
+        # 整個 Explore.py 都不能在 `with <同步鎖>:` 裡 await
+        import ast
+        source = Path(Explore.__file__).read_text(encoding="utf-8-sig")
+        problems = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.With) and any("lock" in ast.unparse(item.context_expr).lower() for item in node.items):
+                for inner in ast.walk(node):
+                    if isinstance(inner, (ast.Await, ast.AsyncWith, ast.AsyncFor)):
+                        problems.append(f"{node.lineno}: {ast.unparse(inner)[:60]}")
+        self.assertEqual(problems, [])

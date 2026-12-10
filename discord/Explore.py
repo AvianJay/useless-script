@@ -3373,14 +3373,18 @@ async def on_chat_send(sid, data=None):
     uid = str(sess["user_id"])
     username = sess.get("username", "Unknown")
 
-    # Rate limit
+    # Rate limit。_chat_lock 是同步鎖：鎖裡只能讀寫限流狀態，絕對不能 await。
+    # 持有鎖時讓出 event loop，同一個 loop 上的下一個聊天事件會卡在這把鎖，整個 bot 跟著停住。
     now = time.time()
     with _chat_lock:
-        if now - _chat_last_sent.get(uid, 0.0) < CHAT_RATE_LIMIT_SECONDS:
-            with i18n.use_locale(i18n.resolve_locale(user_id=int(uid))):
-                await sio.emit("chat_error", {"message": t("explore.err.chat_rate_limited")}, to=sid)
-            return
-        _chat_last_sent[uid] = now
+        limited = now - _chat_last_sent.get(uid, 0.0) < CHAT_RATE_LIMIT_SECONDS
+        if not limited:
+            _chat_last_sent[uid] = now
+    if limited:
+        with i18n.use_locale(i18n.resolve_locale(user_id=int(uid))):
+            message = t("explore.err.chat_rate_limited")
+        await sio.emit("chat_error", {"message": message}, to=sid)
+        return
 
     _mark_space_active(guild_id, uid, now)
     filtered_text, was_filtered = filter_chat_text(text, guild_id)
