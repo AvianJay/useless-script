@@ -1188,13 +1188,69 @@ def _make_chat_message(guild_id: str, user_id: str, name: str, text: str, *, sou
     }
 
 
-async def _forward_chat_to_discord(guild_id: str, name: str, text: str) -> None:
-    """遊戲內訊息 → Discord 橋接頻道(過濾後的內容,防 mention)。"""
+# --- 橋接頻道的權限 ---
+# 能進 Explore 空間不代表能讀寫橋接的 Discord 頻道（例如管理員把聊天接到管理員限定的頻道，
+# 或公開空間的訪客根本不是伺服器成員）。所以每個方向都用玩家本人在那個頻道的權限：
+# Discord → 遊戲只送給看得到頻道的人、歷史只給能看頻道歷史的人、遊戲 → Discord 只收能在頻道發言的人。
+# 查不到成員（訪客、不在快取）一律當作沒有權限：寧可不橋接，也不要洩漏。
+
+def _get_chat_bridge_channel(guild_id: str):
+    """這個伺服器的橋接頻道；沒設定、bot 看不到，或頻道不屬於這個伺服器時回傳 None。"""
     channel_id = _get_chat_bridge_channel_id(guild_id)
     if not channel_id:
-        return
+        return None
     channel = bot.get_channel(channel_id)
-    if channel is None:
+    if channel is None or str(getattr(getattr(channel, "guild", None), "id", "")) != str(guild_id):
+        return None
+    return channel
+
+
+def _bridge_rights(channel, user_id) -> tuple[bool, bool, bool]:
+    """玩家在橋接頻道的權限：(看得到, 能發言, 能看歷史)。permissions_for 已經算進頻道覆寫與禁言（timeout）。"""
+    guild = getattr(channel, "guild", None)
+    try:
+        member = guild.get_member(int(user_id)) if guild is not None else None
+        if member is None:
+            return False, False, False
+        perms = channel.permissions_for(member)
+    except Exception:
+        return False, False, False
+    can_view = bool(getattr(perms, "view_channel", False))
+    return (
+        can_view,
+        can_view and bool(getattr(perms, "send_messages", False)),
+        can_view and bool(getattr(perms, "read_message_history", False)),
+    )
+
+
+def _bridge_reader_sids(guild_id: str, channel) -> list[str]:
+    """房間裡看得到橋接頻道的連線。"""
+    with _session_lock:
+        candidates = [
+            (sid, sess.get("user_id"), sess.get("auth_token"))
+            for sid, sess in socket_sessions.items()
+            if str(sess.get("guild_id") or "") == str(guild_id)
+        ]
+    return [
+        sid for sid, user_id, token in candidates
+        if _auth_token_valid(token) and _bridge_rights(channel, user_id)[0]
+    ]
+
+
+def _visible_chat_history(guild_id: str, user_id) -> list[dict]:
+    """加入房間時補發的歷史：從 Discord 來的訊息只給能看頻道歷史的人。"""
+    history = _get_chat_history(guild_id)
+    if any(message.get("source") == "discord" for message in history):
+        channel = _get_chat_bridge_channel(guild_id)
+        if channel is None or not _bridge_rights(channel, user_id)[2]:
+            history = [message for message in history if message.get("source") != "discord"]
+    return history
+
+
+async def _forward_chat_to_discord(guild_id: str, name: str, text: str, user_id) -> None:
+    """遊戲內訊息 → Discord 橋接頻道(過濾後的內容,防 mention)。只轉送能在頻道發言的玩家的訊息。"""
+    channel = _get_chat_bridge_channel(guild_id)
+    if channel is None or not _bridge_rights(channel, user_id)[1]:
         return
     try:
         await channel.send(
@@ -1805,8 +1861,8 @@ def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
         "per_user": NOTE_PER_USER,
         "max_length": NOTE_MAX_LENGTH,
         "cooldown": int(NOTE_COOLDOWN_SECONDS),
-        # 讓遊戲告訴玩家：新留言也會貼到 Discord
-        "bridged": bool(_get_chat_bridge_channel_id(str(guild_id))),
+        # 讓遊戲告訴玩家：新留言也會貼到 Discord（只有能在橋接頻道發言的人的留言會貼過去）
+        "bridged": _note_bridge_allowed(str(guild_id), user_id),
     }
 
 
@@ -2994,6 +3050,12 @@ async def on_join(sid, data=None):
         if str(guild_id) not in allowed and not server.get("is_public"):
             await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
             return
+        if str(guild_id) in allowed and _get_chat_bridge_channel(guild_id) is not None:
+            # 有橋接頻道時先把成員放進快取：之後每則橋接訊息都用快取算玩家在頻道的權限
+            await _lookup_guild_member(guild_id, sess["user_id"])
+            sess = _get_socket_session(sid)
+            if not sess:
+                return
 
     uid = sess["user_id"]
     username = sess.get("username", "Unknown")
@@ -3056,8 +3118,8 @@ async def on_join(sid, data=None):
         skip_sid=sid,
     )
 
-    # 加入房間後補發聊天歷史(只給自己)
-    history = _get_chat_history(guild_id)
+    # 加入房間後補發聊天歷史(只給自己)；從 Discord 來的訊息要看玩家在橋接頻道的權限
+    history = _visible_chat_history(guild_id, uid)
     if history:
         await sio.emit("chat_history", {"guild_id": guild_id, "messages": history}, to=sid)
 
@@ -3385,14 +3447,17 @@ async def _emit_note_error(sid, guild_id: str, code: str) -> None:
     await sio.emit("note_error", {"guild_id": guild_id, "code": code}, to=sid)
 
 
+def _note_bridge_allowed(guild_id: str, user_id) -> bool:
+    channel = _get_chat_bridge_channel(guild_id)
+    return channel is not None and _bridge_rights(channel, user_id)[1]
+
+
 async def _forward_note_to_discord(guild_id: str, note: dict) -> None:
-    """新留言轉貼到橋接頻道（單向：Discord 上的訊息不會變成留言）。"""
-    channel_id = _get_chat_bridge_channel_id(guild_id)
-    if not channel_id:
+    """新留言轉貼到橋接頻道（單向：Discord 上的訊息不會變成留言）。只轉貼能在頻道發言的人的留言。"""
+    channel = _get_chat_bridge_channel(guild_id)
+    if channel is None or not _bridge_rights(channel, note.get("user_id"))[1]:
         return
-    channel = bot.get_channel(channel_id)
-    if channel is None:
-        return
+    channel_id = channel.id
     try:
         message = await channel.send(
             f"📌 **{note['name']}**: {note['text']}",
@@ -3598,7 +3663,7 @@ async def on_chat_send(sid, data=None):
     if leveled_up:
         await _broadcast_level_up(guild_id, uid, level)
 
-    await _forward_chat_to_discord(guild_id, username, filtered_text)
+    await _forward_chat_to_discord(guild_id, username, filtered_text, uid)
 
 
 @sio.on("telemetry_boot")
@@ -3778,7 +3843,12 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
         display_name = message.author.display_name or message.author.name
         chat_message = _make_chat_message(gid, message.author.id, display_name, filtered_text, source="discord")
         _append_chat_history(gid, chat_message)
-        await sio.emit("chat_message", chat_message, room=gid)
+        # 不是整個房間：只送給在 Discord 上也看得到這個頻道的玩家
+        channel = _get_chat_bridge_channel(gid)
+        if channel is None:
+            return
+        for sid in _bridge_reader_sids(gid, channel):
+            await sio.emit("chat_message", chat_message, to=sid)
 
     @app_commands.command(name=app_commands.locale_str("setup", i18n_key="cmd.explore.explore_settings.setup.name"), description=app_commands.locale_str("Enable or configure the Explore space", i18n_key="cmd.explore.explore_settings.setup.desc"))
     @app_commands.choices(enabled=[

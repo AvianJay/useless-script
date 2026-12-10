@@ -56,6 +56,19 @@ class FakeEconomy:
         self.transactions.append(args)
 
 
+def fake_bridge_channel(guild_id, rights=None, channel_id=555, **extra):
+    """橋接頻道的替身。rights 是 {user_id: (看得到, 能發言, 能看歷史)}；不在裡面的人不是伺服器成員。"""
+    rights = {str(uid): value for uid, value in (rights or {}).items()}
+    members = {int(uid): SimpleNamespace(id=int(uid)) for uid in rights}
+    guild = SimpleNamespace(id=int(guild_id), get_member=lambda uid: members.get(int(uid)))
+
+    def permissions_for(member):
+        view, send, history = rights[str(member.id)]
+        return SimpleNamespace(view_channel=view, send_messages=send, read_message_history=history)
+
+    return SimpleNamespace(id=channel_id, guild=guild, permissions_for=permissions_for, **extra)
+
+
 class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # database.py leaves SQLite handles to the garbage collector, which keeps the file
@@ -1007,8 +1020,12 @@ class NoteTests(ExploreBackendTestCase):
         admin = Explore._build_space_board_payload(self.GUILD, self.ADMIN, set())
         self.assertEqual((visitor["can_post"], visitor["can_manage"]), (False, False))
         self.assertEqual((admin["can_post"], admin["can_manage"], admin["bridged"]), (True, True, False))
-        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
-            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
+        channel = fake_bridge_channel(self.GUILD, {"2": (True, True, True)})
+        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555), \
+                patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=channel))):
+            # 只有能在橋接頻道發言的人，留言才會貼過去；訪客不是成員
+            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "2", {self.GUILD})["bridged"])
+            self.assertFalse(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
 
     async def test_cooldown_and_per_user_limit(self):
         self.board()
@@ -1065,7 +1082,8 @@ class NoteTests(ExploreBackendTestCase):
     async def test_bridge_gets_a_copy_that_is_deleted_with_the_note(self):
         self.board()
         partial = SimpleNamespace(delete=AsyncMock())
-        channel = SimpleNamespace(
+        channel = fake_bridge_channel(
+            self.GUILD, {"2": (True, True, True)},
             send=AsyncMock(return_value=SimpleNamespace(id=999)),
             get_partial_message=MagicMock(return_value=partial),
         )
@@ -1087,13 +1105,14 @@ class NoteTests(ExploreBackendTestCase):
 
     async def test_copy_is_deleted_if_the_note_went_away_while_posting(self):
         partial = SimpleNamespace(delete=AsyncMock())
-        channel = SimpleNamespace(
+        channel = fake_bridge_channel(
+            self.GUILD, {"2": (True, True, True)},
             send=AsyncMock(return_value=SimpleNamespace(id=999)),
             get_partial_message=MagicMock(return_value=partial),
         )
         with patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=channel))), \
                 patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
-            await Explore._forward_note_to_discord(self.GUILD, {"id": 12345, "name": "a", "text": "gone"})
+            await Explore._forward_note_to_discord(self.GUILD, {"id": 12345, "user_id": "2", "name": "a", "text": "gone"})
         partial.delete.assert_awaited_once()
 
     async def test_space_endpoint_returns_latest_notes_and_rights(self):
@@ -1518,3 +1537,85 @@ class SocketRevocationTests(ExploreBackendTestCase):
             guild.query_members.side_effect = asyncio.TimeoutError()
             self.assertEqual(await Explore._lookup_guild_member("111", "10"), (None, None))
         self.assertTrue(all(call.kwargs.get("cache") for call in guild.query_members.await_args_list))
+
+
+class BridgePermissionTests(ExploreBackendTestCase):
+    """P1：Discord 橋接要看玩家本人在頻道的權限，不是能不能進空間。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore._chat_history.clear()
+        self.addCleanup(Explore._chat_history.clear)
+        # 2 看得到也能發言；3 看得到但不能發言（例如被禁言）；4 是成員但看不到頻道；5 是訪客（不是成員）
+        self.channel = fake_bridge_channel(
+            self.GUILD,
+            {"2": (True, True, True), "3": (True, False, True), "4": (False, False, False)},
+            send=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_partial_message=MagicMock(return_value=SimpleNamespace(delete=AsyncMock())),
+        )
+        fake_bot = SimpleNamespace(get_channel=MagicMock(return_value=self.channel), get_guild=lambda guild_id: None)
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555 if str(guild_id) == self.GUILD else None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for uid in ("2", "3", "4", "5"):
+            self.add_session(f"sid-{uid}", uid, room=self.GUILD, token=f"tok-{uid}")
+
+    def discord_message(self, text):
+        return SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=77, display_name="mod", name="mod"),
+            guild=SimpleNamespace(id=int(self.GUILD)),
+            channel=SimpleNamespace(id=555),
+            content=text,
+        )
+
+    async def test_discord_messages_only_reach_players_who_can_see_the_channel(self):
+        await Explore.ExplorerCommands.on_message(None, self.discord_message("staff only"))
+        calls = self.emitted("chat_message")
+        self.assertEqual({call.kwargs.get("to") for call in calls}, {"sid-2", "sid-3"})
+        self.assertTrue(all("room" not in call.kwargs for call in calls))
+
+    async def test_only_players_who_can_talk_in_the_channel_are_forwarded(self):
+        for uid in ("2", "3", "4", "5"):
+            Explore._chat_last_sent.clear()
+            await Explore.on_chat_send(f"sid-{uid}", {"text": f"from {uid}"})
+        sent = [call.args[0] for call in self.channel.send.await_args_list]
+        self.assertEqual(sent, ["\U0001F3AE **tester**: from 2"])
+        # 遊戲裡大家仍然看得到彼此的聊天，只是不會被帶到 Discord
+        self.assertEqual(len(self.emitted("chat_message")), 4)
+
+    async def test_history_hides_discord_messages_from_players_who_cannot_read_the_channel(self):
+        Explore._append_chat_history(self.GUILD, Explore._make_chat_message(self.GUILD, "77", "mod", "from discord", source="discord"))
+        Explore._append_chat_history(self.GUILD, Explore._make_chat_message(self.GUILD, "2", "p", "from game"))
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+        texts = {}
+        for uid, member in (("2", True), ("4", True), ("5", False)):
+            sid = f"join-{uid}"
+            self.add_session(sid, uid, room=None, token=f"tok-{uid}")
+            self.emit.reset_mock()
+            membership = ({self.GUILD} if member else set(), True)
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=membership):
+                await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+            history = self.emitted("chat_history")
+            texts[uid] = [message["text"] for message in history[0].args[1]["messages"]] if history else []
+        self.assertEqual(texts, {"2": ["from discord", "from game"], "4": ["from game"], "5": ["from game"]})
+
+    async def test_notes_are_copied_only_for_players_who_can_talk_in_the_channel(self):
+        for uid in ("2", "3", "5"):
+            await Explore._forward_note_to_discord(self.GUILD, {"id": int(uid), "user_id": uid, "name": "n", "text": f"note {uid}"})
+        self.assertEqual([call.args[0] for call in self.channel.send.await_args_list], ["\U0001F4CC **n**: note 2"])
+        rights = {uid: Explore._build_space_board_payload(self.GUILD, uid, {self.GUILD})["bridged"] for uid in ("2", "3", "4")}
+        self.assertEqual(rights, {"2": True, "3": False, "4": False})
+
+    async def test_a_channel_from_another_server_is_never_bridged(self):
+        other = fake_bridge_channel("999", {"2": (True, True, True)}, send=AsyncMock())
+        with patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=other))):
+            self.assertIsNone(Explore._get_chat_bridge_channel(self.GUILD))
+            await Explore._forward_chat_to_discord(self.GUILD, "p", "hi", "2")
+        other.send.assert_not_awaited()
