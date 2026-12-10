@@ -148,6 +148,8 @@ _bridge_channel = _FakeBridgeChannel()
 
 
 Explore.bot = _FakeBot(Explore.bot)
+# 共同成長不用真的每分鐘計時：情境用 /__test/growth/tick 自己推進
+Explore._ensure_growth_task = lambda: None
 for _guild_id, _is_public in ((GUILD_HOME, False), (GUILD_PUBLIC, True), (GUILD_PRIVATE, False)):
     Explore._update_explore_server_config(_guild_id, is_public=_is_public)
 
@@ -196,6 +198,7 @@ def _test_state():
         "players": players,
         "notes": {str(guild_id): Explore.get_space_notes(guild_id) for guild_id in GUILDS},
         "bridge": bridge_log,
+        "growth": {str(guild_id): Explore.get_space_growth_minutes(guild_id) for guild_id in GUILDS},
     })
 
 
@@ -212,7 +215,7 @@ _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
-    "note_posted", "note_removed", "note_error",
+    "note_posted", "note_removed", "note_error", "space_growth",
 )
 
 
@@ -281,6 +284,25 @@ def _test_bridge(value):
     return jsonify({"ok": True})
 
 
+@app.route("/__test/growth/<int:minutes>", methods=["POST"])
+def _test_growth(minutes):
+    """Set how long everyone has spent in the home space, in minutes."""
+    with Explore.db.get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO explore_space_growth (space_key, minutes) VALUES (?, ?)",
+            (Explore._space_key(GUILD_HOME), minutes),
+        )
+        conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/growth/tick", methods=["POST"])
+def _test_growth_tick():
+    """One minute of the growth timer, run on the server's event loop."""
+    asyncio.run_coroutine_threadsafe(Explore._growth_tick(), _server_loop).result(10)
+    return jsonify({"ok": True, "growth": Explore.get_space_growth_minutes(GUILD_HOME)})
+
+
 @app.route("/__test/forget-tokens", methods=["POST"])
 def _test_forget_tokens():
     with Explore._auth_lock:
@@ -327,4 +349,13 @@ async def asgi(scope, receive, send):
 config = Config()
 config.bind = [f"127.0.0.1:{port}"]
 print(f"HARNESS_READY build={Explore.EXPLORE_BUILD_ID} pid={os.getpid()}", flush=True)
-asyncio.run(serve(asgi, config))
+_server_loop = None
+
+
+async def _main():
+    global _server_loop
+    _server_loop = asyncio.get_running_loop()
+    await serve(asgi, config)
+
+
+asyncio.run(_main())
