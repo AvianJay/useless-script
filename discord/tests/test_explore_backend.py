@@ -983,7 +983,9 @@ class NoteTests(ExploreBackendTestCase):
         visitor = Explore._build_space_board_payload(self.GUILD, "3", set())
         admin = Explore._build_space_board_payload(self.GUILD, self.ADMIN, set())
         self.assertEqual((visitor["can_post"], visitor["can_manage"]), (False, False))
-        self.assertEqual((admin["can_post"], admin["can_manage"]), (True, True))
+        self.assertEqual((admin["can_post"], admin["can_manage"], admin["bridged"]), (True, True, False))
+        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
+            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
 
     async def test_cooldown_and_per_user_limit(self):
         self.board()

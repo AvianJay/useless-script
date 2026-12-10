@@ -1580,6 +1580,8 @@ def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
         "per_user": NOTE_PER_USER,
         "max_length": NOTE_MAX_LENGTH,
         "cooldown": int(NOTE_COOLDOWN_SECONDS),
+        # 讓遊戲告訴玩家：新留言也會貼到 Discord
+        "bridged": bool(_get_chat_bridge_channel_id(str(guild_id))),
     }
 
 
