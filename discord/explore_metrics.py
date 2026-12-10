@@ -96,18 +96,40 @@ def bucket_return_gap(last_seen_day: str | None, today: str) -> str:
     return "d31_plus"
 
 
-def parse_boot_phases(raw) -> dict[str, str]:
-    """驗證客戶端回報的開機時間（距離頁面開始載入的累計毫秒），回傳 phase -> bucket。"""
+def parse_boot_values(raw) -> dict[str, int]:
+    """驗證客戶端回報的開機時間（距離頁面開始載入的累計毫秒），回傳 phase -> 毫秒。"""
     if not isinstance(raw, dict):
         return {}
-    result: dict[str, str] = {}
+    result: dict[str, int] = {}
     for phase in BOOT_PHASES:
         value = raw.get(phase)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         if value != value or value < 0 or value > BOOT_MAX_MS:  # NaN 或超出合理範圍
             continue
-        result[phase] = bucket_boot_ms(value)
+        result[phase] = int(value)
+    return result
+
+
+def parse_boot_phases(raw) -> dict[str, str]:
+    """同 parse_boot_values，但回傳 phase -> bucket。"""
+    return {phase: bucket_boot_ms(value) for phase, value in parse_boot_values(raw).items()}
+
+
+def boot_step_buckets(values: dict[str, int]) -> dict[str, str]:
+    """相鄰兩個階段之間花的時間，回傳 "<前>_to_<後>" -> bucket。
+
+    累計值會混進「使用者多久才按下開始」這種人為等待；分段之後，
+    gate_to_ready（過場與載入）才能在改版前後直接比較。
+    """
+    result: dict[str, str] = {}
+    for prev, phase in zip(BOOT_PHASES, BOOT_PHASES[1:]):
+        if prev not in values or phase not in values:
+            continue
+        delta = values[phase] - values[prev]
+        if delta < 0:
+            continue
+        result[f"{prev}_to_{phase}"] = bucket_boot_ms(delta)
     return result
 
 
@@ -220,10 +242,12 @@ def record_map_dwell(buffer: MetricsBuffer, map_id, seconds: float) -> None:
 
 def record_boot(buffer: MetricsBuffer, platform: str, raw_phases) -> int:
     platform = normalize_platform(platform)
-    phases = parse_boot_phases(raw_phases)
-    for phase, bucket in phases.items():
-        buffer.incr("boot_ms", f"{platform}:{phase}", bucket)
-    return len(phases)
+    values = parse_boot_values(raw_phases)
+    for phase, value in values.items():
+        buffer.incr("boot_ms", f"{platform}:{phase}", bucket_boot_ms(value))
+    for step, bucket in boot_step_buckets(values).items():
+        buffer.incr("boot_step_ms", f"{platform}:{step}", bucket)
+    return len(values)
 
 
 def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str, str, int]]:

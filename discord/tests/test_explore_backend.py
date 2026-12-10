@@ -411,6 +411,30 @@ class MetricsTests(ExploreBackendTestCase):
         self.assertEqual(rows[("boot_ms", "desktop:scripts", "lt1s")], 1)
         self.assertEqual(rows[("boot_ms", "desktop:ready", "12s_20s")], 1)
 
+    async def test_boot_report_records_time_between_phases(self):
+        sid = self.add_session(room="111")
+        await Explore.on_telemetry_boot(
+            sid,
+            {"phases": {"scripts": 300, "engine": 1500, "auth": 1700, "gate": 9000, "ready": 20500}},
+        )
+
+        rows = self.metric_rows()
+        self.assertEqual(rows[("boot_step_ms", "desktop:scripts_to_engine", "1s_2s")], 1)
+        self.assertEqual(rows[("boot_step_ms", "desktop:engine_to_auth", "lt1s")], 1)
+        # 使用者等了 7.3 秒才按開始：只會出現在 auth_to_gate，不會污染過場時間
+        self.assertEqual(rows[("boot_step_ms", "desktop:auth_to_gate", "5s_8s")], 1)
+        self.assertEqual(rows[("boot_step_ms", "desktop:gate_to_ready", "8s_12s")], 1)
+
+    async def test_boot_steps_skip_missing_and_out_of_order_phases(self):
+        self.assertEqual(
+            explore_metrics.boot_step_buckets({"scripts": 500, "ready": 14000}),
+            {},
+        )
+        self.assertEqual(
+            explore_metrics.boot_step_buckets({"gate": 9000, "ready": 8000}),
+            {},
+        )
+
     async def test_connect_records_platform_and_rejects_unknown_token(self):
         token = Explore._issue_explore_auth_token(42, "tester", set())
         started = MagicMock()
