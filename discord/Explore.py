@@ -2164,9 +2164,19 @@ def explore_get_space_data(guild_id: str):
     })
 
 
+def _display_currency_name(name):
+    """全域幣 token 依玩家語言顯示（Economy.display_currency）；伺服器自訂名稱原樣通過。
+    賭場存下來的回應（重送用）與交易紀錄仍是原值，只有送給遊戲的這一份轉換。"""
+    display = getattr(_economy_mod, "display_currency", None)
+    return display(name) if callable(display) and isinstance(name, str) else name
+
+
 def _casino_response(callable_):
     try:
-        return jsonify(callable_())
+        result = callable_()
+        if isinstance(result, dict) and "currency_name" in result:
+            result = {**result, "currency_name": _display_currency_name(result["currency_name"])}
+        return jsonify(result)
     except CasinoError as exc:
         return jsonify({'error': exc.message, **exc.payload}), exc.status_code
     except Exception:
@@ -2227,7 +2237,7 @@ def explore_get_skins():
         'skins': get_available_skins(user_id),
         'current_skin_id': get_user_skin(user_id),
         'balance': balance,
-        'currency_name': getattr(_economy_mod, 'GLOBAL_CURRENCY_NAME', t('explore.value.global_currency_fallback')) if _economy_available else None,
+        'currency_name': _display_currency_name(getattr(_economy_mod, 'GLOBAL_CURRENCY_NAME', t('explore.value.global_currency_fallback'))) if _economy_available else None,
     })
 
 
