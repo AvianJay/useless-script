@@ -45,7 +45,11 @@ export function stopBackend() {
 }
 
 export const state = async () => (await fetch(`${ORIGIN}/__test/state`)).json();
-export const post = (route) => fetch(`${ORIGIN}${route}`, { method: "POST" });
+export async function post(route) {
+  const response = await fetch(`${ORIGIN}${route}`, { method: "POST" });
+  if (!response.ok) throw new Error(`${route} failed with ${response.status}`);
+  return response.json();
+}
 
 export async function until(fn, timeoutMs, label) {
   const start = Date.now();
@@ -113,6 +117,25 @@ export async function installFakeDiscordSdk(page) {
     responseHeaders: [{ name: "Content-Type", value: "text/javascript" }],
     body: Buffer.from(FAKE_SDK).toString("base64"),
   }));
+}
+
+/** Press Enter through the real input path (advances messages, confirms choices). */
+export async function pressOk(page) {
+  const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...key });
+  await sleep(80);
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+}
+
+/** Keep confirming messages and default choices until `expression` becomes true. */
+export async function advanceUntil(page, expression, timeoutMs, label) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await page.evaluate(expression)) return Date.now() - start;
+    if (await page.evaluate("$gameMessage.isBusy()")) await pressOk(page);
+    await sleep(300);
+  }
+  throw new Error("timeout waiting for: " + label);
 }
 
 export function check(condition, label) {

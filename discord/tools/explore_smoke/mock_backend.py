@@ -111,6 +111,14 @@ def _test_expire_discord_token():
     return jsonify({"ok": True})
 
 
+@app.route("/__test/returning-player", methods=["POST"])
+def _test_returning_player():
+    """A player from before story saves existed: one quest done, no save record."""
+    Explore.set_user_data(0, 4242, Explore.EXPLORE_SAVE_DATA_KEY, None)
+    Explore.set_user_data(0, 4242, Explore.EXPLORE_QUESTS_KEY, ["vill_rat"])
+    return jsonify({"ok": True})
+
+
 _inner = Explore.asgi_app
 
 
