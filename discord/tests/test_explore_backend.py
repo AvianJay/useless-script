@@ -485,6 +485,189 @@ class LocaleTests(ExploreBackendTestCase):
         self.assertEqual(self.login()["user"]["locale"], "ja")
 
 
+class SpaceObjectTests(ExploreBackendTestCase):
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1},
+        "table": {"id": "table", "fw": 2, "fh": 1},
+        "bed": {"id": "bed", "fw": 1, "fh": 2},
+    }
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def join(self, user_id, *, member=True):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        return sid
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    async def place(self, sid, item_id, x, y):
+        await Explore.on_object_place(sid, {"item_id": item_id, "x": x, "y": y})
+
+    async def test_admin_places_object_and_room_is_told(self):
+        await self.place(self.join(self.ADMIN), "table", 3, 4)
+
+        stored = Explore.get_space_objects(self.GUILD)
+        self.assertEqual([(o["item_id"], o["x"], o["y"], o["placed_by"]) for o in stored], [("table", 3, 4, "1")])
+        placed = self.emitted("object_placed")
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(placed[0].kwargs["room"], self.GUILD)
+        self.assertNotIn("skip_sid", placed[0].kwargs)  # 放的人也要收到，才知道新物件的 id
+        self.assertEqual(placed[0].args[1]["object"]["id"], stored[0]["id"])
+
+    async def test_members_need_the_server_to_allow_decorating(self):
+        member = self.join("2")
+        await self.place(member, "chair", 3, 4)
+        self.assertEqual(self.decor_errors(), ["forbidden"])
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        await self.place(member, "chair", 3, 4)
+        self.assertEqual(len(Explore.get_space_objects(self.GUILD)), 1)
+
+    async def test_visitors_cannot_decorate_even_when_members_can(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        await self.place(self.join("3", member=False), "chair", 3, 4)
+        self.assertEqual(self.decor_errors(), ["forbidden"])
+
+    async def test_member_limit_and_admin_exemption(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        member, admin = self.join("2"), self.join(self.ADMIN)
+        for x in range(Explore.SPACE_MEMBER_OBJECT_LIMIT + 1):
+            await self.place(member, "chair", x, 5)
+        self.assertEqual(self.decor_errors(), ["member_limit"])
+        for x in range(3):
+            await self.place(admin, "chair", x, 7)
+        self.assertEqual(len(Explore.get_space_objects(self.GUILD)), Explore.SPACE_MEMBER_OBJECT_LIMIT + 3)
+
+    async def test_space_limit(self):
+        admin = self.join(self.ADMIN)
+        with patch.object(Explore, "SPACE_OBJECT_LIMIT", 2):
+            for x in range(3):
+                await self.place(admin, "chair", x, 5)
+        self.assertEqual(self.decor_errors(), ["space_full"])
+
+    async def test_rejects_overlap_bounds_reserved_cells_and_unknown_items(self):
+        admin = self.join(self.ADMIN)
+        await self.place(admin, "bed", 5, 5)          # 佔 (5,5) 與 (5,6)
+        await self.place(admin, "table", 4, 6)        # 和床的下半部重疊
+        await self.place(admin, "table", 22, 0)       # 右邊超出地圖
+        await self.place(admin, "bed", 11, 10)        # 蓋到出生點
+        await self.place(admin, "rocket", 1, 1)
+        await self.place(admin, "table", 3, 6)        # 剛好貼在床的左邊，可以放
+        self.assertEqual(self.decor_errors(), ["occupied", "out_of_bounds", "reserved", "unknown_item"])
+        self.assertEqual(len(Explore.get_space_objects(self.GUILD)), 2)
+
+    async def test_bad_payloads_are_ignored(self):
+        admin = self.join(self.ADMIN)
+        await Explore.on_object_place(admin, {"item_id": "chair", "x": "a", "y": 1})
+        await Explore.on_object_place(admin, None)
+        await Explore.on_object_remove(admin, {"id": "x"})
+        self.assertEqual(self.emitted("object_placed"), [])
+        self.assertEqual(self.emitted("object_removed"), [])
+
+    async def test_world_and_lobbyless_sessions_cannot_place(self):
+        sid = self.add_session(sid="sid-w", user_id=self.ADMIN, room="world")
+        await self.place(sid, "chair", 1, 1)
+        sid = self.add_session(sid="sid-n", user_id=self.ADMIN, room=None)
+        await self.place(sid, "chair", 1, 1)
+        self.assertEqual(self.emitted("object_placed"), [])
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+
+    async def test_remove_rules(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        member, other, admin = self.join("2"), self.join("4"), self.join(self.ADMIN)
+        await self.place(member, "chair", 1, 1)
+        await self.place(member, "chair", 2, 1)
+        first, second = (o["id"] for o in Explore.get_space_objects(self.GUILD))
+
+        await Explore.on_object_remove(other, {"id": first})
+        self.assertEqual(self.decor_errors(), ["not_owner"])
+        # 成員佈置被關掉之後，自己放的東西還是可以收回
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=False)
+        await Explore.on_object_remove(member, {"id": first})
+        await Explore.on_object_remove(admin, {"id": second})
+        await Explore.on_object_remove(admin, {"id": second})
+        self.assertEqual(self.decor_errors(), ["not_owner", "not_found"])
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+        removed = self.emitted("object_removed")
+        self.assertEqual([call.args[1]["id"] for call in removed], [first, second])
+        self.assertEqual(removed[0].kwargs["room"], self.GUILD)
+
+    async def test_objects_are_scoped_to_their_space(self):
+        await self.place(self.join(self.ADMIN), "chair", 1, 1)
+        sid = self.add_session(sid="sid-other", user_id=self.ADMIN, room="222")
+        object_id = Explore.get_space_objects(self.GUILD)[0]["id"]
+        await Explore.on_object_remove(sid, {"id": object_id})
+        self.assertEqual(self.decor_errors(), ["not_found"])
+        self.assertEqual(Explore.get_space_objects("222"), [])
+
+    async def test_decor_settings_are_admin_only_and_persist(self):
+        await Explore.on_decor_settings(self.join("2"), {"member_decor": True})
+        self.assertEqual(self.decor_errors(), ["forbidden"])
+        self.assertFalse(Explore.get_explore_server(int(self.GUILD))["member_decor"])
+
+        await Explore.on_decor_settings(self.join(self.ADMIN), {"member_decor": True})
+        self.assertTrue(Explore.get_explore_server(int(self.GUILD))["member_decor"])
+        settings = self.emitted("space_settings")
+        self.assertEqual(settings[0].args[1], {"guild_id": self.GUILD, "member_decor": True})
+        self.assertEqual(settings[0].kwargs["room"], self.GUILD)
+
+    async def test_space_endpoint_returns_objects_and_rights(self):
+        await self.place(self.join(self.ADMIN), "table", 3, 4)
+        client = Explore.app.test_client()
+
+        def fetch(user_id, guild_ids):
+            token = Explore._issue_explore_auth_token(int(user_id), "tester", set(guild_ids))
+            with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+                return client.get(f"/api/explore/space/{self.GUILD}", headers={"Authorization": f"Bearer {token}"})
+
+        admin = fetch(self.ADMIN, [self.GUILD]).get_json()
+        self.assertEqual([o["item_id"] for o in admin["objects"]], ["table"])
+        self.assertEqual(admin["decor"]["can_decorate"], True)
+        self.assertEqual(admin["decor"]["can_manage"], True)
+
+        member = fetch("2", [self.GUILD]).get_json()["decor"]
+        self.assertEqual((member["can_decorate"], member["can_manage"], member["is_member"]), (False, False, True))
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        member = fetch("2", [self.GUILD]).get_json()["decor"]
+        self.assertEqual((member["can_decorate"], member["member_decor"]), (True, True))
+
+    async def test_objects_of_items_dropped_from_the_catalog_are_hidden(self):
+        await self.place(self.join(self.ADMIN), "chair", 1, 1)
+        with patch.object(Explore, "_furniture_catalog", {"table": self.CATALOG["table"]}):
+            self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+
+
+class FurnitureCatalogFileTests(unittest.TestCase):
+    def test_game_catalog_loads(self):
+        if not Path(Explore.EXPLORE_FURNITURE_PATH).is_file():
+            self.skipTest("Explore 子模組沒有 checkout")
+        catalog = Explore._load_furniture_catalog()
+        self.assertGreaterEqual(len(catalog), 30)
+        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1})
+        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2})
+
+    def test_bad_catalog_files_load_as_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "catalog.json"
+            self.assertEqual(Explore._load_furniture_catalog(str(path)), {})
+            path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
+            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1}})
+
+
 class MetricsTests(ExploreBackendTestCase):
     async def test_buckets(self):
         self.assertEqual(explore_metrics.bucket_duration_seconds(5), "lt30s")

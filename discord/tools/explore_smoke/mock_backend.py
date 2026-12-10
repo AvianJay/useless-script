@@ -75,13 +75,15 @@ GUILD_PRIVATE = 900000000000000003   # not a member, space is private: may not e
 
 
 def _fake_guild(guild_id, name, members=()):
-    admin = SimpleNamespace(guild_permissions=SimpleNamespace(administrator=False, manage_guild=True))
+    perms = SimpleNamespace(administrator=False, manage_guild=True)  # /__test/set-admin flips this
+    admin = SimpleNamespace(guild_permissions=perms)
     return SimpleNamespace(
         id=guild_id,
         name=name,
         icon=None,
         member_count=3,
         voice_client=None,
+        smoke_perms=perms,
         get_member=lambda user_id: admin if int(user_id) in members else None,
     )
 
@@ -150,7 +152,23 @@ def _test_state():
         "counters": counters,
         "api_requests": dict(api_requests),
         "tiles": {str(guild_id): Explore.get_space_tiles(guild_id) for guild_id in GUILDS},
+        "objects": {str(guild_id): Explore.get_space_objects(guild_id) for guild_id in GUILDS},
+        "member_decor": {str(guild_id): Explore.get_explore_server(guild_id)["member_decor"] for guild_id in GUILDS},
     })
+
+
+@app.route("/__test/set-admin/<int:value>", methods=["POST"])
+def _test_set_admin(value):
+    """Give or take the smoke user's Manage Server permission in the home server."""
+    GUILDS[GUILD_HOME].smoke_perms.manage_guild = bool(value)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/place-object/<item_id>/<int:x>/<int:y>", methods=["POST"])
+def _test_place_object(item_id, x, y):
+    """Another member's furniture in the home server."""
+    placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True)
+    return jsonify(placed)
 
 
 @app.route("/__test/forget-tokens", methods=["POST"])
