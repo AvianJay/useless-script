@@ -366,7 +366,7 @@ class LoginSessionTests(ExploreBackendTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["discord_token"], "discord-abc")
-        self.assertEqual(body["user"], {"id": "42", "name": "tester", "skin_id": "People1:0"})
+        self.assertEqual(body["user"], {"id": "42", "name": "tester", "skin_id": "People1:0", "locale": "zh-TW"})
         self.assertTrue(body["save"]["has_save"])
         self.assertEqual(body["save"]["switches"], {"4": True})
         self.assertEqual(body["quests"]["completed"], ["vill_rat"])
@@ -430,6 +430,59 @@ class LoginSessionTests(ExploreBackendTestCase):
 
         self.exchange.return_value = SimpleNamespace(status_code=400, json=lambda: {})
         self.assertEqual(self.client.post("/api/explore/authenticate", json={"code": "abc"}).status_code, 500)
+
+
+class LocaleTests(ExploreBackendTestCase):
+    """The game follows the player's Yee Bot language, on the client and in API answers."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        # i18n caches language settings per process; every test starts from a fresh database.
+        for cache in (Explore.i18n._user_locale_cache, Explore.i18n._last_locale_cache):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        for name, value in (
+            ("_verify_discord_user_token", MagicMock(return_value={"id": "42", "username": "tester"})),
+            ("_fetch_discord_user_guild_ids", MagicMock(return_value=set())),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def login(self):
+        return self.client.post("/api/explore/auth/session", json={"discord_token": "discord-abc"}).get_json()
+
+    def quest_names(self, body):
+        return {quest["id"]: quest["name"] for quest in body["quests"]}
+
+    async def test_login_reports_the_bot_language_and_localizes_the_payload(self):
+        zh = self.login()
+        Explore.i18n.set_user_locale(42, "en")
+        en = self.login()
+
+        self.assertEqual(zh["user"]["locale"], "zh-TW")
+        self.assertEqual(en["user"]["locale"], "en")
+        self.assertNotEqual(self.quest_names(zh["quests"]), self.quest_names(en["quests"]))
+
+    async def test_api_answers_in_the_player_language_not_the_browser_language(self):
+        Explore.i18n.set_user_locale(42, "en")
+        session = self.login()
+        headers = {"Authorization": f"Bearer {session['auth_token']}", "Accept-Language": "ja"}
+
+        quests = self.client.get("/api/explore/quests", headers=headers).get_json()
+        me = self.client.get("/api/explore/me", headers=headers).get_json()
+
+        self.assertEqual(self.quest_names(quests), self.quest_names(session["quests"]))
+        self.assertEqual(me["locale"], "en")
+
+    async def test_language_is_fixed_for_the_session(self):
+        session = self.login()
+        Explore.i18n.set_user_locale(42, "ja")
+        headers = {"Authorization": f"Bearer {session['auth_token']}"}
+
+        self.assertEqual(self.client.get("/api/explore/me", headers=headers).get_json()["locale"], "zh-TW")
+        self.assertEqual(self.login()["user"]["locale"], "ja")
 
 
 class MetricsTests(ExploreBackendTestCase):

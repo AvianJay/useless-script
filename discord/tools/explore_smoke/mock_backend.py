@@ -166,6 +166,13 @@ def _test_expire_discord_token():
     return jsonify({"ok": True})
 
 
+@app.route("/__test/set-locale/<locale>", methods=["POST"])
+def _test_set_locale(locale):
+    """What `/language` does: the player's personal Yee Bot language ("auto" clears it)."""
+    Explore.i18n.set_user_locale(SMOKE_USER_ID, None if locale == "auto" else locale)
+    return jsonify({"ok": True, "effective": Explore.i18n.resolve_locale(user_id=SMOKE_USER_ID)})
+
+
 @app.route("/__test/returning-player", methods=["POST"])
 def _test_returning_player():
     """A player from before story saves existed: one quest done, no save record."""

@@ -20,6 +20,7 @@ node driver.mjs scenarios/village.mjs
 node driver.mjs scenarios/integration.mjs
 node driver.mjs scenarios/story.mjs
 node driver.mjs scenarios/space.mjs
+node driver.mjs scenarios/i18n.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -29,6 +30,7 @@ node driver.mjs scenarios/space.mjs
 | `boot` | 開發模式開機：不用點擊就進大廳、Effekseer 在進大廳後才載入、動畫特效仍會顯示 |
 | `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
 | `integration` | 假 SDK 登入（含登入往返次數）→ Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
+| `i18n` | 遊戲內語言跟隨玩家的 Yee Bot 語言：系統用語、劇情對話與選項、plugin 介面、API 回傳的任務名稱，三種語言各跑一次（需要有多語系的前端版本） |
 | `space` | 伺服器空間：從伺服器開啟會進到該伺服器的空間、管理員放的圖塊存到後端且重開後還在、公開空間可參觀但不能編輯、進不去的私人空間會回到大廳（需要有合併登入的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 
@@ -37,7 +39,7 @@ node driver.mjs scenarios/space.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot` 與 `i18n` 會把截圖存到這裡
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
 ## 運作方式
