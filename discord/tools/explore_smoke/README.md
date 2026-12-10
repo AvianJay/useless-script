@@ -19,6 +19,7 @@ node driver.mjs scenarios/boot.mjs
 node driver.mjs scenarios/village.mjs
 node driver.mjs scenarios/integration.mjs
 node driver.mjs scenarios/story.mjs
+node driver.mjs scenarios/space.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -27,13 +28,15 @@ node driver.mjs scenarios/story.mjs
 |---|---|
 | `boot` | 開發模式開機：不用點擊就進大廳、Effekseer 在進大廳後才載入、動畫特效仍會顯示 |
 | `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
-| `integration` | 假 SDK 登入 → Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
+| `integration` | 假 SDK 登入（含登入往返次數）→ Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
+| `space` | 伺服器空間：從伺服器開啟會進到該伺服器的空間、管理員放的圖塊存到後端且重開後還在、公開空間可參觀但不能編輯、進不去的私人空間會回到大廳（需要有合併登入的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 
 環境變數：
 
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
+- `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
 - `SMOKE_SHOTS=<資料夾>`：`boot` 會把截圖存到這裡
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
@@ -42,6 +45,10 @@ node driver.mjs scenarios/story.mjs
 - `mock_backend.py` 匯入正式的 `Explore` 模組，把資料庫換成暫存檔，並把 Discord 的
   OAuth 交換與使用者查詢換成假資料；其餘對外請求一律丟出例外。另外提供 `/__test/*`
   路由讓情境讀取狀態、清除 token。
+- 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
+  第三個是私人空間。
+- `integration` 與 `space` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+  `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
 - `driver.mjs` 透過 Chrome DevTools Protocol 操作頁面。
@@ -53,4 +60,5 @@ node driver.mjs scenarios/story.mjs
 - 真實 Discord 用戶端的 SDK 行為（授權視窗、方向鎖、子母畫面、安全區的實際數值）
 - Discord 代理（`discordsays.com`）對轉址、快取與 WebSocket 的處理
 - 手機上的效能、溫度、鍵盤與背景切換
-- 伺服器空間（需要 bot 在該伺服器內）；目前只測全域大廳
+- 伺服器空間的多人互動（兩個以上的用戶端同時在線）、伺服器清單畫面、需要先加入伺服器的邀請流程
+- 音樂播放器與聊天橋接（需要語音頻道與真的 Discord 頻道）

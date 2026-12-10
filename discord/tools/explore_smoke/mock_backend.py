@@ -10,8 +10,10 @@ import asyncio
 import os
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 DISCORD_DIR = Path(__file__).resolve().parents[2]
 port, db_path = int(sys.argv[1]), sys.argv[2]
@@ -65,14 +67,65 @@ def _no_network(*args, **kwargs):
     raise RuntimeError("outbound requests are disabled in the smoke harness")
 
 
+# --- Fake guilds: the bot is "in" three servers, the smoke user (4242) is in the first one. ---
+SMOKE_USER_ID = 4242
+GUILD_HOME = 900000000000000001      # member with Manage Server: may enter and edit
+GUILD_PUBLIC = 900000000000000002    # not a member, space is public: may enter, may not edit
+GUILD_PRIVATE = 900000000000000003   # not a member, space is private: may not enter
+
+
+def _fake_guild(guild_id, name, members=()):
+    admin = SimpleNamespace(guild_permissions=SimpleNamespace(administrator=False, manage_guild=True))
+    return SimpleNamespace(
+        id=guild_id,
+        name=name,
+        icon=None,
+        member_count=3,
+        voice_client=None,
+        get_member=lambda user_id: admin if int(user_id) in members else None,
+    )
+
+
+GUILDS = {
+    GUILD_HOME: _fake_guild(GUILD_HOME, "Smoke Home", members=(SMOKE_USER_ID,)),
+    GUILD_PUBLIC: _fake_guild(GUILD_PUBLIC, "Smoke Public"),
+    GUILD_PRIVATE: _fake_guild(GUILD_PRIVATE, "Smoke Private"),
+}
+USER_GUILD_IDS = {str(GUILD_HOME)}
+
+
+class _FakeBot:
+    """The real bot object (never logged in here) with a guild cache."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    @property
+    def guilds(self):
+        return list(GUILDS.values())
+
+    def get_guild(self, guild_id):
+        return GUILDS.get(int(guild_id))
+
+
+Explore.bot = _FakeBot(Explore.bot)
+for _guild_id, _is_public in ((GUILD_HOME, False), (GUILD_PUBLIC, True), (GUILD_PRIVATE, False)):
+    Explore._update_explore_server_config(_guild_id, is_public=_is_public)
+
 Explore.requests.post = _fake_oauth_exchange
 Explore.requests.get = _no_network
 Explore._verify_discord_user_token = _fake_verify
-Explore._fetch_discord_user_guild_ids = lambda token: set()
-Explore._fetch_discord_user_guild_ids_result = lambda token: (True, set())
+Explore._fetch_discord_user_guild_ids = lambda token: set(USER_GUILD_IDS)
+Explore._fetch_discord_user_guild_ids_result = lambda token: (True, set(USER_GUILD_IDS))
 
 app = Explore.app
 app.view_functions["api_status"] = lambda: jsonify({"id": "123456789012345678", "status": "online"})
+if os.environ.get("SMOKE_LEGACY_LOGIN"):
+    # A backend from before /api/explore/auth/session existed: the client must fall back.
+    app.view_functions["explore_auth_session"] = lambda: (jsonify({"error": "Not Found"}), 404)
 
 
 @app.route("/__test/state")
@@ -95,6 +148,8 @@ def _test_state():
         "sessions": sessions,
         "metrics": [list(row) for row in rows],
         "counters": counters,
+        "api_requests": dict(api_requests),
+        "tiles": {str(guild_id): Explore.get_space_tiles(guild_id) for guild_id in GUILDS},
     })
 
 
@@ -120,9 +175,12 @@ def _test_returning_player():
 
 
 _inner = Explore.asgi_app
+api_requests = Counter()  # "METHOD /api/..." -> count, so scenarios can assert on round trips
 
 
 async def asgi(scope, receive, send):
+    if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+        api_requests[f"{scope['method']} {scope['path']}"] += 1
     # Same as the Discord URL mapping that routes /socket.io to /explore/socket.io.
     if scope["type"] in ("http", "websocket") and scope.get("path", "").startswith("/socket.io"):
         scope = dict(scope)
