@@ -22,6 +22,7 @@ import logging
 import re
 import math
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from casino_service import CasinoError, default_casino_service, init_casino_tables
 import atexit
 import explore_metrics
@@ -204,6 +205,8 @@ EXPLORE_SAVE_ALLOWED_VARIABLE_IDS = (
 auth_tokens = {}
 AUTH_TOKEN_TTL_SECONDS = 60 * 60 * 24  # 24h
 _auth_lock = threading.Lock()
+# Discord lookups that can run side by side during login (see explore_auth_session).
+_login_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="explore-login")
 
 
 def _cleanup_auth_tokens() -> None:
@@ -1462,13 +1465,11 @@ def _verify_user_in_voice_channel(guild_id: int, user_id: int) -> bool:
 
 # --- Routes ---
 
-@app.route("/api/explore/authenticate", methods=["POST"])
-def explore_authenticate():
-    code = (request.get_json(silent=True) or {}).get("code")
-    if not code:
-        return jsonify({"error": "Missing code"}), 400
+def _exchange_discord_code(code: str) -> tuple[str | None, int]:
+    """Exchange an OAuth code for a Discord access token.
 
-    # Exchange code for token
+    Returns (access_token, upstream_status); upstream_status is 0 when Discord was unreachable.
+    """
     data = {
         "client_id": bot.application_id,
         "client_secret": config("client_secret"),
@@ -1480,14 +1481,28 @@ def explore_authenticate():
         response = requests.post("https://discord.com/api/oauth2/token", data=data, timeout=10)
     except requests.RequestException as exc:
         log(f"Discord token exchange failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return None, 0
+    if response.status_code != 200:
+        return None, response.status_code
+    try:
+        return (response.json() or {}).get("access_token"), 200
+    except ValueError:
+        return None, 502
+
+
+@app.route("/api/explore/authenticate", methods=["POST"])
+def explore_authenticate():
+    """Legacy first login step (clients before /api/explore/auth/session)."""
+    code = (request.get_json(silent=True) or {}).get("code")
+    if not code:
+        return jsonify({"error": "Missing code"}), 400
+
+    access_token, upstream_status = _exchange_discord_code(str(code))
+    if upstream_status == 0:
         return jsonify({"error": "Failed to exchange code for token"}), 502
-    if response.status_code == 200:
-        token_data = response.json()
-        access_token = token_data.get("access_token")
-            
-        return jsonify({"token": access_token})
-    else:
+    if upstream_status != 200:
         return jsonify({"error": "Failed to exchange code for token"}), 500
+    return jsonify({"token": access_token})
 
 
 @app.route("/api/explore/me", methods=["GET"])
@@ -1549,6 +1564,67 @@ def explore_auth_discord_token():
         'auth_token': auth_token,
         'expires_in': AUTH_TOKEN_TTL_SECONDS,
     })
+
+
+@app.route('/api/explore/auth/session', methods=['POST'])
+def explore_auth_session():
+    """Log in with one round trip.
+
+    Takes an OAuth `code` (first login) or a `discord_token` the client already holds (after a
+    bot restart) and returns the Explore auth_token together with everything the client needs
+    to start: profile, story save and quest state.
+    """
+    _cleanup_auth_tokens()
+    data = request.get_json(silent=True) or {}
+    code = data.get('code')
+    discord_token = data.get('discord_token')
+    exchanged = False
+    if code:
+        discord_token, upstream_status = _exchange_discord_code(str(code))
+        if not discord_token:
+            if upstream_status == 0 or upstream_status >= 500:
+                return jsonify({'error': 'Discord is unavailable'}), 502
+            return jsonify({'error': 'Invalid code'}), 401
+        exchanged = True
+    elif not discord_token:
+        return jsonify({'error': 'Missing code or discord_token'}), 400
+    discord_token = str(discord_token)
+
+    # The identity check and the guild list are independent Discord calls: run them side by side.
+    guilds_future = _login_executor.submit(_fetch_discord_user_guild_ids, discord_token)
+    d_user = _verify_discord_user_token(discord_token)
+    if not d_user:
+        guilds_future.cancel()
+        return jsonify({'error': 'Invalid Discord token'}), 401
+    try:
+        guild_ids = guilds_future.result(timeout=15)
+    except Exception:
+        guild_ids = set()
+
+    user_id = int(d_user['id'])
+    username = d_user.get('username') or d_user.get('global_name') or str(user_id)
+    auth_token = _issue_explore_auth_token(
+        user_id=user_id,
+        username=username,
+        guild_ids=guild_ids,
+        discord_token=discord_token,
+    )
+    has_save, save_data = get_explore_save_data(user_id)
+    payload = {
+        'auth_token': auth_token,
+        'expires_in': AUTH_TOKEN_TTL_SECONDS,
+        'user': {
+            'id': str(user_id),
+            'name': username,
+            'skin_id': get_user_skin(user_id),
+        },
+        'save': {'has_save': has_save, **save_data},
+        'quests': build_quest_state_payload(user_id),
+    }
+    if exchanged:
+        # The client hands this to the Discord SDK; a token it sent us is not echoed back.
+        payload['discord_token'] = discord_token
+    return jsonify(payload)
 
 
 @app.route('/api/explore/servers', methods=['GET'])

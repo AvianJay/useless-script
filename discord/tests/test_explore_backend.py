@@ -338,6 +338,100 @@ class HttpRouteTests(ExploreBackendTestCase):
         self.assertEqual(response.status_code, 502)
 
 
+class LoginSessionTests(ExploreBackendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        self.exchange = MagicMock(return_value=SimpleNamespace(status_code=200, json=lambda: {"access_token": "discord-abc"}))
+        self.verify = MagicMock(return_value={"id": "42", "username": "tester"})
+        self.guilds = MagicMock(return_value={"111", "222"})
+        for name, value in (
+            ("_verify_discord_user_token", self.verify),
+            ("_fetch_discord_user_guild_ids", self.guilds),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(Explore.requests, "post", self.exchange)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_code_login_returns_everything_in_one_response(self):
+        Explore.set_user_skin(42, "People1:0")
+        Explore.set_explore_save_data(42, {"map_id": 11, "x": 23, "y": 23, "switches": {"4": True}})
+        Explore.set_user_data(0, 42, Explore.EXPLORE_QUESTS_KEY, ["vill_rat"])
+
+        response = self.client.post("/api/explore/auth/session", json={"code": "abc"})
+        body = response.get_json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["discord_token"], "discord-abc")
+        self.assertEqual(body["user"], {"id": "42", "name": "tester", "skin_id": "People1:0"})
+        self.assertTrue(body["save"]["has_save"])
+        self.assertEqual(body["save"]["switches"], {"4": True})
+        self.assertEqual(body["quests"]["completed"], ["vill_rat"])
+        entry = Explore.auth_tokens[body["auth_token"]]
+        self.assertEqual(entry["user_id"], 42)
+        self.assertEqual(entry["guild_ids"], {"111", "222"})
+        self.assertEqual(entry["discord_token"], "discord-abc")
+        self.exchange.assert_called_once()
+        self.verify.assert_called_once_with("discord-abc")
+        self.guilds.assert_called_once_with("discord-abc")
+
+    async def test_new_player_gets_an_empty_save(self):
+        body = self.client.post("/api/explore/auth/session", json={"code": "abc"}).get_json()
+        self.assertFalse(body["save"]["has_save"])
+        self.assertEqual(body["quests"]["completed"], [])
+
+    async def test_discord_token_login_skips_the_exchange_and_is_not_echoed(self):
+        response = self.client.post("/api/explore/auth/session", json={"discord_token": "discord-abc"})
+        body = response.get_json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("discord_token", body)
+        self.assertIn(body["auth_token"], Explore.auth_tokens)
+        self.exchange.assert_not_called()
+
+    async def test_rejected_code_is_unauthorized(self):
+        self.exchange.return_value = SimpleNamespace(status_code=400, json=lambda: {"error": "invalid_grant"})
+        response = self.client.post("/api/explore/auth/session", json={"code": "stale"})
+
+        self.assertEqual(response.status_code, 401)
+        self.verify.assert_not_called()
+        self.assertEqual(Explore.auth_tokens, {})
+
+    async def test_unreachable_discord_is_a_gateway_error(self):
+        self.exchange.side_effect = Explore.requests.ConnectionError("down")
+        response = self.client.post("/api/explore/auth/session", json={"code": "abc"})
+        self.assertEqual(response.status_code, 502)
+
+    async def test_expired_discord_token_is_unauthorized(self):
+        self.verify.return_value = None
+        response = self.client.post("/api/explore/auth/session", json={"discord_token": "expired"})
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(Explore.auth_tokens, {})
+
+    async def test_missing_credentials_is_a_bad_request(self):
+        response = self.client.post("/api/explore/auth/session", json={})
+        self.assertEqual(response.status_code, 400)
+
+    async def test_guild_lookup_failure_still_logs_in(self):
+        self.guilds.side_effect = RuntimeError("boom")
+        response = self.client.post("/api/explore/auth/session", json={"code": "abc"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Explore.auth_tokens[response.get_json()["auth_token"]]["guild_ids"], set())
+
+    async def test_legacy_authenticate_keeps_its_response_shape(self):
+        response = self.client.post("/api/explore/authenticate", json={"code": "abc"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"token": "discord-abc"})
+
+        self.exchange.return_value = SimpleNamespace(status_code=400, json=lambda: {})
+        self.assertEqual(self.client.post("/api/explore/authenticate", json={"code": "abc"}).status_code, 500)
+
+
 class EntryPageTests(ExploreBackendTestCase):
     INDEX = b'<!DOCTYPE html>\n<html>\n<head>\n<link rel="stylesheet" href="css/game.css">\n</head>\n<body></body>\n</html>\n'
 
