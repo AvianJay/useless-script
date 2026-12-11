@@ -30,6 +30,18 @@ LAST_SEEN_DAY_KEY = "explore_last_seen_day"
 
 PLATFORMS = ("desktop", "mobile")
 BOOT_PHASES = ("scripts", "engine", "auth", "gate", "ready")
+# 登入流程每完成一步的時間點（同樣是距離頁面開始載入的累計毫秒）。auth 是登入流程的終點。
+# 前端只會送它那個版本實際有的步驟，見 login_step_buckets。
+LOGIN_MARKS = (
+    "login_start",     # 開始登入
+    "login_status",    # 取得 client id（/api/status）
+    "login_sdk",       # Discord SDK 就緒（載入 SDK 與握手）
+    "login_code",      # Discord 授權完成，拿到 OAuth code
+    "login_exchange",  # 伺服器用 code 換到 Discord token（/api/explore/authenticate）
+    "login_rpc",       # Discord 用戶端驗證 token 完成（commands.authenticate）
+    "login_token",     # 拿到 Explore 的 auth_token
+    "auth",
+)
 BOOT_MAX_MS = 10 * 60 * 1000
 
 _DURATION_BUCKETS = (
@@ -96,19 +108,28 @@ def bucket_return_gap(last_seen_day: str | None, today: str) -> str:
     return "d31_plus"
 
 
-def parse_boot_values(raw) -> dict[str, int]:
-    """驗證客戶端回報的開機時間（距離頁面開始載入的累計毫秒），回傳 phase -> 毫秒。"""
+def _parse_ms_values(raw, names) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
     result: dict[str, int] = {}
-    for phase in BOOT_PHASES:
-        value = raw.get(phase)
+    for name in names:
+        value = raw.get(name)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         if value != value or value < 0 or value > BOOT_MAX_MS:  # NaN 或超出合理範圍
             continue
-        result[phase] = int(value)
+        result[name] = int(value)
     return result
+
+
+def parse_boot_values(raw) -> dict[str, int]:
+    """驗證客戶端回報的開機時間（距離頁面開始載入的累計毫秒），回傳 phase -> 毫秒。"""
+    return _parse_ms_values(raw, BOOT_PHASES)
+
+
+def parse_login_values(raw) -> dict[str, int]:
+    """同 parse_boot_values，但只收 LOGIN_MARKS。"""
+    return _parse_ms_values(raw, LOGIN_MARKS)
 
 
 def parse_boot_phases(raw) -> dict[str, str]:
@@ -130,6 +151,26 @@ def boot_step_buckets(values: dict[str, int]) -> dict[str, str]:
         if delta < 0:
             continue
         result[f"{prev}_to_{phase}"] = bucket_boot_ms(delta)
+    return result
+
+
+def _login_step_name(mark: str) -> str:
+    return mark[len("login_"):] if mark.startswith("login_") else mark
+
+
+def login_step_buckets(values: dict[str, int]) -> dict[str, str]:
+    """登入流程中，依時間排序後相鄰兩個 mark 之間花的時間，另加 total（login_start → auth）。
+
+    不同版本的登入流程步驟和順序不同（例如合併後的登入沒有 status），
+    所以不照固定順序配對，而是照實際發生的時間排序。
+    回傳 "<前>_to_<後>" -> bucket，名稱去掉 login_ 前綴，例如 "sdk_to_code"。
+    """
+    ordered = sorted(values.items(), key=lambda item: (item[1], LOGIN_MARKS.index(item[0])))
+    result: dict[str, str] = {}
+    for (prev, start), (mark, end) in zip(ordered, ordered[1:]):
+        result[f"{_login_step_name(prev)}_to_{_login_step_name(mark)}"] = bucket_boot_ms(end - start)
+    if "login_start" in values and "auth" in values and values["auth"] >= values["login_start"]:
+        result["total"] = bucket_boot_ms(values["auth"] - values["login_start"])
     return result
 
 
@@ -248,6 +289,20 @@ def record_boot(buffer: MetricsBuffer, platform: str, raw_phases) -> int:
     for step, bucket in boot_step_buckets(values).items():
         buffer.incr("boot_step_ms", f"{platform}:{step}", bucket)
     return len(values)
+
+
+def record_login(buffer: MetricsBuffer, platform: str, raw_marks) -> int:
+    """記錄登入流程各步驟花的時間（login_step_ms），回傳記錄的步驟數。"""
+    platform = normalize_platform(platform)
+    steps = login_step_buckets(parse_login_values(raw_marks))
+    for step, bucket in steps.items():
+        buffer.incr("login_step_ms", f"{platform}:{step}", bucket)
+    return len(steps)
+
+
+def record_launch(buffer: MetricsBuffer, platform, from_discord: bool) -> None:
+    """入口頁被載入一次。和 session_start、boot_ms 的 ready 比較，就能看出多少人在登入或開機途中離開。"""
+    buffer.incr("launch", normalize_platform(platform), "discord" if from_discord else "other")
 
 
 def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str, str, int]]:

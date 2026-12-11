@@ -28,7 +28,7 @@ node driver.mjs scenarios/cache.mjs
 |---|---|
 | `boot` | 開發模式開機：不用點擊就進大廳、Effekseer 在進大廳後才載入、動畫特效仍會顯示 |
 | `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
-| `integration` | 假 SDK 登入 → Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
+| `integration` | 假 SDK 登入 → Socket 加入房間 → 量測寫入（前端有記錄登入步驟時，也檢查 `login_step_ms`）→ 版面支援 → token 更新 → bot 重啟後自動重連 |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
