@@ -690,6 +690,69 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.assertEqual(Explore._load_furniture_catalog(str(path))["neg"]["unlock"], 0)
 
 
+class EntryPageTests(ExploreBackendTestCase):
+    INDEX = b'<!DOCTYPE html>\n<html>\n<head>\n<link rel="stylesheet" href="css/game.css">\n</head>\n<body></body>\n</html>\n'
+
+    def setUp(self):
+        super().setUp()
+        game_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(game_dir.cleanup)
+        self.index_path = Path(game_dir.name) / "index.html"
+        self.index_path.write_bytes(self.INDEX)
+        dir_patch = patch.object(Explore, "EXPLORE_GAME_DIR", game_dir.name)
+        dir_patch.start()
+        self.addCleanup(dir_patch.stop)
+        self.client = Explore.app.test_client()
+        self.base = f'<base href="build/{Explore.EXPLORE_BUILD_ID}/">'.encode()
+
+    async def test_entry_page_is_served_in_place_with_a_versioned_base(self):
+        # Discord's proxy follows redirects itself, so the entry page must not rely on one.
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "text/html")
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        self.assertEqual(response.data, self.INDEX.replace(b"<head>", b"<head>" + self.base, 1))
+
+    async def test_versioned_index_has_no_base(self):
+        response = self.client.get(f"/explore/build/{Explore.EXPLORE_BUILD_ID}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("immutable", response.headers["Cache-Control"])
+        self.assertEqual(response.data, self.INDEX)
+        response.close()
+
+    async def test_index_without_head_falls_back_to_the_build_redirect(self):
+        self.index_path.write_bytes(b"<!DOCTYPE html><title>x</title>")
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], f"build/{Explore.EXPLORE_BUILD_ID}/")
+        self.assertIn("no-store", response.headers["Cache-Control"])
+
+    async def test_missing_index_is_not_found(self):
+        self.index_path.unlink()
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("no-store", response.headers["Cache-Control"])
+
+    async def test_entry_page_loads_are_counted_as_launches(self):
+        self.client.get("/explore/?instance_id=i-1&platform=mobile")
+        self.client.get("/explore/?instance_id=i-2&platform=desktop")
+        self.client.get("/explore/?instance_id=i-3&platform=desktop")
+        self.client.get("/explore/")
+        self.client.head("/explore/?instance_id=i-4&platform=desktop")
+        self.client.get(f"/explore/build/{Explore.EXPLORE_BUILD_ID}/?instance_id=i-5").close()
+
+        launches = {key: count for key, count in self.metric_rows().items() if key[0] == "launch"}
+        self.assertEqual(launches, {
+            ("launch", "mobile", "discord"): 1,
+            ("launch", "desktop", "discord"): 2,
+            ("launch", "unknown", "other"): 1,
+        })
+
+
 class MetricsTests(ExploreBackendTestCase):
     async def test_buckets(self):
         self.assertEqual(explore_metrics.bucket_duration_seconds(5), "lt30s")
@@ -786,6 +849,67 @@ class MetricsTests(ExploreBackendTestCase):
             explore_metrics.boot_step_buckets({"gate": 9000, "ready": 8000}),
             {},
         )
+
+    async def test_login_steps_follow_the_order_the_marks_happened(self):
+        # 現行的登入：status → SDK → 授權 → 換 token → 用戶端驗證 → Explore token → /me
+        current = {
+            "login_start": 1700, "login_status": 2100, "login_sdk": 2600, "login_code": 3900,
+            "login_exchange": 4500, "login_rpc": 5200, "login_token": 6000, "auth": 6300,
+        }
+        self.assertEqual(explore_metrics.login_step_buckets(current), {
+            "start_to_status": "lt1s",
+            "status_to_sdk": "lt1s",
+            "sdk_to_code": "1s_2s",
+            "code_to_exchange": "lt1s",
+            "exchange_to_rpc": "lt1s",
+            "rpc_to_token": "lt1s",
+            "token_to_auth": "lt1s",
+            "total": "3s_5s",
+        })
+        # 合併後的登入：沒有 status、exchange，用戶端驗證排在拿到 token 之後
+        merged = {"login_start": 100, "login_sdk": 900, "login_code": 2000, "login_token": 2600, "login_rpc": 3100, "auth": 9000}
+        self.assertEqual(explore_metrics.login_step_buckets(merged), {
+            "start_to_sdk": "lt1s",
+            "sdk_to_code": "1s_2s",
+            "code_to_token": "lt1s",
+            "token_to_rpc": "lt1s",
+            "rpc_to_auth": "5s_8s",
+            "total": "8s_12s",
+        })
+
+    async def test_login_marks_are_validated(self):
+        values = explore_metrics.parse_login_values({
+            "login_start": 1000, "login_sdk": -5, "login_code": float("nan"), "login_token": True,
+            "auth": "9000", "scripts": 10, "login_evil": 1, "login_rpc": 10 ** 9,
+        })
+        self.assertEqual(values, {"login_start": 1000})
+        self.assertEqual(explore_metrics.login_step_buckets(values), {})
+        self.assertEqual(explore_metrics.parse_login_values(["login_start"]), {})
+
+    async def test_login_report_is_accepted_once_per_connection(self):
+        sid = self.add_session(room="111")
+        marks = {"scripts": 400, "login_start": 1700, "login_sdk": 2600, "auth": 15000}
+        await Explore.on_telemetry_login(sid, {"marks": marks})
+        await Explore.on_telemetry_login(sid, {"marks": marks})
+        await Explore.on_telemetry_login("unknown-sid", {"marks": marks})
+        await Explore.on_telemetry_login(self.add_session(sid="sid-2"), "nope")
+
+        login = {key: count for key, count in self.metric_rows().items() if key[0] == "login_step_ms"}
+        self.assertEqual(login, {
+            ("login_step_ms", "desktop:start_to_sdk", "lt1s"): 1,
+            ("login_step_ms", "desktop:sdk_to_auth", "12s_20s"): 1,
+            ("login_step_ms", "desktop:total", "12s_20s"): 1,
+        })
+
+    async def test_login_and_boot_reports_are_independent(self):
+        sid = self.add_session(room="111")
+        await Explore.on_telemetry_login(sid, {"marks": {"login_start": 1700, "auth": 2500}})
+        await Explore.on_telemetry_boot(sid, {"phases": {"engine": 1600, "auth": 2500, "gate": 4000, "ready": 6000}})
+
+        rows = self.metric_rows()
+        self.assertEqual(rows[("login_step_ms", "desktop:total", "lt1s")], 1)
+        self.assertEqual(rows[("boot_step_ms", "desktop:engine_to_auth", "lt1s")], 1)
+        self.assertEqual(rows[("boot_ms", "desktop:ready", "5s_8s")], 1)
 
     async def test_connect_records_platform_and_rejects_unknown_token(self):
         token = Explore._issue_explore_auth_token(42, "tester", set())

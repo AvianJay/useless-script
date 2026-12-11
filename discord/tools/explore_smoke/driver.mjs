@@ -76,7 +76,9 @@ try {
       errors.push("CONSOLE " + msg.params.args.map((a) => a.value ?? a.description).join(" ").slice(0, 300));
     }
     if (msg.method === "Network.responseReceived") {
-      requests.push({ url: msg.params.response.url, status: msg.params.response.status });
+      const { url, status, headers = {} } = msg.params.response;
+      const cacheControl = Object.entries(headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] || "";
+      requests.push({ url, status, cacheControl, type: msg.params.type });
     }
     for (const fn of listeners.get(msg.method) || []) fn(msg.params);
   };
