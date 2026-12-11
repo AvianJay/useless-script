@@ -2079,13 +2079,38 @@ def serve_game_files(path):
     return _set_explore_no_store(response)
 
 
+_HTML_HEAD_OPEN = re.compile(rb"<head(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _explore_entry_page() -> bytes | None:
+    """index.html with a relative <base> pointing at the versioned build, or None without <head>."""
+    with open(os.path.join(EXPLORE_GAME_DIR, "index.html"), "rb") as fh:
+        page = fh.read()
+    head = _HTML_HEAD_OPEN.search(page)
+    if head is None:
+        return None
+    # EXPLORE_BUILD_ID is a commit hash or "runtime-<hex>", so it needs no escaping.
+    base = f'<base href="build/{EXPLORE_BUILD_ID}/">'.encode("ascii")
+    return page[:head.end()] + base + page[head.end():]
+
+
 @app.route("/explore/")
 def serve_game_index():
-    # Keep this redirect relative: Discord Activities proxy this URL through
-    # their own origin, so an absolute /explore/... Location can be remapped
-    # to the wrong upstream path.
-    response = redirect(f"build/{EXPLORE_BUILD_ID}/", code=302)
-    return _set_explore_no_store(response)
+    # Discord's Activity proxy follows redirects itself and keeps the iframe at "/", so a
+    # redirect to build/<id>/ never reaches the browser and every relative asset URL resolves
+    # against "/", landing on the uncached compatibility route above. Serve the entry page
+    # here instead, with a relative <base> so assets resolve to build/<id>/ both under "/"
+    # (Discord) and under "/explore/" (opened directly). Absolute paths such as /api/... and
+    # /socket.io are not affected by <base>.
+    try:
+        page = _explore_entry_page()
+    except FileNotFoundError:
+        return _set_explore_no_store(app.response_class(status=404))
+    if page is None:
+        log("Explore index.html has no <head>; falling back to the build redirect",
+            level=logging.WARNING, module_name="Explore")
+        return _set_explore_no_store(redirect(f"build/{EXPLORE_BUILD_ID}/", code=302))
+    return _set_explore_no_store(app.response_class(page, mimetype="text/html"))
 
 # --- Socket.IO Events (ASGI) ---
 

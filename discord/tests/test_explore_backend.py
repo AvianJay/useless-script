@@ -338,6 +338,54 @@ class HttpRouteTests(ExploreBackendTestCase):
         self.assertEqual(response.status_code, 502)
 
 
+class EntryPageTests(ExploreBackendTestCase):
+    INDEX = b'<!DOCTYPE html>\n<html>\n<head>\n<link rel="stylesheet" href="css/game.css">\n</head>\n<body></body>\n</html>\n'
+
+    def setUp(self):
+        super().setUp()
+        game_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(game_dir.cleanup)
+        self.index_path = Path(game_dir.name) / "index.html"
+        self.index_path.write_bytes(self.INDEX)
+        dir_patch = patch.object(Explore, "EXPLORE_GAME_DIR", game_dir.name)
+        dir_patch.start()
+        self.addCleanup(dir_patch.stop)
+        self.client = Explore.app.test_client()
+        self.base = f'<base href="build/{Explore.EXPLORE_BUILD_ID}/">'.encode()
+
+    async def test_entry_page_is_served_in_place_with_a_versioned_base(self):
+        # Discord's proxy follows redirects itself, so the entry page must not rely on one.
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "text/html")
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        self.assertEqual(response.data, self.INDEX.replace(b"<head>", b"<head>" + self.base, 1))
+
+    async def test_versioned_index_has_no_base(self):
+        response = self.client.get(f"/explore/build/{Explore.EXPLORE_BUILD_ID}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("immutable", response.headers["Cache-Control"])
+        self.assertEqual(response.data, self.INDEX)
+        response.close()
+
+    async def test_index_without_head_falls_back_to_the_build_redirect(self):
+        self.index_path.write_bytes(b"<!DOCTYPE html><title>x</title>")
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], f"build/{Explore.EXPLORE_BUILD_ID}/")
+        self.assertIn("no-store", response.headers["Cache-Control"])
+
+    async def test_missing_index_is_not_found(self):
+        self.index_path.unlink()
+        response = self.client.get("/explore/")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("no-store", response.headers["Cache-Control"])
+
+
 class MetricsTests(ExploreBackendTestCase):
     async def test_buckets(self):
         self.assertEqual(explore_metrics.bucket_duration_seconds(5), "lt30s")
