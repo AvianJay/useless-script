@@ -76,9 +76,14 @@ GUILD_PUBLIC = 900000000000000002    # not a member, space is public: may enter,
 GUILD_PRIVATE = 900000000000000003   # not a member, space is private: may not enter
 
 
-def _fake_guild(guild_id, name, members=()):
+def _fake_guild(guild_id, name, members=(), plain_members=()):
+    """members get Manage Server (flipped by /__test/set-admin); plain_members are ordinary members."""
     perms = SimpleNamespace(administrator=False, manage_guild=True)  # /__test/set-admin flips this
     admin = SimpleNamespace(guild_permissions=perms)
+    plain = {
+        int(user_id): SimpleNamespace(id=int(user_id), guild_permissions=SimpleNamespace(administrator=False, manage_guild=False))
+        for user_id in plain_members
+    }
     return SimpleNamespace(
         id=guild_id,
         name=name,
@@ -86,12 +91,13 @@ def _fake_guild(guild_id, name, members=()):
         member_count=3,
         voice_client=None,
         smoke_perms=perms,
-        get_member=lambda user_id: admin if int(user_id) in members else None,
+        get_member=lambda user_id: admin if int(user_id) in members else plain.get(int(user_id)),
     )
 
 
 GUILDS = {
-    GUILD_HOME: _fake_guild(GUILD_HOME, "Smoke Home", members=(SMOKE_USER_ID,)),
+    # 5151 is the second player (PEER_USER_ID below), an ordinary member of the home server
+    GUILD_HOME: _fake_guild(GUILD_HOME, "Smoke Home", members=(SMOKE_USER_ID,), plain_members=(5151,)),
     GUILD_PUBLIC: _fake_guild(GUILD_PUBLIC, "Smoke Public"),
     GUILD_PRIVATE: _fake_guild(GUILD_PRIVATE, "Smoke Private"),
 }
@@ -135,6 +141,14 @@ class _FakeBridgeMessage:
 
 class _FakeBridgeChannel:
     id = BRIDGE_CHANNEL_ID
+
+    @property
+    def guild(self):
+        return GUILDS[GUILD_HOME]
+
+    def permissions_for(self, member):
+        # Every member of the home server can read and post here (the real bot asks Discord).
+        return SimpleNamespace(view_channel=True, send_messages=True, read_message_history=True)
 
     async def send(self, content, **kwargs):
         message_id = 70000 + len(bridge_log)
@@ -182,8 +196,8 @@ def _test_state():
         }
     with Explore._session_lock:
         sessions = [
-            {key: sess.get(key) for key in ("user_id", "guild_id", "platform")}
-            for sess in Explore.socket_sessions.values()
+            {"sid": sid, **{key: sess.get(key) for key in ("user_id", "guild_id", "platform")}}
+            for sid, sess in Explore.socket_sessions.items()
         ]
     return jsonify({
         "pid": os.getpid(),
@@ -227,7 +241,11 @@ def _test_peer_start(x, y):
     client = socketio_client.Client()
     for name in _PEER_EVENTS:
         client.on(name, (lambda event: lambda data=None: events.append([event, data]))(name))
-    token = Explore._issue_explore_auth_token(PEER_USER_ID, "peer", {str(GUILD_HOME)})
+    token = Explore._issue_explore_auth_token(
+        PEER_USER_ID, "peer", {str(GUILD_HOME)},
+        # Like a real login: join() re-checks membership with this token (the fake Discord answers).
+        discord_token="smoke-peer",
+    )
     client.connect(
         f"http://127.0.0.1:{port}",
         auth={"token": token, "platform": "desktop"},
@@ -308,6 +326,13 @@ def _test_growth_tick():
 def _test_forget_tokens():
     with Explore._auth_lock:
         Explore.auth_tokens.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/revalidate", methods=["POST"])
+def _test_revalidate():
+    """The every-minute access check (normally part of the growth loop, which is off here)."""
+    asyncio.run_coroutine_threadsafe(Explore._revalidate_space_sockets(), _server_loop).result(10)
     return jsonify({"ok": True})
 
 
