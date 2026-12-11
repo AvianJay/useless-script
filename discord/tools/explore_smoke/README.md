@@ -19,6 +19,7 @@ node driver.mjs scenarios/boot.mjs
 node driver.mjs scenarios/village.mjs
 node driver.mjs scenarios/integration.mjs
 node driver.mjs scenarios/story.mjs
+node driver.mjs scenarios/cache.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -29,6 +30,7 @@ node driver.mjs scenarios/story.mjs
 | `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
 | `integration` | 假 SDK 登入 → Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
+| `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
 環境變數：
 
@@ -41,7 +43,8 @@ node driver.mjs scenarios/story.mjs
 
 - `mock_backend.py` 匯入正式的 `Explore` 模組，把資料庫換成暫存檔，並把 Discord 的
   OAuth 交換與使用者查詢換成假資料；其餘對外請求一律丟出例外。另外提供 `/__test/*`
-  路由讓情境讀取狀態、清除 token。
+  路由讓情境讀取狀態、清除 token。`/__discord/` 模擬 Activity 的網域：根對應
+  `/` → `/explore`，而且像 Discord 的代理一樣自己跟轉址，瀏覽器看不到 302。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
 - `driver.mjs` 透過 Chrome DevTools Protocol 操作頁面。
@@ -51,6 +54,7 @@ node driver.mjs scenarios/story.mjs
 通過不代表在 Discord 裡沒問題。以下只能用真的 Discord 與實機確認：
 
 - 真實 Discord 用戶端的 SDK 行為（授權視窗、方向鎖、子母畫面、安全區的實際數值）
-- Discord 代理（`discordsays.com`）對轉址、快取與 WebSocket 的處理
+- Discord 代理（`discordsays.com`）的實際行為：`cache` 只模擬了「自己跟轉址」這一點，
+  代理改寫的標頭、注入的 shim 與 WebSocket 處理仍要在 Discord 裡確認
 - 手機上的效能、溫度、鍵盤與背景切換
 - 伺服器空間（需要 bot 在該伺服器內）；目前只測全域大廳

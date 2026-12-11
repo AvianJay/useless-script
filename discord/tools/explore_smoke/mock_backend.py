@@ -10,6 +10,7 @@ import asyncio
 import os
 import sqlite3
 import sys
+import urllib.parse
 from contextlib import closing
 from pathlib import Path
 
@@ -121,10 +122,50 @@ def _test_returning_player():
 
 _inner = Explore.asgi_app
 
+# Stands in for the Activity origin (https://<app id>.discordsays.com/) with the root URL
+# mapping "/" -> "<backend>/explore". Like Discord's proxy, it follows redirects itself, so
+# the browser never sees them and the page stays at /__discord/.
+DISCORD_ROOT = "/__discord"
+_REDIRECTS = {301, 302, 303, 307, 308}
+
+
+async def _no_body():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+async def _fetch_inner(scope):
+    start, chunks = {}, []
+
+    async def capture(message):
+        if message["type"] == "http.response.start":
+            start.update(message)
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    await _inner(scope, _no_body, capture)
+    return start, b"".join(chunks)
+
+
+async def _discord_proxy(scope, send):
+    upstream = "/explore" + scope["path"][len(DISCORD_ROOT):]
+    for _ in range(5):
+        inner = dict(scope, path=upstream, raw_path=upstream.encode())
+        start, body = await _fetch_inner(inner)
+        location = dict(start.get("headers", [])).get(b"location")
+        if start.get("status") not in _REDIRECTS or not location:
+            break
+        upstream = urllib.parse.urlsplit(urllib.parse.urljoin(upstream, location.decode())).path
+    await send(start)
+    await send({"type": "http.response.body", "body": body})
+
 
 async def asgi(scope, receive, send):
+    path = scope.get("path", "")
+    if scope["type"] == "http" and (path == DISCORD_ROOT or path.startswith(DISCORD_ROOT + "/")):
+        await _discord_proxy(scope, send)
+        return
     # Same as the Discord URL mapping that routes /socket.io to /explore/socket.io.
-    if scope["type"] in ("http", "websocket") and scope.get("path", "").startswith("/socket.io"):
+    if scope["type"] in ("http", "websocket") and path.startswith("/socket.io"):
         scope = dict(scope)
         scope["path"] = "/explore" + scope["path"]
         scope["raw_path"] = scope["path"].encode()
