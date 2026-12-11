@@ -195,8 +195,8 @@ def _test_state():
         }
     with Explore._session_lock:
         sessions = [
-            {key: sess.get(key) for key in ("user_id", "guild_id", "platform")}
-            for sess in Explore.socket_sessions.values()
+            {"sid": sid, **{key: sess.get(key) for key in ("user_id", "guild_id", "platform")}}
+            for sid, sess in Explore.socket_sessions.items()
         ]
     return jsonify({
         "pid": os.getpid(),
@@ -325,6 +325,13 @@ def _test_growth_tick():
 def _test_forget_tokens():
     with Explore._auth_lock:
         Explore.auth_tokens.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/revalidate", methods=["POST"])
+def _test_revalidate():
+    """The every-minute access check (normally part of the growth loop, which is off here)."""
+    asyncio.run_coroutine_threadsafe(Explore._revalidate_space_sockets(), _server_loop).result(10)
     return jsonify({"ok": True})
 
 
