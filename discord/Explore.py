@@ -211,21 +211,78 @@ class _ThreadPoolWsgiToAsgiInstance(WsgiToAsgiInstance):
     )
 
 
-class ThreadPoolWsgiToAsgi(WsgiToAsgi):
-    """和 WsgiToAsgi 相同，但路徑符合 prefixes 的請求在執行緒池裡跑，彼此不用排隊；其餘照舊。"""
+# Explore 的 HTTP 請求都是小 JSON（登入、存檔、商店、任務），用不到大內文。
+# asgiref 的 WsgiToAsgi 會先把整個內文收完（超過 64 KiB 就寫進暫存檔）才交給 Flask，
+# Hypercorn 的 wsgi_max_body_size 只管 WSGI 模式，所以上限要在這裡、收內文之前就擋。
+EXPLORE_MAX_BODY_BYTES = 64 * 1024
 
-    def __init__(self, wsgi_application, prefixes=("/",)):
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _declared_content_length(scope) -> int | None:
+    for name, value in scope.get("headers") or ():
+        if name.lower() == b"content-length":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+async def _send_body_too_large(send) -> None:
+    body = b'{"error": "Request body too large"}'
+    await send({
+        "type": "http.response.start",
+        "status": 413,
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+class ThreadPoolWsgiToAsgi(WsgiToAsgi):
+    """和 WsgiToAsgi 相同，但路徑符合 prefixes 的請求在執行緒池裡跑，彼此不用排隊；其餘照舊。
+    有給 max_body_bytes 時，這些請求的內文超過上限就直接回 413，不會整個收進來。"""
+
+    def __init__(self, wsgi_application, prefixes=("/",), max_body_bytes=None):
         super().__init__(wsgi_application)
         self.prefixes = tuple(prefixes)
+        self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope, receive, send):
         threaded = scope.get("type") == "http" and str(scope.get("path") or "").startswith(self.prefixes)
         instance = _ThreadPoolWsgiToAsgiInstance if threaded else WsgiToAsgiInstance
-        await instance(self.wsgi_application)(scope, receive, send)
+        limit = self.max_body_bytes if threaded else None
+        if limit is not None:
+            declared = _declared_content_length(scope)
+            if declared is not None and declared > limit:
+                await _send_body_too_large(send)
+                return
+            receive = self._limit_receive(receive, limit)
+        try:
+            await instance(self.wsgi_application)(scope, receive, send)
+        except _BodyTooLarge:
+            # 只會在收內文時發生，那時 Flask 還沒開始處理，也還沒送出任何回應
+            await _send_body_too_large(send)
+
+    @staticmethod
+    def _limit_receive(receive, limit):
+        received = 0
+
+        async def limited():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body") or b"")
+            if received > limit:
+                raise _BodyTooLarge()
+            return message
+
+        return limited
 
 
 # Compose ASGI app: Socket.IO first, then fall through to Flask (WSGI wrapped into ASGI)
-flask_asgi = ThreadPoolWsgiToAsgi(app, EXPLORE_PATH_PREFIXES)
+flask_asgi = ThreadPoolWsgiToAsgi(app, EXPLORE_PATH_PREFIXES, EXPLORE_MAX_BODY_BYTES)
 
 # socketio_path must NOT start with '/'
 asgi_app = socketio_asgi.ASGIApp(sio, other_asgi_app=flask_asgi, socketio_path="explore/socket.io")
@@ -268,6 +325,62 @@ AUTH_TOKEN_TTL_SECONDS = 60 * 60 * 24  # 24h
 _auth_lock = threading.Lock()
 # Discord lookups that can run side by side during login (see explore_auth_session).
 _login_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="explore-login")
+
+# --- 登入入口的流量上限 ---
+# 登入端點會把請求帶來的 code／token 轉給 Discord 驗證，假的 token 會讓 Discord 回 401。
+# Discord 對同一個 IP「10 分鐘內 10,000 個 401／403／429」會暫時封鎖整個 IP，bot 本身也用這個 IP，
+# 所以要限制登入轉給 Discord 的速度。活動的請求都經過 Discord 的代理，看不到玩家 IP，只能整體計算。
+# 一次登入最多送兩個可能被拒的請求（身分和伺服器清單），每秒 3 次 → 10 分鐘最多約 3,700 個。
+LOGIN_RATE_PER_SECOND = 3.0
+LOGIN_RATE_BURST = 60
+# Discord 回應慢時，登入會一直佔著 Explore 的執行緒；最多佔一半，開機、素材和存檔還有執行緒可用。
+LOGIN_MAX_CONCURRENT = FLASK_WORKER_THREADS // 2
+
+
+class _TokenBucket:
+    def __init__(self, rate: float, burst: int, clock=time.monotonic):
+        self.rate = float(rate)
+        self.burst = float(burst)
+        self.clock = clock
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.tokens = self.burst
+            self.updated = self.clock()
+
+    def take(self) -> float:
+        """拿一個額度。拿到回傳 0，拿不到回傳還要等幾秒。"""
+        with self._lock:
+            now = self.clock()
+            self.tokens = min(self.burst, self.tokens + max(0.0, now - self.updated) * self.rate)
+            self.updated = now
+            if self.tokens >= 1:
+                self.tokens -= 1
+                return 0.0
+            return (1 - self.tokens) / self.rate
+
+
+_login_bucket = _TokenBucket(LOGIN_RATE_PER_SECOND, LOGIN_RATE_BURST)
+_login_slots = threading.BoundedSemaphore(LOGIN_MAX_CONCURRENT)
+
+
+def _login_entry_guard(fn):
+    """會把玩家給的憑證轉給 Discord 的端點都要經過這裡。被擋時回 503／429（不是 401），
+    用戶端的重新驗證會把它當成暫時失敗，稍後再試。"""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _login_slots.acquire(blocking=False):
+            return jsonify({"error": "Login is busy"}), 503, {"Retry-After": "1"}
+        try:
+            wait = _login_bucket.take()
+            if wait > 0:
+                return jsonify({"error": "Too many logins"}), 429, {"Retry-After": str(max(1, math.ceil(wait)))}
+            return fn(*args, **kwargs)
+        finally:
+            _login_slots.release()
+    return wrapper
 
 
 def _cleanup_auth_tokens() -> None:
@@ -2227,6 +2340,7 @@ def _exchange_discord_code(code: str) -> tuple[str | None, int]:
 
 
 @app.route("/api/explore/authenticate", methods=["POST"])
+@_login_entry_guard
 def explore_authenticate():
     """Legacy first login step (clients before /api/explore/auth/session)."""
     code = (request.get_json(silent=True) or {}).get("code")
@@ -2275,6 +2389,7 @@ def explore_my_save_data():
 
 
 @app.route('/api/explore/auth/discord-token', methods=['POST'])
+@_login_entry_guard
 def explore_auth_discord_token():
     """Verify a Discord user token and exchange it for an Explore auth_token."""
     _cleanup_auth_tokens()
@@ -2304,6 +2419,7 @@ def explore_auth_discord_token():
 
 
 @app.route('/api/explore/auth/session', methods=['POST'])
+@_login_entry_guard
 def explore_auth_session():
     """Log in with one round trip.
 
@@ -2635,6 +2751,7 @@ def explore_set_my_skin():
     return jsonify({'success': True, 'skin_id': skin_id})
 
 @app.route("/api/explore/skin", methods=["GET", "POST"])
+@_login_entry_guard
 def explore_save_skin():
     # Similar auth check needed
     auth_header = request.headers.get('Authorization')
@@ -2699,13 +2816,14 @@ def explore_guild_icon(guild_id):
             return cached[1], 200, {'Content-Type': cached[2], 'Cache-Control': f'public, max-age={ICON_CACHE_TTL_SECONDS}'}
 
     try:
-        resp = requests.get(guild.icon.url, timeout=ICON_FETCH_TIMEOUT_SECONDS, stream=True)
-        if resp.status_code != 200:
-            return jsonify({"error": "Upstream error"}), 502
-        content_type = resp.headers.get('Content-Type', 'image/png')
-        if not content_type.startswith('image/'):
-            content_type = 'image/png'
-        body = resp.raw.read(ICON_MAX_BYTES + 1, decode_content=True)
+        # stream=True 只讀了標頭；用 with 確保錯誤、過大或讀到一半時連線都會關掉
+        with requests.get(guild.icon.url, timeout=ICON_FETCH_TIMEOUT_SECONDS, stream=True) as resp:
+            if resp.status_code != 200:
+                return jsonify({"error": "Upstream error"}), 502
+            content_type = resp.headers.get('Content-Type', 'image/png')
+            if not content_type.startswith('image/'):
+                content_type = 'image/png'
+            body = resp.raw.read(ICON_MAX_BYTES + 1, decode_content=True)
     except requests.RequestException:
         return jsonify({"error": "Upstream error"}), 502
     if len(body) > ICON_MAX_BYTES:

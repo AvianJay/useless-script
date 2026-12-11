@@ -69,6 +69,27 @@ def fake_bridge_channel(guild_id, rights=None, channel_id=555, **extra):
     return SimpleNamespace(id=channel_id, guild=guild, permissions_for=permissions_for, **extra)
 
 
+class _FakeRaw:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.closed = False
+
+    def read(self, amt=None, decode_content=None):
+        return self.data if amt is None else self.data[:amt]
+
+    def close(self):
+        self.closed = True
+
+
+def fake_icon_response(body: bytes, status: int = 200, content_type: str = "image/png"):
+    """真的 requests.Response（關閉行為和 requests 一樣），內文來自假的 raw。"""
+    response = Explore.requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = content_type
+    response.raw = _FakeRaw(body)
+    return response
+
+
 class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # database.py leaves SQLite handles to the garbage collector, which keeps the file
@@ -90,6 +111,10 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             Explore._icon_cache,
         ):
             store.clear()
+        # 登入流量上限是整個程序共用的；每個測試從滿額開始
+        login_bucket = getattr(Explore, "_login_bucket", None)
+        if login_bucket is not None:
+            login_bucket.reset()
 
         self.economy = FakeEconomy()
         self.metrics = explore_metrics.MetricsBuffer(lambda: database.db.db_path, "testbuild", flush_interval=3600)
@@ -332,10 +357,7 @@ class HttpRouteTests(ExploreBackendTestCase):
 
     async def test_guild_icon_uses_timeout_and_caches(self):
         guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="abc", url="https://cdn.example/icon.png"))
-        upstream = MagicMock()
-        upstream.status_code = 200
-        upstream.headers = {"Content-Type": "image/png"}
-        upstream.raw.read.return_value = b"PNGDATA"
+        upstream = fake_icon_response(b"PNGDATA")
         with patch.object(Explore.bot, "get_guild", return_value=guild), \
                 patch.object(Explore.requests, "get", return_value=upstream) as fake_get:
             first = self.client.get("/api/explore/icon/guild/111")
@@ -349,14 +371,27 @@ class HttpRouteTests(ExploreBackendTestCase):
 
     async def test_guild_icon_rejects_oversized_body(self):
         guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="big", url="https://cdn.example/icon.png"))
-        upstream = MagicMock()
-        upstream.status_code = 200
-        upstream.headers = {"Content-Type": "image/png"}
-        upstream.raw.read.return_value = b"x" * (Explore.ICON_MAX_BYTES + 1)
+        upstream = fake_icon_response(b"x" * (Explore.ICON_MAX_BYTES + 1))
         with patch.object(Explore.bot, "get_guild", return_value=guild), \
                 patch.object(Explore.requests, "get", return_value=upstream):
             response = self.client.get("/api/explore/icon/guild/111")
         self.assertEqual(response.status_code, 502)
+
+    async def test_guild_icon_closes_the_upstream_response(self):
+        # stream=True 的回應要關掉，連線才會釋放：成功、上游錯誤、過大三條路都一樣
+        cases = (
+            ("ok", fake_icon_response(b"PNGDATA"), 200),
+            ("upstream-error", fake_icon_response(b"", status=500), 502),
+            ("too-big", fake_icon_response(b"x" * (Explore.ICON_MAX_BYTES + 1)), 502),
+        )
+        for key, upstream, expected in cases:
+            with self.subTest(key):
+                guild = SimpleNamespace(id=111, icon=SimpleNamespace(key=key, url="https://cdn.example/icon.png"))
+                with patch.object(Explore.bot, "get_guild", return_value=guild), \
+                        patch.object(Explore.requests, "get", return_value=upstream):
+                    response = self.client.get("/api/explore/icon/guild/111")
+                self.assertEqual(response.status_code, expected)
+                self.assertTrue(upstream.raw.closed)
 
 
 class LoginSessionTests(ExploreBackendTestCase):
@@ -1619,3 +1654,146 @@ class BridgePermissionTests(ExploreBackendTestCase):
             self.assertIsNone(Explore._get_chat_bridge_channel(self.GUILD))
             await Explore._forward_chat_to_discord(self.GUILD, "p", "hi", "2")
         other.send.assert_not_awaited()
+
+
+async def asgi_post(app, path, chunks, content_length=None):
+    """One POST through an ASGI app; the body arrives in `chunks`. Returns (status, body, chunks the app read)."""
+    sent = []
+    pending = list(chunks)
+    read = []
+
+    async def receive():
+        body = pending.pop(0) if pending else b""
+        read.append(body)
+        return {"type": "http.request", "body": body, "more_body": bool(pending)}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    if content_length is not None:
+        headers.append((b"content-length", str(content_length).encode()))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": headers,
+        "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80),
+    }
+    await app(scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"), read
+
+
+class RequestBodyLimitTests(unittest.IsolatedAsyncioTestCase):
+    """Explore 的請求內文有上限，超過就在收進來之前回 413（review P1：OAuth 請求大小限制）。"""
+
+    def setUp(self):
+        self.calls = []
+
+        def echo_app(environ, start_response):
+            body = environ["wsgi.input"].read()
+            self.calls.append(len(body))
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [str(len(body)).encode()]
+
+        self.app = Explore.ThreadPoolWsgiToAsgi(echo_app, ("/api/explore/",), 1024)
+
+    async def test_declared_oversized_body_is_refused_before_reading(self):
+        status, body, read = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 5000], content_length=5000)
+        self.assertEqual(status, 413)
+        self.assertIn(b"too large", body)
+        self.assertEqual(read, [])
+        self.assertEqual(self.calls, [])
+
+    async def test_streamed_oversized_body_stops_at_the_limit(self):
+        status, _, read = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 600] * 5)
+        self.assertEqual(status, 413)
+        self.assertEqual(len(read), 2)  # 第二塊就超過 1024，不再往下收
+        self.assertEqual(self.calls, [])
+
+    async def test_small_bodies_and_other_site_routes_are_unchanged(self):
+        status, body, _ = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 1024], content_length=1024)
+        self.assertEqual((status, body), (200, b"1024"))
+        # 網站其他模組不在這次的範圍內，維持原本的行為
+        status, body, _ = await asgi_post(self.app, "/dashboard", [b"x" * 5000], content_length=5000)
+        self.assertEqual((status, body), (200, b"5000"))
+
+    async def test_the_site_limits_explore_bodies(self):
+        self.assertEqual(Explore.flask_asgi.max_body_bytes, Explore.EXPLORE_MAX_BODY_BYTES)
+        size = Explore.EXPLORE_MAX_BODY_BYTES + 1
+        with patch.object(Explore, "_exchange_discord_code") as exchange:
+            status, _, read = await asgi_post(Explore.asgi_app, "/api/explore/auth/session", [b"x" * size], content_length=size)
+        self.assertEqual(status, 413)
+        self.assertEqual(read, [])
+        exchange.assert_not_called()
+
+
+class LoginEntryLimitTests(ExploreBackendTestCase):
+    """登入端點轉給 Discord 的量有上限（review P1：入口限流）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        self.now = 1000.0
+        self.verify = MagicMock(return_value={"id": "42", "username": "tester"})
+        self.discord_get = MagicMock(return_value=SimpleNamespace(status_code=401, json=lambda: {}))
+        self.discord_post = MagicMock(return_value=SimpleNamespace(status_code=400, json=lambda: {}))
+        for target, name, value in (
+            (Explore, "_verify_discord_user_token", self.verify),
+            (Explore, "_fetch_discord_user_guild_ids", MagicMock(return_value=set())),
+            (Explore.requests, "get", self.discord_get),
+            (Explore.requests, "post", self.discord_post),
+            (Explore, "_login_bucket", Explore._TokenBucket(1.0, 2, clock=lambda: self.now)),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def login(self):
+        return self.client.post("/api/explore/auth/session", json={"discord_token": "discord-abc"})
+
+    async def test_logins_past_the_burst_are_refused_without_asking_discord(self):
+        self.assertEqual([self.login().status_code for _ in range(2)], [200, 200])
+        refused = self.login()
+        self.assertEqual(refused.status_code, 429)
+        self.assertEqual(refused.headers["Retry-After"], "1")
+        self.assertEqual(self.verify.call_count, 2)
+
+    async def test_the_limit_refills_over_time(self):
+        for _ in range(2):
+            self.login()
+        self.assertEqual(self.login().status_code, 429)
+        self.now += 1.0
+        self.assertEqual(self.login().status_code, 200)
+
+    async def test_every_route_that_forwards_credentials_is_limited(self):
+        Explore._login_bucket.tokens = 0
+        requests_to_try = (
+            ("/api/explore/authenticate", {"json": {"code": "abc"}}),
+            ("/api/explore/auth/discord-token", {"json": {"discord_token": "x"}}),
+            ("/api/explore/auth/session", {"json": {"code": "abc"}}),
+            ("/api/explore/auth/session", {"json": {"discord_token": "x"}}),
+            ("/api/explore/skin", {"json": {}, "headers": {"Authorization": "Bearer x"}}),
+        )
+        for path, kwargs in requests_to_try:
+            with self.subTest(path):
+                self.assertEqual(self.client.post(path, **kwargs).status_code, 429)
+        self.verify.assert_not_called()
+        self.discord_get.assert_not_called()
+        self.discord_post.assert_not_called()
+
+    async def test_logins_cannot_take_more_than_their_share_of_threads(self):
+        slots = threading.BoundedSemaphore(1)
+        with patch.object(Explore, "_login_slots", slots):
+            slots.acquire()  # 另一個登入正在等 Discord
+            busy = self.login()
+            slots.release()
+            after = self.login()
+        self.assertEqual(busy.status_code, 503)
+        self.assertEqual(after.status_code, 200)
+        self.assertEqual(self.verify.call_count, 1)
+        self.assertLess(Explore.LOGIN_MAX_CONCURRENT, Explore.FLASK_WORKER_THREADS)
+
+    async def test_default_limits_stay_below_discords_invalid_request_ban(self):
+        # Discord：同一個 IP 10 分鐘內 10,000 個 401／403／429 會被暫時封鎖；一次登入最多兩個
+        worst_case = (Explore.LOGIN_RATE_PER_SECOND * 600 + Explore.LOGIN_RATE_BURST) * 2
+        self.assertLess(worst_case, 5000)
