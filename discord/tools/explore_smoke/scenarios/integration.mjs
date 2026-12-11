@@ -1,0 +1,113 @@
+// End to end against the real backend handlers with a fake Discord SDK:
+// login -> socket join -> metrics -> layout support -> token refresh -> bot restart.
+//
+//   SMOKE_PLATFORM=desktop|mobile   platform reported by the fake SDK (default desktop)
+//   SMOKE_CLICK=1                   for builds that still have the "click to start" gate
+import {
+  startBackend, stopBackend, state, post, until, sleep, gameUrl, check,
+  installFakeDiscordSdk, IN_WORLD,
+} from "../harness.mjs";
+
+const PLATFORM = process.env.SMOKE_PLATFORM || "desktop";
+const metric = (st, name, dim) => st.metrics.filter((m) => m[0] === name && m[1] === dim).reduce((n, m) => n + m[3], 0);
+const joined = (st) => st.sessions.find((s) => s.user_id === "4242" && s.guild_id);
+const sdkCalls = async (page, name) => (await page.evaluate("window.__sdkCalls")).filter((c) => c[0] === name);
+const request = (route) => `DiscordExploreBridge.request('${route}').then(d => ({ ok: true, data: d }), e => ({ ok: false, status: e.status, message: e.message }))`;
+
+const SHELLS = "['explore-music-shell','explore-chat-shell','explore-editor-shell'].map(id => document.getElementById(id)).filter(Boolean)";
+const VISIBLE_DOCK = `${SHELLS}.filter(el => getComputedStyle(el).display !== 'none').map(el => { const r = el.getBoundingClientRect(); return { id: el.id, left: Math.round(r.left), bottomGap: Math.round(window.innerHeight - r.bottom) }; })`;
+const fireLayoutMode = (mode) => `window.__sdkSubs.ACTIVITY_LAYOUT_MODE_UPDATE[0]({ layout_mode: ${mode} }); 0`;
+const setSafeArea = (left, bottom) => `document.documentElement.style.setProperty('--discord-safe-area-inset-left', '${left}'); document.documentElement.style.setProperty('--discord-safe-area-inset-bottom', '${bottom}'); 0`;
+
+export default async (page) => {
+  const out = { platform: PLATFORM };
+  try {
+    const boot = await startBackend();
+    await installFakeDiscordSdk(page);
+    await page.navigate(gameUrl(boot.build, `instance_id=smoke&frame_id=smoke&platform=${PLATFORM}`));
+
+    // 1) Login flow -> world map, controllable.
+    if (process.env.SMOKE_CLICK) {
+      await page.waitFor("typeof $gameSwitches !== 'undefined' && $gameSwitches && $gameSwitches.value(1)", 60000, "auth finished");
+      await sleep(4500);
+      await page.evaluate("$gameSwitches.setValue(2, true); 0");
+    }
+    await page.waitFor(IN_WORLD, 90000, "reach the world");
+    out.landed = await page.evaluate("({ map: $gameMap.mapId(), pos: [$gamePlayer.x, $gamePlayer.y], authenticated: DiscordExploreBridge.isAuthenticated(), devMode: DiscordExploreBridge.isDevMode() })");
+    out.marks = await page.evaluate("ExploreTelemetry.snapshot()");
+    check(out.landed.authenticated && !out.landed.devMode, "logged in through the (fake) SDK");
+
+    // 2) Socket joined; platform and boot timings stored by the real backend.
+    const first = await until(async () => {
+      const st = await state();
+      return joined(st) && metric(st, "boot_ms", `${PLATFORM}:ready`) ? st : null;
+    }, 20000, "session joined and boot telemetry stored");
+    out.session = joined(first.value);
+    out.metrics = {
+      session_start: metric(first.value, "session_start", PLATFORM),
+      boot_ready: metric(first.value, "boot_ms", `${PLATFORM}:ready`),
+      step_gate_to_ready: metric(first.value, "boot_step_ms", `${PLATFORM}:gate_to_ready`),
+    };
+    check(out.session.platform === PLATFORM, "the session carries the client platform");
+    check(out.metrics.session_start === 1 && out.metrics.step_gate_to_ready === 1, "session and boot metrics recorded once");
+
+    // 3) Layout support (builds without it simply do not subscribe).
+    const lockCalls = (await sdkCalls(page, "setOrientationLockState")).map((c) => c[1]);
+    const subscribed = (await sdkCalls(page, "subscribe")).map((c) => c[1]);
+    out.sdk = { orientationLock: lockCalls, subscribed };
+    if (subscribed.length) {
+      check(lockCalls.length === (PLATFORM === "mobile" ? 1 : 0), "orientation is locked on mobile only");
+      const normal = await page.evaluate(VISIBLE_DOCK);
+      await page.evaluate(fireLayoutMode(1));
+      const inPip = await page.evaluate(VISIBLE_DOCK);
+      await page.evaluate(fireLayoutMode(0));
+      const afterPip = await page.evaluate(VISIBLE_DOCK);
+      await page.evaluate(setSafeArea("40px", "20px"));
+      const withSafeArea = await page.evaluate(VISIBLE_DOCK);
+      await page.evaluate(setSafeArea("0px", "0px"));
+      out.dock = { normal, inPip, afterPip: afterPip.length, withSafeArea };
+      check(normal.length > 0 && inPip.length === 0 && afterPip.length === normal.length, "the dock hides in picture-in-picture and comes back");
+      check(withSafeArea[0].left === normal[0].left + 40 && withSafeArea[0].bottomGap === normal[0].bottomGap + 20, "the dock respects the safe area");
+    }
+
+    // 4) Explore token forgotten by the server: HTTP 401 -> silent re-exchange -> retry.
+    const verifyBefore = (await state()).counters.verify;
+    await post("/__test/forget-tokens");
+    out.http401Retry = await page.evaluate(request("/api/explore/me"));
+    out.http401Retry.tokenReExchanges = (await state()).counters.verify - verifyBefore;
+    check(out.http401Retry.ok && out.http401Retry.tokenReExchanges === 1, "a 401 is retried after one token re-exchange");
+
+    // 5) The Discord access token expired as well: silent re-authorize through the SDK.
+    await post("/__test/forget-tokens");
+    await post("/__test/expire-discord-token");
+    out.reauthorize = await page.evaluate(request("/api/explore/me"));
+    out.reauthorize.sdkAuthorizeCalls = (await sdkCalls(page, "authorize")).length;
+    check(out.reauthorize.ok && out.reauthorize.sdkAuthorizeCalls === 2, "falls back to a silent SDK re-authorize");
+
+    // 6) Bot restart: the process dies, tokens are gone, the client must come back by itself.
+    const errorsBefore = page.errors.length;
+    stopBackend();
+    await sleep(3000);
+    const restarted = await startBackend();
+    const back = await until(async () => joined(await state()), 60000, "client rejoined after the restart");
+    out.restart = {
+      newProcess: restarted.pid !== boot.pid,
+      rejoinedAfterMs: back.ms,
+      session: back.value,
+      tokenReExchanges: (await state()).counters.verify,
+      sdkAuthorizeCalls: (await sdkCalls(page, "authorize")).length,
+    };
+    // Requests that were in flight while the backend was down are expected to fail.
+    out.errorsWhileDown = page.errors.splice(errorsBefore).length;
+    check(out.restart.newProcess && out.restart.sdkAuthorizeCalls === 2, "rejoined a new process without another authorize");
+
+    // 7) Still playable.
+    const before = await page.evaluate("[$gamePlayer.x, $gamePlayer.y]");
+    await page.evaluate("$gamePlayer.moveStraight(2); 0");
+    await page.waitFor("!$gamePlayer.isMoving()", 5000, "step finished");
+    out.moved = { before, after: await page.evaluate("[$gamePlayer.x, $gamePlayer.y]") };
+    return out;
+  } finally {
+    stopBackend();
+  }
+};

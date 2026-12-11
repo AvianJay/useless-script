@@ -25,6 +25,7 @@
         "no_channel_permission": "I don't have permission to view or send messages in {channel} — please adjust the channel permissions first.",
         "quest_already_completed": "You've already completed this quest",
         "quest_prerequisites_not_met": "The prerequisite quests aren't completed yet",
+        "quest_reward_failed": "The reward couldn't be delivered, so the quest is still open. Please try again later",
         "skin_already_owned": "You already own this skin",
         "skin_is_free": "This skin is free, no need to buy it",
         "skin_not_owned": "You don't own this skin yet",

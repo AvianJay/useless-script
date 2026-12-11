@@ -25,6 +25,7 @@
         "no_channel_permission": "我沒有在 {channel} 檢視或發言的權限,請先調整頻道權限。",
         "quest_already_completed": "這個任務你已經完成過了",
         "quest_prerequisites_not_met": "前置任務尚未完成",
+        "quest_reward_failed": "獎勵發放失敗,任務尚未完成,請稍後再試一次",
         "skin_already_owned": "你已經擁有這個皮膚了",
         "skin_is_free": "這個皮膚是免費的,不用買",
         "skin_not_owned": "你還沒擁有這個皮膚",

@@ -1,0 +1,56 @@
+# Explore 冒煙測試
+
+在本機用無頭 Chrome 把 Explore 遊戲實際跑起來，後端用的是正式的 `Explore.py` 處理函式，
+只有 Discord 是假的。不需要 Discord 帳號、不需要 bot token，也不會連到外部網路。
+
+## 需求
+
+- Node 22 以上（使用內建的 `WebSocket`）
+- Chrome 或 Chromium（不在預設位置時設定 `CHROME_PATH`）
+- 能跑 bot 的 Python 環境（Windows 預設用 `py -3`，其他平台用 `python3`，可用 `PYTHON` 覆寫）
+- `discord/Explore` submodule 已經 checkout
+
+## 用法
+
+在 `discord/tools/explore_smoke/` 下執行：
+
+```
+node driver.mjs scenarios/boot.mjs
+node driver.mjs scenarios/village.mjs
+node driver.mjs scenarios/integration.mjs
+node driver.mjs scenarios/story.mjs
+```
+
+結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
+
+| 情境 | 內容 |
+|---|---|
+| `boot` | 開發模式開機：不用點擊就進大廳、Effekseer 在進大廳後才載入、動畫特效仍會顯示 |
+| `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
+| `integration` | 假 SDK 登入 → Socket 加入房間 → 量測寫入 → 版面支援 → token 更新 → bot 重啟後自動重連 |
+| `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
+
+環境變數：
+
+- `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
+- `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
+- `SMOKE_SHOTS=<資料夾>`：`boot` 會把截圖存到這裡
+- `SMOKE_PORT`：後端使用的連接埠（預設 8766）
+
+## 運作方式
+
+- `mock_backend.py` 匯入正式的 `Explore` 模組，把資料庫換成暫存檔，並把 Discord 的
+  OAuth 交換與使用者查詢換成假資料；其餘對外請求一律丟出例外。另外提供 `/__test/*`
+  路由讓情境讀取狀態、清除 token。
+- `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
+  Discord SDK 取代 `embedded-app-sdk`。
+- `driver.mjs` 透過 Chrome DevTools Protocol 操作頁面。
+
+## 這套測試「沒有」涵蓋的事
+
+通過不代表在 Discord 裡沒問題。以下只能用真的 Discord 與實機確認：
+
+- 真實 Discord 用戶端的 SDK 行為（授權視窗、方向鎖、子母畫面、安全區的實際數值）
+- Discord 代理（`discordsays.com`）對轉址、快取與 WebSocket 的處理
+- 手機上的效能、溫度、鍵盤與背景切換
+- 伺服器空間（需要 bot 在該伺服器內）；目前只測全域大廳

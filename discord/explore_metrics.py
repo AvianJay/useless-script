@@ -1,0 +1,294 @@
+"""Explore 的匿名彙總量測。
+
+設計約束（擁有者要求：盡可能匿名、最小化）：
+
+- 量測表只有「每日計數」，鍵為 (day, build, metric, dim, bucket)。
+  不存使用者 ID、伺服器 ID、IP、訊息內容，也沒有逐筆事件紀錄。
+- 為了算出回訪分布，本功能唯一新增的個人資料是「最後活躍日期」
+  （user_data 的 ``explore_last_seen_day``，只有日期字串）。
+- 數值在寫入前就分桶，原始時間長度不落地。
+- 計數先累積在記憶體，定期批次寫入；程序異常結束時最多遺失一個批次。
+
+本模組不匯入 globalenv，可單獨執行以查看報表：
+
+    python explore_metrics.py --db data.db --days 14
+"""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+
+# 日界線採 UTC+8（使用者以台灣為主），固定偏移、不依賴 tz 資料庫。
+_DAY_TZ = timezone(timedelta(hours=8))
+
+LAST_SEEN_DAY_KEY = "explore_last_seen_day"
+
+PLATFORMS = ("desktop", "mobile")
+BOOT_PHASES = ("scripts", "engine", "auth", "gate", "ready")
+BOOT_MAX_MS = 10 * 60 * 1000
+
+_DURATION_BUCKETS = (
+    (30, "lt30s"),
+    (120, "30s_2m"),
+    (300, "2m_5m"),
+    (900, "5m_15m"),
+    (3600, "15m_60m"),
+)
+_BOOT_BUCKETS = (
+    (1000, "lt1s"),
+    (2000, "1s_2s"),
+    (3000, "2s_3s"),
+    (5000, "3s_5s"),
+    (8000, "5s_8s"),
+    (12000, "8s_12s"),
+    (20000, "12s_20s"),
+    (30000, "20s_30s"),
+)
+
+
+def today_key(now: datetime | None = None) -> str:
+    current = now.astimezone(_DAY_TZ) if now is not None else datetime.now(_DAY_TZ)
+    return current.strftime("%Y-%m-%d")
+
+
+def normalize_platform(value) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in PLATFORMS else "unknown"
+
+
+def bucket_duration_seconds(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    for limit, name in _DURATION_BUCKETS:
+        if seconds < limit:
+            return name
+    return "60m_plus"
+
+
+def bucket_boot_ms(ms: float) -> str:
+    ms = max(0.0, float(ms))
+    for limit, name in _BOOT_BUCKETS:
+        if ms < limit:
+            return name
+    return "30s_plus"
+
+
+def bucket_return_gap(last_seen_day: str | None, today: str) -> str:
+    """把「距離上次活躍幾天」分桶；same_day 代表今天已經算過這位使用者。"""
+    if not last_seen_day:
+        return "new"
+    try:
+        gap = (date.fromisoformat(today) - date.fromisoformat(str(last_seen_day))).days
+    except ValueError:
+        return "new"
+    if gap <= 0:
+        return "same_day"
+    if gap == 1:
+        return "d1"
+    if gap <= 7:
+        return "d2_7"
+    if gap <= 30:
+        return "d8_30"
+    return "d31_plus"
+
+
+def parse_boot_values(raw) -> dict[str, int]:
+    """驗證客戶端回報的開機時間（距離頁面開始載入的累計毫秒），回傳 phase -> 毫秒。"""
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, int] = {}
+    for phase in BOOT_PHASES:
+        value = raw.get(phase)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value != value or value < 0 or value > BOOT_MAX_MS:  # NaN 或超出合理範圍
+            continue
+        result[phase] = int(value)
+    return result
+
+
+def parse_boot_phases(raw) -> dict[str, str]:
+    """同 parse_boot_values，但回傳 phase -> bucket。"""
+    return {phase: bucket_boot_ms(value) for phase, value in parse_boot_values(raw).items()}
+
+
+def boot_step_buckets(values: dict[str, int]) -> dict[str, str]:
+    """相鄰兩個階段之間花的時間，回傳 "<前>_to_<後>" -> bucket。
+
+    累計值會混進「使用者多久才按下開始」這種人為等待；分段之後，
+    gate_to_ready（過場與載入）才能在改版前後直接比較。
+    """
+    result: dict[str, str] = {}
+    for prev, phase in zip(BOOT_PHASES, BOOT_PHASES[1:]):
+        if prev not in values or phase not in values:
+            continue
+        delta = values[phase] - values[prev]
+        if delta < 0:
+            continue
+        result[f"{prev}_to_{phase}"] = bucket_boot_ms(delta)
+    return result
+
+
+def init_metrics_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS explore_metrics_daily (
+            day TEXT NOT NULL,
+            build TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            dim TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, build, metric, dim, bucket)
+        )
+        """
+    )
+
+
+class MetricsBuffer:
+    """執行緒安全的計數緩衝；incr 不做 I/O，flush 才寫資料庫。"""
+
+    def __init__(self, db_path_getter, build: str, *, flush_interval: float = 30.0):
+        self._db_path_getter = db_path_getter
+        self._build = str(build or "unknown")[:12]
+        self._flush_interval = float(flush_interval)
+        self._lock = threading.Lock()
+        self._pending: dict[tuple[str, str, str, str], int] = {}
+        self._last_flush = time.monotonic()
+        self._flushing = False
+
+    def incr(self, metric: str, dim: str = "", bucket: str = "", amount: int = 1) -> None:
+        amount = int(amount)
+        if amount <= 0:
+            return
+        key = (today_key(), str(metric), str(dim), str(bucket))
+        with self._lock:
+            self._pending[key] = self._pending.get(key, 0) + amount
+            due = (
+                not self._flushing
+                and time.monotonic() - self._last_flush >= self._flush_interval
+            )
+            if due:
+                self._flushing = True
+        if due:
+            threading.Thread(target=self._flush_safely, name="explore-metrics-flush", daemon=True).start()
+
+    def _flush_safely(self) -> None:
+        try:
+            self.flush()
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._flushing = False
+
+    def flush(self) -> int:
+        """把累積的計數寫入資料庫，回傳寫入的鍵數。寫入失敗時計數會放回緩衝。"""
+        with self._lock:
+            pending, self._pending = self._pending, {}
+            self._last_flush = time.monotonic()
+        if not pending:
+            return 0
+        try:
+            with closing(sqlite3.connect(self._db_path_getter(), timeout=10)) as conn:
+                init_metrics_table(conn)
+                conn.executemany(
+                    """
+                    INSERT INTO explore_metrics_daily (day, build, metric, dim, bucket, count)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, build, metric, dim, bucket)
+                    DO UPDATE SET count = count + excluded.count
+                    """,
+                    [
+                        (day, self._build, metric, dim, bucket, count)
+                        for (day, metric, dim, bucket), count in pending.items()
+                    ],
+                )
+                conn.commit()
+        except Exception:
+            with self._lock:
+                for key, count in pending.items():
+                    self._pending[key] = self._pending.get(key, 0) + count
+            raise
+        return len(pending)
+
+
+def record_session_start(buffer: MetricsBuffer, platform: str, last_seen_day: str | None) -> str:
+    """記錄一次連線開始與回訪分桶，回傳今天的日期字串（供呼叫端更新最後活躍日）。"""
+    today = today_key()
+    platform = normalize_platform(platform)
+    buffer.incr("session_start", platform, "all")
+    buffer.incr("return_gap", platform, bucket_return_gap(last_seen_day, today))
+    return today
+
+
+def record_session_end(buffer: MetricsBuffer, platform: str, seconds: float) -> None:
+    buffer.incr("session_len", normalize_platform(platform), bucket_duration_seconds(seconds))
+
+
+def record_map_dwell(buffer: MetricsBuffer, map_id, seconds: float) -> None:
+    if map_id is None:
+        return
+    seconds = int(max(0.0, float(seconds)))
+    dim = str(map_id)[:16]
+    buffer.incr("map_dwell", dim, "visits")
+    if seconds > 0:
+        buffer.incr("map_dwell", dim, "seconds", seconds)
+
+
+def record_boot(buffer: MetricsBuffer, platform: str, raw_phases) -> int:
+    platform = normalize_platform(platform)
+    values = parse_boot_values(raw_phases)
+    for phase, value in values.items():
+        buffer.incr("boot_ms", f"{platform}:{phase}", bucket_boot_ms(value))
+    for step, bucket in boot_step_buckets(values).items():
+        buffer.incr("boot_step_ms", f"{platform}:{step}", bucket)
+    return len(values)
+
+
+def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str, str, int]]:
+    since = (datetime.now(_DAY_TZ) - timedelta(days=max(1, int(days)) - 1)).strftime("%Y-%m-%d")
+    with closing(sqlite3.connect(db_path, timeout=10)) as conn:
+        init_metrics_table(conn)
+        rows = conn.execute(
+            """
+            SELECT day, build, metric, dim, bucket, count
+            FROM explore_metrics_daily
+            WHERE day >= ?
+            ORDER BY metric, dim, build, day, bucket
+            """,
+            (since,),
+        ).fetchall()
+    return [(str(a), str(b), str(c), str(d), str(e), int(f)) for a, b, c, d, e, f in rows]
+
+
+def format_summary(rows: list[tuple[str, str, str, str, str, int]]) -> str:
+    """把彙總列整理成 metric / dim / build 分組的純文字報表（各桶為期間加總）。"""
+    if not rows:
+        return "(沒有資料)"  # i18n: skip (owner-facing CLI)
+    grouped: dict[tuple[str, str, str], dict[str, int]] = {}
+    for _day, build, metric, dim, bucket, count in rows:
+        buckets = grouped.setdefault((metric, dim, build), {})
+        buckets[bucket] = buckets.get(bucket, 0) + count
+    lines = []
+    for (metric, dim, build), buckets in sorted(grouped.items()):
+        total = sum(buckets.values())
+        parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
+        lines.append(f"{metric} [{dim}] build={build} total={total}: {parts}")
+    return "\n".join(lines)
+
+
+def _main() -> None:
+    parser = argparse.ArgumentParser(description="Explore 匿名彙總量測報表")  # i18n: skip (owner-facing CLI)
+    parser.add_argument("--db", default="data.db", help="SQLite 路徑（預設 data.db）")  # i18n: skip
+    parser.add_argument("--days", type=int, default=14, help="回溯天數（預設 14）")  # i18n: skip
+    args = parser.parse_args()
+    print(format_summary(load_summary(args.db, args.days)))
+
+
+if __name__ == "__main__":
+    _main()

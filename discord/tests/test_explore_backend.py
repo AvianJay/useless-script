@@ -1,0 +1,452 @@
+import asyncio
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+
+DISCORD_DIR = Path(__file__).resolve().parents[1]
+if str(DISCORD_DIR) not in sys.path:
+    sys.path.insert(0, str(DISCORD_DIR))
+
+import globalenv
+
+_original_modules = list(globalenv.modules)
+globalenv.modules[:] = ["Website"]
+try:
+    import Explore
+finally:
+    globalenv.modules[:] = _original_modules
+
+import database
+import explore_metrics
+
+
+class FakeEconomy:
+    GLOBAL_GUILD_ID = 0
+    GLOBAL_CURRENCY_NAME = "coin"
+
+    def __init__(self):
+        self.balances = {}
+        self.fail = False
+        self.transactions = []
+
+    def mutate_balance_atomic(self, guild_id, user_id, delta):
+        if self.fail:
+            raise RuntimeError("database is locked")
+        before = self.balances.get(user_id, 0.0)
+        after = before + delta
+        if after < 0:
+            return False, before, before
+        self.balances[user_id] = after
+        return True, before, after
+
+    def get_global_balance(self, user_id):
+        return self.balances.get(user_id, 0.0)
+
+    def log_transaction(self, *args):
+        self.transactions.append(args)
+
+
+class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # database.py leaves SQLite handles to the garbage collector, which keeps the file
+        # locked on Windows; a leftover temp file must not fail the test.
+        self.tempdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tempdir.cleanup)
+        self._old_db_path = database.db.db_path
+        database.db.db_path = str(Path(self.tempdir.name) / "explore.db")
+        self.addCleanup(setattr, database.db, "db_path", self._old_db_path)
+        database.db.init_database()
+        Explore.init_db()
+
+        for store in (
+            Explore.socket_sessions,
+            Explore.space_players,
+            Explore.space_presence,
+            Explore.auth_tokens,
+            Explore._chat_last_sent,
+            Explore._icon_cache,
+        ):
+            store.clear()
+
+        self.economy = FakeEconomy()
+        self.metrics = explore_metrics.MetricsBuffer(lambda: database.db.db_path, "testbuild", flush_interval=3600)
+        self.emit = AsyncMock()
+        for target, name, value in (
+            (Explore, "_economy_mod", self.economy),
+            (Explore, "_economy_available", True),
+            (Explore, "_metrics", self.metrics),
+            (Explore.sio, "emit", self.emit),
+            (Explore.sio, "enter_room", AsyncMock()),
+            (Explore.sio, "leave_room", AsyncMock()),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def add_session(self, sid="sid-1", user_id="42", room=None):
+        Explore.socket_sessions[sid] = {
+            "user_id": user_id,
+            "username": "tester",
+            "guild_id": room,
+            "music_guild_id": None,
+            "auth_token": "tok",
+            "guild_ids": [],
+            "platform": "desktop",
+            "connected_at": 1.0,
+        }
+        return sid
+
+    def emitted(self, event):
+        return [call for call in self.emit.await_args_list if call.args and call.args[0] == event]
+
+    def metric_rows(self):
+        self.metrics.flush()
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            return {
+                (metric, dim, bucket): count
+                for metric, dim, bucket, count in conn.execute(
+                    "SELECT metric, dim, bucket, count FROM explore_metrics_daily"
+                )
+            }
+
+
+class RoomScopeTests(ExploreBackendTestCase):
+    async def test_chat_send_ignores_client_supplied_guild_id(self):
+        sid = self.add_session(room="111")
+        forward = AsyncMock()
+        with patch.object(Explore, "_forward_chat_to_discord", forward):
+            await Explore.on_chat_send(sid, {"guild_id": "999", "text": "hello"})
+
+        messages = self.emitted("chat_message")
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].kwargs["room"], "111")
+        self.assertEqual(messages[0].args[1]["guild_id"], "111")
+        forward.assert_awaited_once()
+        self.assertEqual(forward.await_args.args[0], "111")
+
+    async def test_chat_send_before_joining_a_room_is_dropped(self):
+        sid = self.add_session(room=None)
+        forward = AsyncMock()
+        with patch.object(Explore, "_forward_chat_to_discord", forward):
+            await Explore.on_chat_send(sid, {"guild_id": "999", "text": "hello"})
+
+        self.assertEqual(self.emitted("chat_message"), [])
+        forward.assert_not_awaited()
+
+    async def test_move_ignores_client_supplied_guild_id(self):
+        sid = self.add_session(room="111")
+        await Explore.on_move(sid, {"guild_id": "999", "map_id": 2, "x": 3, "y": 4, "direction": 2})
+
+        self.assertNotIn("999", Explore.space_players)
+        self.assertEqual(Explore.space_players["111"]["42"]["x"], 3)
+        moved = self.emitted("user_moved")
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].kwargs["room"], "111")
+
+    async def test_move_before_joining_a_room_is_dropped(self):
+        sid = self.add_session(room=None)
+        await Explore.on_move(sid, {"guild_id": "999", "map_id": 2, "x": 3, "y": 4})
+
+        self.assertEqual(Explore.space_players, {})
+        self.assertEqual(self.emitted("user_moved"), [])
+
+    async def test_move_rejects_out_of_range_coordinates(self):
+        sid = self.add_session(room="111")
+        await Explore.on_move(sid, {"map_id": 2, "x": 10 ** 9, "y": 4})
+
+        self.assertEqual(Explore.space_players, {})
+        self.assertEqual(self.emitted("user_moved"), [])
+
+    async def test_edit_map_checks_permission_for_the_joined_room(self):
+        sid = self.add_session(room="111")
+        is_admin = MagicMock(side_effect=lambda guild_id, user_id: guild_id == "999")
+        set_tile = MagicMock()
+        with patch.object(Explore, "_is_explore_guild_admin", is_admin), patch.object(Explore, "set_space_tile", set_tile):
+            await Explore.on_edit_map(sid, {"guild_id": "999", "x": 1, "y": 1, "z": 0, "tile_id": "5"})
+
+        is_admin.assert_called_once_with("111", "42")
+        set_tile.assert_not_called()
+        self.assertEqual(self.emitted("map_edited"), [])
+
+    async def test_emote_before_joining_a_room_is_dropped(self):
+        sid = self.add_session(room=None)
+        await Explore.on_emote(sid, {"guild_id": "999", "balloon_id": 1})
+        self.assertEqual(self.emitted("user_emote"), [])
+
+
+class JoinTests(ExploreBackendTestCase):
+    SERVER = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
+
+    async def test_membership_refresh_runs_off_the_event_loop(self):
+        sid = self.add_session(room=None)
+        loop_thread = threading.get_ident()
+        seen = {}
+
+        def fake_refresh(_sid):
+            seen["thread"] = threading.get_ident()
+            return {"111"}
+
+        with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+            await Explore.on_join(sid, {"guild_id": "111", "map_id": 2, "x": 5, "y": 6})
+
+        self.assertIn("thread", seen)
+        self.assertNotEqual(seen["thread"], loop_thread)
+        self.assertEqual(Explore.socket_sessions[sid]["guild_id"], "111")
+        self.assertEqual(len(self.emitted("joined")), 1)
+        joined_others = self.emitted("user_joined")
+        self.assertEqual(joined_others[0].args[1]["x"], 5)
+
+    async def test_disconnect_during_membership_refresh_does_not_join(self):
+        sid = self.add_session(room=None)
+
+        def fake_refresh(_sid):
+            Explore.socket_sessions.pop(sid, None)
+            return {"111"}
+
+        with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+            await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
+
+        self.assertEqual(Explore.space_players, {})
+        self.assertEqual(self.emitted("joined"), [])
+
+    async def test_non_member_cannot_join_private_space(self):
+        sid = self.add_session(room=None)
+        server = dict(self.SERVER, is_public=False)
+        with patch.object(Explore, "get_explore_server", return_value=server), \
+                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value=set()):
+            await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
+
+        self.assertIsNone(Explore.socket_sessions[sid]["guild_id"])
+        self.assertEqual(self.emitted("error")[0].args[1]["message"], "Forbidden")
+
+
+class QuestRewardTests(ExploreBackendTestCase):
+    QUEST = "vill_rat"
+
+    def reward(self):
+        return int(Explore.QUEST_CATALOG[self.QUEST]["reward_coins"])
+
+    async def test_failed_payout_leaves_the_quest_claimable(self):
+        self.economy.fail = True
+        ok, _error = Explore.complete_user_quest(42, self.QUEST)
+        self.assertFalse(ok)
+        self.assertNotIn(self.QUEST, Explore.get_user_completed_quests(42))
+
+        self.economy.fail = False
+        ok, result = Explore.complete_user_quest(42, self.QUEST)
+        self.assertTrue(ok)
+        self.assertEqual(result["coins"], self.reward())
+        self.assertEqual(self.economy.balances[42], self.reward())
+        self.assertIn(self.QUEST, Explore.get_user_completed_quests(42))
+
+    async def test_quest_pays_exactly_once(self):
+        self.assertTrue(Explore.complete_user_quest(42, self.QUEST)[0])
+        ok, _error = Explore.complete_user_quest(42, self.QUEST)
+        self.assertFalse(ok)
+        self.assertEqual(self.economy.balances[42], self.reward())
+        self.assertEqual(len(self.economy.transactions), 1)
+
+    async def test_unpersisted_completion_rolls_the_payout_back(self):
+        real_set_user_data = Explore.set_user_data
+
+        def failing_set(guild_id, user_id, key, value):
+            if key == Explore.EXPLORE_QUESTS_KEY:
+                return False
+            return real_set_user_data(guild_id, user_id, key, value)
+
+        with patch.object(Explore, "set_user_data", failing_set):
+            ok, _error = Explore.complete_user_quest(42, self.QUEST)
+
+        self.assertFalse(ok)
+        self.assertEqual(self.economy.balances.get(42, 0.0), 0.0)
+        self.assertNotIn(self.QUEST, Explore.get_user_completed_quests(42))
+
+    async def test_quest_completes_without_coins_when_economy_is_absent(self):
+        with patch.object(Explore, "_economy_available", False):
+            ok, result = Explore.complete_user_quest(42, self.QUEST)
+        self.assertTrue(ok)
+        self.assertEqual(result["coins"], 0)
+        self.assertIn(self.QUEST, Explore.get_user_completed_quests(42))
+
+
+class HttpRouteTests(ExploreBackendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(42, "tester", set())
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.paid_skin = next(skin for skin in Explore.SKIN_CATALOG if int(skin.get("price") or 0) > 0)
+
+    async def test_skin_purchase_charges_and_grants(self):
+        price = int(self.paid_skin["price"])
+        self.economy.balances[42] = price + 10
+        response = self.client.post("/api/explore/skins/buy", json={"skin_id": self.paid_skin["id"]}, headers=self.headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.economy.balances[42], 10)
+        self.assertTrue(Explore.user_owns_skin(42, self.paid_skin["id"]))
+
+    async def test_skin_purchase_refunds_when_the_grant_fails(self):
+        price = int(self.paid_skin["price"])
+        self.economy.balances[42] = price
+        with patch.object(Explore, "add_user_owned_skin", side_effect=RuntimeError("disk full")):
+            response = self.client.post("/api/explore/skins/buy", json={"skin_id": self.paid_skin["id"]}, headers=self.headers)
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.economy.balances[42], price)
+        self.assertFalse(Explore.user_owns_skin(42, self.paid_skin["id"]))
+
+    async def test_guild_icon_rejects_non_numeric_id(self):
+        response = self.client.get("/api/explore/icon/guild/not-a-number")
+        self.assertEqual(response.status_code, 404)
+
+    async def test_guild_icon_uses_timeout_and_caches(self):
+        guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="abc", url="https://cdn.example/icon.png"))
+        upstream = MagicMock()
+        upstream.status_code = 200
+        upstream.headers = {"Content-Type": "image/png"}
+        upstream.raw.read.return_value = b"PNGDATA"
+        with patch.object(Explore.bot, "get_guild", return_value=guild), \
+                patch.object(Explore.requests, "get", return_value=upstream) as fake_get:
+            first = self.client.get("/api/explore/icon/guild/111")
+            second = self.client.get("/api/explore/icon/guild/111")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.data, b"PNGDATA")
+        self.assertEqual(second.data, b"PNGDATA")
+        fake_get.assert_called_once()
+        self.assertEqual(fake_get.call_args.kwargs["timeout"], Explore.ICON_FETCH_TIMEOUT_SECONDS)
+
+    async def test_guild_icon_rejects_oversized_body(self):
+        guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="big", url="https://cdn.example/icon.png"))
+        upstream = MagicMock()
+        upstream.status_code = 200
+        upstream.headers = {"Content-Type": "image/png"}
+        upstream.raw.read.return_value = b"x" * (Explore.ICON_MAX_BYTES + 1)
+        with patch.object(Explore.bot, "get_guild", return_value=guild), \
+                patch.object(Explore.requests, "get", return_value=upstream):
+            response = self.client.get("/api/explore/icon/guild/111")
+        self.assertEqual(response.status_code, 502)
+
+
+class MetricsTests(ExploreBackendTestCase):
+    async def test_buckets(self):
+        self.assertEqual(explore_metrics.bucket_duration_seconds(5), "lt30s")
+        self.assertEqual(explore_metrics.bucket_duration_seconds(30), "30s_2m")
+        self.assertEqual(explore_metrics.bucket_duration_seconds(7200), "60m_plus")
+        self.assertEqual(explore_metrics.bucket_boot_ms(999), "lt1s")
+        self.assertEqual(explore_metrics.bucket_boot_ms(11000), "8s_12s")
+        self.assertEqual(explore_metrics.bucket_boot_ms(10 ** 6), "30s_plus")
+        self.assertEqual(explore_metrics.bucket_return_gap(None, "2026-12-10"), "new")
+        self.assertEqual(explore_metrics.bucket_return_gap("2026-12-10", "2026-12-10"), "same_day")
+        self.assertEqual(explore_metrics.bucket_return_gap("2026-12-09", "2026-12-10"), "d1")
+        self.assertEqual(explore_metrics.bucket_return_gap("2026-12-03", "2026-12-10"), "d2_7")
+        self.assertEqual(explore_metrics.bucket_return_gap("2026-11-20", "2026-12-10"), "d8_30")
+        self.assertEqual(explore_metrics.bucket_return_gap("2026-01-01", "2026-12-10"), "d31_plus")
+        self.assertEqual(explore_metrics.bucket_return_gap("garbage", "2026-12-10"), "new")
+        self.assertEqual(explore_metrics.normalize_platform("Mobile"), "mobile")
+        self.assertEqual(explore_metrics.normalize_platform("<script>"), "unknown")
+
+    async def test_boot_phases_are_validated(self):
+        parsed = explore_metrics.parse_boot_phases(
+            {"scripts": 800, "ready": 15000, "gate": -1, "auth": "12", "engine": float("nan"), "evil": 1}
+        )
+        self.assertEqual(parsed, {"scripts": "lt1s", "ready": "12s_20s"})
+        self.assertEqual(explore_metrics.parse_boot_phases("nope"), {})
+
+    async def test_table_holds_no_identifiers(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_metrics_daily)")]
+        self.assertEqual(columns, ["day", "build", "metric", "dim", "bucket", "count"])
+
+    async def test_buffer_accumulates_across_flushes(self):
+        self.metrics.incr("session_start", "desktop", "all")
+        self.metrics.incr("session_start", "desktop", "all", 2)
+        self.assertEqual(self.metric_rows()[("session_start", "desktop", "all")], 3)
+        self.metrics.incr("session_start", "desktop", "all")
+        self.assertEqual(self.metric_rows()[("session_start", "desktop", "all")], 4)
+
+    async def test_session_start_tracks_return_gap_with_only_a_date(self):
+        Explore._metrics_session_start(42, "mobile")
+        Explore._metrics_session_start(42, "mobile")
+        rows = self.metric_rows()
+        self.assertEqual(rows[("session_start", "mobile", "all")], 2)
+        self.assertEqual(rows[("return_gap", "mobile", "new")], 1)
+        self.assertEqual(rows[("return_gap", "mobile", "same_day")], 1)
+        self.assertEqual(
+            Explore.get_user_data(0, 42, explore_metrics.LAST_SEEN_DAY_KEY, None),
+            explore_metrics.today_key(),
+        )
+
+    async def test_map_dwell_and_session_length(self):
+        sess = {"platform": "desktop", "connected_at": 1000.0}
+        with patch.object(Explore.time, "time", return_value=1000.0):
+            Explore._metrics_switch_map(sess, 2)
+        with patch.object(Explore.time, "time", return_value=1040.0):
+            Explore._metrics_switch_map(sess, 1)
+        with patch.object(Explore.time, "time", return_value=1100.0):
+            Explore._metrics_session_end(sess)
+
+        rows = self.metric_rows()
+        self.assertEqual(rows[("map_dwell", "2", "seconds")], 40)
+        self.assertEqual(rows[("map_dwell", "2", "visits")], 1)
+        self.assertEqual(rows[("map_dwell", "1", "seconds")], 60)
+        self.assertEqual(rows[("session_len", "desktop", "30s_2m")], 1)
+
+    async def test_boot_report_is_accepted_once_per_connection(self):
+        sid = self.add_session(room="111")
+        await Explore.on_telemetry_boot(sid, {"phases": {"scripts": 500, "ready": 14000}})
+        await Explore.on_telemetry_boot(sid, {"phases": {"scripts": 500, "ready": 14000}})
+
+        rows = self.metric_rows()
+        self.assertEqual(rows[("boot_ms", "desktop:scripts", "lt1s")], 1)
+        self.assertEqual(rows[("boot_ms", "desktop:ready", "12s_20s")], 1)
+
+    async def test_boot_report_records_time_between_phases(self):
+        sid = self.add_session(room="111")
+        await Explore.on_telemetry_boot(
+            sid,
+            {"phases": {"scripts": 300, "engine": 1500, "auth": 1700, "gate": 9000, "ready": 20500}},
+        )
+
+        rows = self.metric_rows()
+        self.assertEqual(rows[("boot_step_ms", "desktop:scripts_to_engine", "1s_2s")], 1)
+        self.assertEqual(rows[("boot_step_ms", "desktop:engine_to_auth", "lt1s")], 1)
+        # 使用者等了 7.3 秒才按開始：只會出現在 auth_to_gate，不會污染過場時間
+        self.assertEqual(rows[("boot_step_ms", "desktop:auth_to_gate", "5s_8s")], 1)
+        self.assertEqual(rows[("boot_step_ms", "desktop:gate_to_ready", "8s_12s")], 1)
+
+    async def test_boot_steps_skip_missing_and_out_of_order_phases(self):
+        self.assertEqual(
+            explore_metrics.boot_step_buckets({"scripts": 500, "ready": 14000}),
+            {},
+        )
+        self.assertEqual(
+            explore_metrics.boot_step_buckets({"gate": 9000, "ready": 8000}),
+            {},
+        )
+
+    async def test_connect_records_platform_and_rejects_unknown_token(self):
+        token = Explore._issue_explore_auth_token(42, "tester", set())
+        started = MagicMock()
+        with patch.object(Explore, "_metrics_session_start", started):
+            self.assertIs(await Explore.connect("sid-x", {}, {"token": "bogus"}), False)
+            await Explore.connect("sid-y", {}, {"token": token, "platform": "mobile"})
+            await asyncio.sleep(0.05)
+
+        self.assertNotIn("sid-x", Explore.socket_sessions)
+        self.assertEqual(Explore.socket_sessions["sid-y"]["platform"], "mobile")
+        started.assert_called_once_with(42, "mobile")
+
+
+if __name__ == "__main__":
+    unittest.main()
