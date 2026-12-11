@@ -28,6 +28,7 @@ node driver.mjs scenarios/board.mjs
 node driver.mjs scenarios/growth.mjs
 node driver.mjs scenarios/jukebox.mjs
 node driver.mjs scenarios/visitors.mjs
+node driver.mjs scenarios/idle.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -36,7 +37,7 @@ node driver.mjs scenarios/visitors.mjs
 |---|---|
 | `boot` | 開發模式開機：不用點擊就進大廳、Effekseer 在進大廳後才載入、動畫特效仍會顯示 |
 | `village` | 劇情村莊：兩扇死路的門維持上鎖、南邊出口回到大廳可行走的位置 |
-| `integration` | 假 SDK 登入（含登入往返次數）→ Socket 加入房間 → 量測寫入（前端有記錄登入步驟時，也檢查 `login_step_ms`）→ 版面支援 → token 更新 → 伺服器斷掉 token 過期的連線後自動換 token 重連 → bot 重啟後自動重連 |
+| `integration` | 假 SDK 登入（含登入往返次數）→ Socket 加入房間 → 量測寫入（前端有記錄登入步驟時，也檢查 `login_step_ms`）→ 版面支援（前端有待機顯示時，也檢查熱狀態只在手機訂閱、子母畫面有通知待機顯示）→ token 更新 → 伺服器斷掉 token 過期的連線後自動換 token 重連 → bot 重啟後自動重連 |
 | `i18n` | 遊戲內語言跟隨玩家的 Yee Bot 語言：系統用語、劇情對話與選項、plugin 介面、API 回傳的任務名稱，三種語言各跑一次（需要有多語系的前端版本） |
 | `space` | 伺服器空間：從伺服器開啟會進到該伺服器的空間、管理員放的圖塊存到後端且重開後還在、公開空間可參觀但不能編輯、進不去的私人空間會回到大廳（需要有合併登入的前端版本） |
 | `rooms` | 空間家具：管理員擺放與收回、家具會擋路、重開後還在、管理員在面板開放成員佈置、成員只能收回自己的、公開空間的訪客不能佈置（需要有家具的前端版本） |
@@ -45,6 +46,7 @@ node driver.mjs scenarios/visitors.mjs
 | `growth` | 共同成長（兩個玩家）：空間資料帶著累積時間、佈置面板顯示進度與下一件、未解鎖的家具上鎖且點了只顯示說明、繞過前端直接送出也被伺服器拒絕、兩位玩家各算一分鐘並跨過門檻時兩人都收到通知、解鎖後可以擺放、全部解鎖後面板顯示完成、疊圖的宴會長桌與最高門檻的紀念碑、重開後累積時間還在、沒有佈置權限的成員在同一個位置看到唯讀的成長卡片並即時更新（計時改用 `/__test/growth/tick` 手動推進；需要有共同成長的前端版本） |
 | `jukebox` | 自動風琴（兩個玩家）：沒在播放時安靜、卡片說明用途；Yee 開始播放時風琴上方顯示曲名並飄出音符、另一位成員也收到、送出的內容沒有播放進度；卡片顯示曲目，不在語音頻道時只有連結按鈕；Esc 關閉且不開選單；暫停時卡片顯示暫停、不再飄音符；和 Yee 在同一個語音頻道時卡片可以打開原本的音樂播放器；語音頻道對成員隱藏時兩人的風琴都安靜下來；播放中重開時馬上看到曲名（不用等計時）；停止播放後安靜（計時改用 `/__test/music/tick` 手動推進；需要有自動風琴的前端版本） |
 | `visitors` | 門牌與最近來過的人（兩個玩家）：先放幾筆之前的到訪（兩位成員、一位其他伺服器的訪客、一筆超過一週）；以成員進入時提示列帶出最近來過的成員；門口右邊的門牌畫出伺服器名稱與圖示；確定鍵打開卡片，成員由新到舊、不含自己、沒有超過一週的、其他伺服器的訪客只算人數；另一位玩家進來後標「在這裡」；勾選不要列出時刪掉自己的紀錄、再進來也不記，取消後又會記；在自己不是成員的公開空間看不到名單，到訪紀錄不存名字（需要有門牌的前端版本） |
+| `idle` | 待機顯示（手機平台）：直接數 PIXI `render()` 的呼叫次數與邏輯幀數，各量 3 秒。站著時每個邏輯幀都重繪；坐下約 2 秒後降到每秒 30 次重繪、邏輯仍是每秒約 60 次；坐著按一下鍵立刻恢復、2 秒後再降；起身立刻恢復；子母畫面站著也降到 30；熱狀態 SERIOUS 時站著 30、坐著 20；降溫後回到坐著的 30，起身後不再限制（需要有待機顯示的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
@@ -68,7 +70,7 @@ node driver.mjs scenarios/visitors.mjs
   共同成長的每分鐘計時不會自己跑：`/__test/growth/<分鐘>` 設定累積時間，`/__test/growth/tick` 推進一輪。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`space`、`rooms`、`seats`、`board` 與 `growth` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors` 與 `idle` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
@@ -82,6 +84,8 @@ node driver.mjs scenarios/visitors.mjs
 - Discord 代理（`discordsays.com`）的實際行為：`cache` 只模擬了「自己跟轉址」這一點，
   代理改寫的標頭、注入的 shim 與 WebSocket 處理仍要在 Discord 裡確認
 - 手機上的效能、溫度、鍵盤與背景切換
+- 待機顯示真的省下多少電、降了多少溫度：`idle` 只在 headless Chrome（60Hz）數重繪次數；
+  Discord 實際送出的熱狀態、子母畫面的切換、120／144Hz 螢幕上的節奏都沒有量到
 - 兩個以上的「真實」遊戲畫面同時在線（`seats` 的第二位玩家是後端裡的 Socket.IO 用戶端，不是另一個遊戲畫面）、伺服器清單畫面、需要先加入伺服器的邀請流程
 - 音樂播放器與聊天橋接（需要語音頻道與真的 Discord 頻道；`board` 的橋接頻道是假的，只確認後端有呼叫傳送與刪除；`jukebox` 的音樂狀態與語音頻道權限是假的，真的 Music 模組與 Discord 的權限計算沒有跑到）
 - 手機上在留言簿輸入框打字（螢幕鍵盤、輸入法）
