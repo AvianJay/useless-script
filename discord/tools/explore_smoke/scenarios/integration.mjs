@@ -77,6 +77,13 @@ export default async (page) => {
     };
     check(out.session.platform === PLATFORM, "the session carries the client platform");
     check(out.metrics.session_start === 1 && out.metrics.step_gate_to_ready === 1, "session and boot metrics recorded once");
+    // Login step timing (builds that mark the login steps): sent as soon as the socket connects.
+    if (await page.evaluate("typeof ExploreTelemetry.markLogin === 'function'")) {
+      const loginSteps = first.value.metrics.filter((m) => m[0] === "login_step_ms" && m[1].startsWith(`${PLATFORM}:`));
+      out.metrics.login_steps = loginSteps.map((m) => m[1].slice(PLATFORM.length + 1)).sort();
+      check(metric(first.value, "login_step_ms", `${PLATFORM}:total`) === 1, "login step timing recorded once");
+      check(out.metrics.login_steps.includes("sdk_to_code") && !out.metrics.login_steps.some((s) => s.includes("scripts")), "login steps come from the login marks only");
+    }
 
     // 3) Layout support (builds without it simply do not subscribe).
     const lockCalls = (await sdkCalls(page, "setOrientationLockState")).map((c) => c[1]);

@@ -117,6 +117,16 @@ def _metrics_session_start(user_id: int, platform: str) -> None:
         log(f"Explore metrics session_start failed: {exc}", level=logging.DEBUG, module_name="Explore")
 
 
+def _metrics_launch() -> None:
+    """Counts one entry page load. Discord launches carry instance_id (and platform) in the query."""
+    try:
+        explore_metrics.record_launch(
+            _metrics, request.args.get("platform"), bool(request.args.get("instance_id"))
+        )
+    except Exception as exc:
+        log(f"Explore metrics launch failed: {exc}", level=logging.DEBUG, module_name="Explore")
+
+
 def _metrics_switch_map(sess: dict | None, map_id) -> None:
     """Close the dwell timer of the session's previous map and start one for map_id."""
     if sess is None:
@@ -2155,13 +2165,40 @@ def serve_game_files(path):
     return _set_explore_no_store(response)
 
 
+_HTML_HEAD_OPEN = re.compile(rb"<head(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _explore_entry_page() -> bytes | None:
+    """index.html with a relative <base> pointing at the versioned build, or None without <head>."""
+    with open(os.path.join(EXPLORE_GAME_DIR, "index.html"), "rb") as fh:
+        page = fh.read()
+    head = _HTML_HEAD_OPEN.search(page)
+    if head is None:
+        return None
+    # EXPLORE_BUILD_ID is a commit hash or "runtime-<hex>", so it needs no escaping.
+    base = f'<base href="build/{EXPLORE_BUILD_ID}/">'.encode("ascii")
+    return page[:head.end()] + base + page[head.end():]
+
+
 @app.route("/explore/")
 def serve_game_index():
-    # Keep this redirect relative: Discord Activities proxy this URL through
-    # their own origin, so an absolute /explore/... Location can be remapped
-    # to the wrong upstream path.
-    response = redirect(f"build/{EXPLORE_BUILD_ID}/", code=302)
-    return _set_explore_no_store(response)
+    # Discord's Activity proxy follows redirects itself and keeps the iframe at "/", so a
+    # redirect to build/<id>/ never reaches the browser and every relative asset URL resolves
+    # against "/", landing on the uncached compatibility route above. Serve the entry page
+    # here instead, with a relative <base> so assets resolve to build/<id>/ both under "/"
+    # (Discord) and under "/explore/" (opened directly). Absolute paths such as /api/... and
+    # /socket.io are not affected by <base>.
+    if request.method == "GET":
+        _metrics_launch()
+    try:
+        page = _explore_entry_page()
+    except FileNotFoundError:
+        return _set_explore_no_store(app.response_class(status=404))
+    if page is None:
+        log("Explore index.html has no <head>; falling back to the build redirect",
+            level=logging.WARNING, module_name="Explore")
+        return _set_explore_no_store(redirect(f"build/{EXPLORE_BUILD_ID}/", code=302))
+    return _set_explore_no_store(app.response_class(page, mimetype="text/html"))
 
 # --- Socket.IO Events (ASGI) ---
 
@@ -2600,6 +2637,24 @@ async def on_telemetry_boot(sid, data=None):
         explore_metrics.record_boot(_metrics, platform, (data or {}).get("phases") if isinstance(data, dict) else None)
     except Exception as exc:
         log(f"Explore metrics boot report failed: {exc}", level=logging.DEBUG, module_name="Explore")
+
+
+@sio.on("telemetry_login")
+async def on_telemetry_login(sid, data=None):
+    """
+    Login step timing reported once per connection, as soon as the socket connects (so it also
+    covers players who leave before the wait room ends). Same privacy rules as telemetry_boot.
+    """
+    with _session_lock:
+        sess = socket_sessions.get(sid)
+        if not sess or sess.get("login_reported"):
+            return
+        sess["login_reported"] = True
+        platform = sess.get("platform")
+    try:
+        explore_metrics.record_login(_metrics, platform, (data or {}).get("marks") if isinstance(data, dict) else None)
+    except Exception as exc:
+        log(f"Explore metrics login report failed: {exc}", level=logging.DEBUG, module_name="Explore")
 
 
 # --- Music Socket.IO Events ---
