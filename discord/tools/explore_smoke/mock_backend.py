@@ -32,7 +32,7 @@ finally:
 
 import database  # noqa: E402
 import socketio as socketio_client  # noqa: E402
-from flask import jsonify  # noqa: E402
+from flask import jsonify, request  # noqa: E402
 from hypercorn.asyncio import serve  # noqa: E402
 from hypercorn.config import Config  # noqa: E402
 
@@ -79,9 +79,12 @@ GUILD_PRIVATE = 900000000000000003   # not a member, space is private: may not e
 def _fake_guild(guild_id, name, members=(), plain_members=()):
     """members get Manage Server (flipped by /__test/set-admin); plain_members are ordinary members."""
     perms = SimpleNamespace(administrator=False, manage_guild=True)  # /__test/set-admin flips this
-    admin = SimpleNamespace(guild_permissions=perms)
+    admin = SimpleNamespace(guild_permissions=perms, voice=None)  # voice: /__test/music "listening"
     plain = {
-        int(user_id): SimpleNamespace(id=int(user_id), guild_permissions=SimpleNamespace(administrator=False, manage_guild=False))
+        int(user_id): SimpleNamespace(
+            id=int(user_id), voice=None,
+            guild_permissions=SimpleNamespace(administrator=False, manage_guild=False),
+        )
         for user_id in plain_members
     }
     return SimpleNamespace(
@@ -162,9 +165,34 @@ class _FakeBridgeChannel:
 _bridge_channel = _FakeBridgeChannel()
 
 
+# Yee playing music in a voice channel of the home server (nothing until /__test/music).
+music_state = {"state": None, "visible": True}
+
+
+class _FakeVoiceChannel:
+    id = 9191
+    name = "Smoke Voice"
+
+    def permissions_for(self, member):
+        # /__test/music with "visible": false hides the channel from every member
+        return SimpleNamespace(view_channel=music_state["visible"])
+
+
+_voice_channel = _FakeVoiceChannel()
+
+
+def _fake_music_state(guild_id):
+    if int(guild_id) != GUILD_HOME or not music_state["state"]:
+        return None
+    return dict(music_state["state"])
+
+
+Explore._get_music_state = _fake_music_state
+
+
 Explore.bot = _FakeBot(Explore.bot)
-# 共同成長不用真的每分鐘計時：情境用 /__test/growth/tick 自己推進
-Explore._ensure_growth_task = lambda: None
+# 計時迴圈不用真的跑：情境用 /__test/growth/tick、/__test/music/tick 自己推進
+Explore._ensure_background_tasks = lambda: None
 for _guild_id, _is_public in ((GUILD_HOME, False), (GUILD_PUBLIC, True), (GUILD_PRIVATE, False)):
     Explore._update_explore_server_config(_guild_id, is_public=_is_public)
 
@@ -230,7 +258,7 @@ _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
-    "note_posted", "note_removed", "note_error", "space_growth",
+    "note_posted", "note_removed", "note_error", "space_growth", "space_music",
 )
 
 
@@ -320,6 +348,41 @@ def _test_growth_tick():
     """One minute of the growth timer, run on the server's event loop."""
     asyncio.run_coroutine_threadsafe(Explore._growth_tick(), _server_loop).result(10)
     return jsonify({"ok": True, "growth": Explore.get_space_growth_minutes(GUILD_HOME)})
+
+
+@app.route("/__test/music", methods=["POST"])
+def _test_music():
+    """
+    What Yee plays in the home server's voice channel. Body: {"title", "author", "paused", "radio",
+    "visible", "listening"} — an empty body stops the music; "visible": false hides the channel from
+    members; "listening": true puts the smoke user in that voice channel (the in-game player opens).
+    """
+    body = request.get_json(silent=True) or {}
+    music_state["visible"] = bool(body.get("visible", True))
+    if body.get("title"):
+        music_state["state"] = {
+            "title": body["title"],
+            "author": body.get("author"),
+            "thumbnail": None,
+            "url": body.get("url"),
+            "current": 12,
+            "is_paused": bool(body.get("paused")),
+            "is_radio": bool(body.get("radio")),
+        }
+        GUILDS[GUILD_HOME].voice_client = SimpleNamespace(channel=_voice_channel)
+    else:
+        music_state["state"] = None
+        GUILDS[GUILD_HOME].voice_client = None
+    listening = bool(body.get("listening")) and music_state["state"] is not None
+    GUILDS[GUILD_HOME].get_member(SMOKE_USER_ID).voice = SimpleNamespace(channel=_voice_channel) if listening else None
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/music/tick", methods=["POST"])
+def _test_music_tick():
+    """One round of the jukebox timer (every 10 s on the real server), run on the server's event loop."""
+    asyncio.run_coroutine_threadsafe(Explore._sync_space_music(), _server_loop).result(10)
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/forget-tokens", methods=["POST"])
