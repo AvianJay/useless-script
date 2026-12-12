@@ -1464,6 +1464,10 @@
                 "desc": "Set the Discord text channel bridged to the Explore chat",
                 "name": "chat-channel"
             },
+            "status_channel": {
+                "desc": "Keep a message showing who is in the Explore space in a channel",
+                "name": "status-channel"
+            },
             "privacy": {
                 "choice": {
                     "0": "Private",

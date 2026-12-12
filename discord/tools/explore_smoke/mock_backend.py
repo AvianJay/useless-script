@@ -34,6 +34,7 @@ finally:
     globalenv.modules[:] = _modules
 
 import database  # noqa: E402
+import discord  # noqa: E402
 import socketio as socketio_client  # noqa: E402
 from flask import jsonify, request  # noqa: E402
 from hypercorn.asyncio import serve  # noqa: E402
@@ -98,6 +99,9 @@ def _fake_guild(guild_id, name, members=(), plain_members=()):
         voice_client=None,
         smoke_perms=perms,
         get_member=lambda user_id: admin if int(user_id) in members else plain.get(int(user_id)),
+        default_role=SimpleNamespace(id=guild_id, name="@everyone"),  # the status message checks what @everyone sees
+        preferred_locale=None,
+        get_channel=lambda channel_id: _status_channel if int(channel_id) == STATUS_CHANNEL_ID else None,
     )
 
 
@@ -129,6 +133,8 @@ class _FakeBot:
     def get_channel(self, channel_id):
         if int(channel_id) == BRIDGE_CHANNEL_ID:
             return _bridge_channel
+        if int(channel_id) == STATUS_CHANNEL_ID:
+            return _status_channel
         return self._real.get_channel(channel_id)
 
 
@@ -166,6 +172,45 @@ class _FakeBridgeChannel:
 
 
 _bridge_channel = _FakeBridgeChannel()
+
+
+# The channel that holds the Explore status message (/__test/status-message/post puts it there).
+STATUS_CHANNEL_ID = 9292
+status_log = []  # ["send" | "edit", message_id, embed dict] / ["delete", message_id]
+_status_deleted = set()  # message ids someone deleted in Discord
+
+
+class _FakeStatusMessage:
+    def __init__(self, message_id):
+        self.id = message_id
+
+    async def edit(self, embed=None, view=None, **kwargs):
+        if self.id in _status_deleted:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+        status_log.append(["edit", self.id, embed.to_dict() if embed else None])
+
+    async def delete(self):
+        status_log.append(["delete", self.id])
+
+
+class _FakeStatusChannel:
+    id = STATUS_CHANNEL_ID
+    mention = "<#9292>"
+
+    @property
+    def guild(self):
+        return GUILDS[GUILD_HOME]
+
+    async def send(self, content=None, embed=None, view=None, **kwargs):
+        message_id = 80000 + len(status_log)
+        status_log.append(["send", message_id, embed.to_dict() if embed else None])
+        return _FakeStatusMessage(message_id)
+
+    def get_partial_message(self, message_id):
+        return _FakeStatusMessage(int(message_id))
+
+
+_status_channel = _FakeStatusChannel()
 
 
 # Yee playing music in a voice channel of the home server (nothing until /__test/music).
@@ -243,7 +288,7 @@ def _test_state():
         ).fetchall()
     with Explore._presence_lock:
         players = {
-            guild_id: {uid: {key: p.get(key) for key in ("x", "y", "direction", "seat")} for uid, p in room.items()}
+            guild_id: {uid: {key: p.get(key) for key in ("x", "y", "direction", "seat", "status")} for uid, p in room.items()}
             for guild_id, room in Explore.space_players.items()
         }
     with closing(sqlite3.connect(db_path, timeout=10)) as conn:
@@ -274,6 +319,8 @@ def _test_state():
         "growth": {str(guild_id): Explore.get_space_growth_minutes(guild_id) for guild_id in GUILDS},
         "visits": visits,
         "visits_hidden": Explore.is_visits_hidden(SMOKE_USER_ID),
+        "status_log": status_log,
+        "status_message": Explore.get_server_config(GUILD_HOME, Explore.STATUS_MESSAGE_CONFIG_KEY, None),
     })
 
 
@@ -290,7 +337,7 @@ _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
-    "note_posted", "note_removed", "note_error", "space_growth", "space_music",
+    "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status",
 )
 
 
@@ -326,6 +373,13 @@ def _test_peer_sit(x, y):
 @app.route("/__test/peer/note/<text>", methods=["POST"])
 def _test_peer_note(text):
     _peer["client"].emit("note_post", {"text": text})
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/peer/status", methods=["POST"])
+def _test_peer_status():
+    """The second player's status text. Body: {"preset", "text"}; an empty body clears it."""
+    _peer["client"].emit("status_set", request.get_json(silent=True) or {})
     return jsonify({"ok": True})
 
 
@@ -414,6 +468,38 @@ def _test_music():
 def _test_music_tick():
     """One round of the jukebox timer (every 10 s on the real server), run on the server's event loop."""
     asyncio.run_coroutine_threadsafe(Explore._sync_space_music(), _server_loop).result(10)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/status-message/post", methods=["POST"])
+def _test_status_message_post():
+    """What /explore-settings status-channel does: post the status message in the fake channel."""
+    ok = asyncio.run_coroutine_threadsafe(
+        Explore.post_status_message(GUILDS[GUILD_HOME], _status_channel), _server_loop
+    ).result(10)
+    return jsonify({"ok": ok})
+
+
+@app.route("/__test/status-message/tick", methods=["POST"])
+def _test_status_message_tick():
+    """One round of the status message timer (every 20 s on the real bot), run on the server's event loop."""
+    asyncio.run_coroutine_threadsafe(Explore.refresh_status_message(GUILD_HOME), _server_loop).result(10)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/status-message/delete-in-discord", methods=["POST"])
+def _test_status_message_deleted():
+    """Someone deletes the status message in Discord; the next edit gets 404."""
+    entry = Explore.get_server_config(GUILD_HOME, Explore.STATUS_MESSAGE_CONFIG_KEY, None) or {}
+    if entry.get("message_id"):
+        _status_deleted.add(int(entry["message_id"]))
+    return jsonify({"ok": bool(entry)})
+
+
+@app.route("/__test/banned-word/<word>", methods=["POST"])
+def _test_banned_word(word):
+    """A custom banned word for the home server's chat (also filters status text)."""
+    Explore.set_server_config(GUILD_HOME, Explore.CHAT_BLOCKLIST_CONFIG_KEY, [word])
     return jsonify({"ok": True})
 
 

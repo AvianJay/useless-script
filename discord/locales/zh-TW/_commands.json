@@ -1464,6 +1464,10 @@
                 "desc": "設定 Explore 聊天室橋接的 Discord 文字頻道",
                 "name": "聊天頻道"
             },
+            "status_channel": {
+                "desc": "在頻道裡維護一則訊息，顯示誰在探索空間裡",
+                "name": "狀態頻道"
+            },
             "privacy": {
                 "choice": {
                     "0": "私人",

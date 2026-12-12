@@ -2083,6 +2083,329 @@ class VisitTests(ExploreBackendTestCase):
         self.assertEqual(client.post("/api/explore/visits/hidden", json={"hidden": True}).status_code, 401)
 
 
+class StatusTextTests(ExploreBackendTestCase):
+    """狀態文字：頭上的一行小字。只在記憶體、只能用清單裡的項目，自訂文字過濾禁字。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore._xp_cooldowns.clear()
+        self.addCleanup(Explore._xp_cooldowns.clear)
+        self.sid = self.add_session("sid-1", "1", room=self.GUILD)
+        Explore.space_players[self.GUILD] = {"1": {"user_id": "1", "name": "Alice", "seat": None, "status": None}}
+
+    def test_normalize(self):
+        normalize = Explore.normalize_player_status
+        self.assertEqual(normalize({"preset": "focus"}), {"preset": "focus", "text": None})
+        self.assertIsNone(normalize({"preset": "hacking"}))
+        self.assertIsNone(normalize({"preset": None, "text": "   "}))
+        self.assertIsNone(normalize("focus"))
+        self.assertEqual(normalize({"text": "  寫\n報告  "}), {"preset": None, "text": "寫 報告"})
+        self.assertEqual(len(normalize({"text": "長" * 40})["text"]), Explore.STATUS_TEXT_MAX)
+        self.assertEqual(normalize({"preset": 3, "text": 5}), None)
+
+    def test_custom_text_uses_the_chat_filter(self):
+        Explore.set_server_config(int(self.GUILD), Explore.CHAT_BLOCKLIST_CONFIG_KEY, ["壞話"])
+        self.assertEqual(Explore.normalize_player_status({"text": "說壞話了"}, self.GUILD)["text"], "說**了")
+        self.assertEqual(Explore.normalize_player_status({"text": "說壞話了"}, "world")["text"], "說壞話了")
+
+    async def test_status_is_stored_and_broadcast_to_the_room(self):
+        await Explore.on_status_set(self.sid, {"preset": "music", "text": "lofi"})
+        self.assertEqual(Explore.space_players[self.GUILD]["1"]["status"], {"preset": "music", "text": "lofi"})
+        [call] = self.emitted("user_status")
+        self.assertEqual(call.args[1], {"guild_id": self.GUILD, "user_id": "1", "status": {"preset": "music", "text": "lofi"}})
+        self.assertEqual(call.kwargs, {"room": self.GUILD})  # 也送給自己：遊戲顯示過濾後的文字
+
+    async def test_clearing_and_rate_limit(self):
+        await Explore.on_status_set(self.sid, {"preset": "focus"})
+        await Explore.on_status_set(self.sid, {"preset": "eat"})  # 一秒內第二次：丟掉
+        self.assertEqual(Explore.space_players[self.GUILD]["1"]["status"]["preset"], "focus")
+        Explore._xp_cooldowns["1"]["status_rate"] = 0.0
+        await Explore.on_status_set(self.sid, {})
+        self.assertIsNone(Explore.space_players[self.GUILD]["1"]["status"])
+        self.assertEqual([call.args[1]["status"] for call in self.emitted("user_status")], [{"preset": "focus", "text": None}, None])
+
+    async def test_not_in_a_room_does_nothing(self):
+        sid = self.add_session("sid-2", "2", room=None, token="tok-2")
+        await Explore.on_status_set(sid, {"preset": "focus"})
+        self.assertEqual(self.emitted("user_status"), [])
+
+    async def test_joining_starts_without_a_status_and_hides_membership(self):
+        Explore.space_players[self.GUILD]["1"]["status"] = {"preset": "focus", "text": None}
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+
+        async def join(sid, user_id, member):
+            self.add_session(sid, user_id, room=None, token=f"tok-{user_id}")
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD} if member else set(), True)), \
+                    patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+                await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+
+        await join("sid-3", "3", member=True)
+        await join("sid-8", "8", member=False)
+        players = Explore.space_players[self.GUILD]
+        self.assertEqual((players["3"]["status"], players["3"]["member"], players["8"]["member"]), (None, True, False))
+        for call in self.emitted("room_state"):
+            self.assertTrue(all("member" not in p for p in call.args[1]["players"]))
+        latest = self.emitted("room_state")[-1].args[1]["players"]
+        self.assertEqual({p["user_id"]: p.get("status") for p in latest}, {"1": {"preset": "focus", "text": None}, "3": None, "8": None})
+
+
+class FakeStatusChannel:
+    """放狀態訊息的頻道：記錄傳送、編輯與刪除；deleted 裡的訊息編輯時回 404。"""
+
+    def __init__(self, channel_id=900, forbidden=False):
+        self.id = channel_id
+        self.mention = f"<#{channel_id}>"
+        self.log = []
+        self.deleted = set()
+        self.forbidden = forbidden
+        self._next = 5000
+
+    async def send(self, embed=None, view=None, **kwargs):
+        self._next += 1
+        self.log.append(("send", self._next, embed))
+        return SimpleNamespace(id=self._next)
+
+    def get_partial_message(self, message_id):
+        channel = self
+
+        class _Message:
+            async def edit(self, embed=None, view=None):
+                if int(message_id) in channel.deleted:
+                    raise Explore.discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+                if channel.forbidden:
+                    raise Explore.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+                channel.log.append(("edit", int(message_id), embed))
+
+            async def delete(self):
+                channel.log.append(("delete", int(message_id), None))
+
+        return _Message()
+
+    def kinds(self):
+        return [entry[0] for entry in self.log]
+
+
+class StatusMessageTests(ExploreBackendTestCase):
+    """bot 的狀態訊息：誰在裡面、在做什麼、成長與最近的到訪；隱私規則和門牌卡片相同。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore._update_explore_server_config(int(self.GUILD), enabled=True)
+        patcher = patch.object(Explore, "_status_message_targets", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.channel = FakeStatusChannel()
+        self.other_channel = FakeStatusChannel(channel_id=901)
+        self.channels = {900: self.channel, 901: self.other_channel}
+        self.everyone_sees_voice = True
+        self.music = None
+        voice = SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=self.everyone_sees_voice))
+        members = {1: SimpleNamespace(id=1, display_name="Alice（暱稱）"), 2: SimpleNamespace(id=2, display_name="Bob")}
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD), name="Yee Home", preferred_locale=None,
+            default_role=SimpleNamespace(id=int(self.GUILD)),
+            voice_client=SimpleNamespace(channel=voice),
+            get_member=lambda uid: members.get(int(uid)),
+            get_channel=lambda cid: self.channels.get(int(cid)),
+        )
+        fake_bot = SimpleNamespace(
+            get_guild=lambda gid: self.guild if str(gid) == self.GUILD else None,
+            get_channel=lambda cid: self.channels.get(int(cid)),
+        )
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_get_music_state", lambda gid: dict(self.music) if self.music else None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def put(self, user_id, name, member=True, seat=None, status=None):
+        Explore.space_players.setdefault(self.GUILD, {})[str(user_id)] = {
+            "user_id": str(user_id), "name": name, "member": member, "seat": seat, "status": status,
+        }
+
+    def snapshot(self):
+        with Explore._presence_lock:
+            players = [dict(p) for p in Explore.space_players.get(self.GUILD, {}).values()]
+        stored = Explore._status_message_stored(self.GUILD, [p["user_id"] for p in players])
+        return Explore._status_message_snapshot(self.guild, players, stored)
+
+    def stored_entry(self):
+        return Explore.get_server_config(int(self.GUILD), Explore.STATUS_MESSAGE_CONFIG_KEY, None)
+
+    def test_only_members_are_named(self):
+        self.put(1, "alice", seat=None, status={"preset": "focus", "text": None})
+        self.put(2, "bob", seat={"x": 3, "y": 7})
+        self.put(8, "stranger", member=False)
+        self.put(9, "shy")
+        Explore.set_visits_hidden(9, True)
+        snap = self.snapshot()
+        # 坐著的排前面；名字用伺服器暱稱；其他伺服器的訪客和選擇不被列出的人只算人數
+        self.assertEqual(snap["players"], [
+            {"name": "Bob", "seated": True, "status": None},
+            {"name": "Alice（暱稱）", "seated": False, "status": {"preset": "focus", "text": None}},
+        ])
+        self.assertEqual(snap["unnamed"], 2)
+        self.assertNotIn("stranger", json_dump(snap))
+        self.assertNotIn("shy", json_dump(snap))
+
+    def test_the_list_is_capped(self):
+        for index in range(Explore.STATUS_MESSAGE_LIST_LIMIT + 4):
+            self.put(100 + index, f"p{index:02d}")
+        snap = self.snapshot()
+        self.assertEqual((len(snap["players"]), snap["unnamed"]), (Explore.STATUS_MESSAGE_LIST_LIMIT, 4))
+
+    def test_growth_in_whole_hours(self):
+        Explore.add_space_growth({self.GUILD: 90})
+        snap = self.snapshot()
+        self.assertEqual((snap["hours"], snap["next_unlock_hours"]), (1, 1))  # 下一件 2 小時，還差 30 分鐘
+        Explore.add_space_growth({self.GUILD: 200 * 60})
+        self.assertIsNone(self.snapshot()["next_unlock_hours"])  # 全部解鎖
+
+    def test_song_only_when_everyone_sees_the_voice_channel(self):
+        self.music = {"title": "Yee Song", "author": "Dino", "is_paused": False}
+        self.assertEqual(self.snapshot()["music"], {"title": "Yee Song", "author": "Dino"})
+        self.everyone_sees_voice = False
+        self.assertIsNone(self.snapshot()["music"])
+        self.everyone_sees_voice = True
+        self.music["is_paused"] = True
+        self.assertIsNone(self.snapshot()["music"])
+
+    def test_embed_lines(self):
+        self.put(1, "alice", status={"preset": None, "text": "寫*報告*"})
+        self.put(2, "bob", seat={"x": 3, "y": 7}, status={"preset": "music", "text": None})
+        self.put(8, "stranger", member=False)
+        self.music = {"title": "Yee Song", "author": "Dino", "is_paused": False}
+        snap = self.snapshot()
+        with Explore.i18n.use_locale("zh-TW"):
+            embed = Explore._status_message_embed(snap)
+        self.assertEqual(embed.title, "Yee Home 的探索空間")
+        self.assertEqual(embed.description.split("\n"), [
+            "現在有 3 位在裡面",
+            "🪑 **Bob** · 🎧 聽音樂",
+            "🚶 **Alice（暱稱）** · 💭 寫\\*報告\\*",
+            "還有 1 位",
+        ])
+        self.assertEqual([field.name for field in embed.fields], ["🎵 正在播放", "🌱 大家一起待了", "👣 最近 7 天"])
+        with Explore.i18n.use_locale("en"):
+            english = Explore._status_message_embed(snap)
+        self.assertEqual(english.description.split("\n")[0], "3 people are here now")
+
+    def test_embed_when_empty_or_closed(self):
+        with Explore.i18n.use_locale("zh-TW"):
+            self.assertIn("現在沒有人在裡面", Explore._status_message_embed(self.snapshot()).description)
+            Explore._update_explore_server_config(int(self.GUILD), enabled=False)
+            self.put(1, "alice")
+            closed = Explore._status_message_embed(self.snapshot())
+        self.assertEqual(closed.description, "探索空間目前沒有開放。")
+
+    async def test_post_saves_the_message_and_replaces_the_old_one(self):
+        self.assertTrue(await Explore.post_status_message(self.guild, self.channel))
+        first = self.stored_entry()
+        self.assertEqual((first["channel_id"], first["message_id"]), ("900", "5001"))
+        self.assertTrue(first["digest"])
+        self.assertTrue(await Explore.post_status_message(self.guild, self.other_channel))
+        self.assertEqual(self.channel.kinds(), ["send", "delete"])  # 換頻道時舊的那則刪掉
+        self.assertEqual(self.stored_entry()["channel_id"], "901")
+
+    async def test_edits_only_when_something_changes(self):
+        await Explore.post_status_message(self.guild, self.channel)
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertEqual(self.channel.kinds(), ["send"])
+        self.put(1, "alice")
+        await Explore.refresh_status_message(self.GUILD)
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertEqual(self.channel.kinds(), ["send", "edit"])
+        digest = self.stored_entry()["digest"]
+        Explore.space_players[self.GUILD]["1"]["status"] = {"preset": "eat", "text": None}
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertEqual(self.channel.kinds(), ["send", "edit", "edit"])
+        self.assertNotEqual(self.stored_entry()["digest"], digest)
+
+    async def test_restart_does_not_edit_an_unchanged_message(self):
+        await Explore.post_status_message(self.guild, self.channel)
+        Explore._status_message_targets = None  # bot 重啟：設定從資料庫重新讀
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertEqual(self.channel.kinds(), ["send"])
+
+    async def test_a_deleted_message_turns_it_off(self):
+        await Explore.post_status_message(self.guild, self.channel)
+        self.channel.deleted.add(5001)
+        self.put(1, "alice")
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertIsNone(self.stored_entry())
+        self.assertNotIn(self.GUILD, Explore._load_status_message_targets())
+
+    async def test_a_deleted_channel_turns_it_off(self):
+        await Explore.post_status_message(self.guild, self.channel)
+        del self.channels[900]
+        self.put(1, "alice")
+        await Explore.refresh_status_message(self.GUILD)
+        self.assertIsNone(self.stored_entry())
+
+    async def test_missing_permission_waits_for_the_next_change(self):
+        await Explore.post_status_message(self.guild, self.channel)
+        self.channel.forbidden = True
+        self.put(1, "alice")
+        with patch.object(Explore, "log") as log:
+            await Explore.refresh_status_message(self.GUILD)
+            await Explore.refresh_status_message(self.GUILD)
+        self.assertEqual(log.call_count, 1)  # 第二輪內容沒變，不再重試
+        self.assertIsNotNone(self.stored_entry())
+
+    async def test_a_failed_send_keeps_the_setting(self):
+        self.channel.send = AsyncMock(side_effect=Explore.discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom"))
+        with patch.object(Explore, "log"):
+            self.assertFalse(await Explore.post_status_message(self.guild, self.channel))
+        self.assertIsNone(self.stored_entry())
+
+    def interaction(self, guild):
+        return SimpleNamespace(
+            guild=guild,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+    async def test_command_checks_the_space_and_permissions(self):
+        cog = Explore.ExplorerCommands(Explore.bot)
+        command = Explore.ExplorerCommands.status_channel.callback
+        bot_member = SimpleNamespace(id=99)
+        self.channel.permissions_for = lambda member: SimpleNamespace(view_channel=True, send_messages=True, embed_links=False)
+        with patch.object(Explore, "_get_explore_bot_member", return_value=bot_member):
+            interaction = self.interaction(self.guild)
+            await command(cog, interaction, self.channel)
+            self.assertTrue(interaction.response.send_message.await_args.kwargs.get("ephemeral"))
+            self.assertEqual(self.channel.kinds(), [])
+
+            self.channel.permissions_for = lambda member: SimpleNamespace(view_channel=True, send_messages=True, embed_links=True)
+            Explore._update_explore_server_config(int(self.GUILD), enabled=False)
+            interaction = self.interaction(self.guild)
+            await command(cog, interaction, self.channel)
+            self.assertTrue(interaction.response.send_message.await_args.kwargs.get("ephemeral"))
+
+            Explore._update_explore_server_config(int(self.GUILD), enabled=True)
+            interaction = self.interaction(self.guild)
+            await command(cog, interaction, self.channel)
+            self.assertEqual(self.channel.kinds(), ["send"])
+            interaction.followup.send.assert_awaited_once()
+
+            interaction = self.interaction(self.guild)
+            await command(cog, interaction, None)  # 不給頻道：刪掉並關掉
+            self.assertEqual(self.channel.kinds(), ["send", "delete"])
+            self.assertIsNone(self.stored_entry())
+
+
+def json_dump(value) -> str:
+    import json
+    return json.dumps(value, ensure_ascii=False)
+
+
 async def asgi_post(app, path, chunks, content_length=None):
     """One POST through an ASGI app; the body arrives in `chunks`. Returns (status, body, chunks the app read)."""
     sent = []

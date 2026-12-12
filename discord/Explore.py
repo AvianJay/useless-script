@@ -1,4 +1,5 @@
-﻿from globalenv import bot, start_bot, set_server_config, get_server_config, get_all_server_config_key, set_user_data, get_user_data, config, modules
+﻿from globalenv import bot, start_bot, set_server_config, get_server_config, get_all_server_config_key, set_user_data, get_user_data, config, modules, on_ready_tasks
+import hashlib
 import json
 import discord
 from discord.ext import commands
@@ -536,6 +537,8 @@ _presence_lock = threading.Lock()
 
 # guild_id(str) -> {user_id(str): {user_id,name,skin_id,x,y}}
 space_players: dict[str, dict[str, dict]] = {}
+# space_players 裡只給伺服器自己用、不放進 room_state 的欄位
+_PLAYER_PRIVATE_FIELDS = frozenset({"member"})
 
 # sid -> {'user_id': str, 'guild_id': str|None, 'music_guild_id': str|None}
 socket_sessions: dict[str, dict] = {}
@@ -3527,9 +3530,15 @@ async def on_join(sid, data=None):
             "moveSpeed": move_speed if move_speed is not None else previous_state.get("moveSpeed"),
             "moveFrequency": move_frequency if move_frequency is not None else previous_state.get("moveFrequency"),
             "seat": None,  # 重新加入房間一律是站著的
+            "status": None,  # 狀態文字；遊戲收到 joined 後會再送一次
             "active_at": time.time(),  # 共同成長用來判斷閒置；只在記憶體
+            # 是不是這個伺服器的成員：狀態訊息只列成員的名字。只在伺服器裡用，不送給其他玩家
+            "member": guild_id != "world" and str(guild_id) in allowed,
         }
-        snapshot_players = [dict(p) for p in players.values()]
+        snapshot_players = [
+            {key: value for key, value in p.items() if key not in _PLAYER_PRIVATE_FIELDS}
+            for p in players.values()
+        ]
         # Copy under the lock: a concurrent disconnect may delete players[uid] during the awaits below.
         me = dict(players[uid])
 
@@ -4061,6 +4070,64 @@ async def on_emote(sid, data=None):
     )
 
 
+# --- 狀態文字：頭上的一行小字（例如「📚 專心中」），不用開口也能讓別人知道自己在做什麼 ---
+# 只放在記憶體（space_players[...]["status"]），不寫資料庫、不給 XP。重新進房間時會清掉，
+# 遊戲收到 joined 後會把自己目前的狀態再送一次。名稱由遊戲依玩家語言顯示，這裡只存項目 id。
+STATUS_PRESETS = ("focus", "work", "music", "game", "eat", "chat", "away")
+STATUS_PRESET_EMOJI = {
+    "focus": "📚", "work": "💻", "music": "🎧", "game": "🎮", "eat": "🍜", "chat": "💬", "away": "💤",
+}
+STATUS_CUSTOM_EMOJI = "💭"  # 只有自訂文字、沒選項目時
+STATUS_TEXT_MAX = 24
+STATUS_RATE_SECONDS = 1.0
+
+
+def normalize_player_status(payload, guild_id: str = "world") -> dict | None:
+    """
+    玩家送來的狀態：項目只能是 STATUS_PRESETS 裡的；自訂文字合併空白、最多 24 字，並用聊天的禁字過濾。
+    兩個都沒有代表清掉狀態，回傳 None。
+    """
+    if not isinstance(payload, dict):
+        return None
+    preset = payload.get("preset")
+    if not isinstance(preset, str) or preset not in STATUS_PRESETS:
+        preset = None
+    raw_text = payload.get("text")
+    text = " ".join(raw_text.split())[:STATUS_TEXT_MAX] if isinstance(raw_text, str) else ""
+    if text:
+        text, _was_filtered = filter_chat_text(text, guild_id)
+    if not preset and not text:
+        return None
+    return {"preset": preset, "text": text or None}
+
+
+@sio.on("status_set")
+async def on_status_set(sid, data=None):
+    """設定或清掉自己的狀態文字，廣播給同一個房間（也送給自己，遊戲顯示的是過濾後的文字）。"""
+    sess = _get_socket_session(sid)
+    if not sess:
+        return
+    guild_id = _socket_room(sess)
+    if not guild_id:
+        return
+    uid = str(sess["user_id"])
+    now = time.time()
+    with _xp_lock:
+        per_user = _xp_cooldowns.setdefault(uid, {})
+        if now - per_user.get("status_rate", 0.0) < STATUS_RATE_SECONDS:
+            return
+        per_user["status_rate"] = now
+
+    status = normalize_player_status(data, guild_id)
+    with _presence_lock:
+        me = (space_players.get(guild_id) or {}).get(uid)
+        if me is None:
+            return
+        me["status"] = status
+    _mark_space_active(guild_id, uid, now)
+    await sio.emit("user_status", {"guild_id": guild_id, "user_id": uid, "status": status}, room=guild_id)
+
+
 @sio.on("chat_send")
 async def on_chat_send(sid, data=None):
     """伺服內聊天:過濾禁字後廣播,並橋接到 Discord 頻道。"""
@@ -4252,6 +4319,302 @@ async def on_music_action(sid, data=None):
     await _emit_music_update(guild.id)
 
 
+# --- 狀態訊息：bot 在管理員指定的頻道維護一則訊息，不開 Activity 的人也看得到空間裡現在的樣子 ---
+# 內容：誰在裡面（坐著或走動、狀態文字）、自動風琴在播什麼、共同成長、最近 7 天來過幾位，加一個進入按鈕。
+# 隱私和門牌卡片一樣：只列伺服器成員的名字；其他伺服器的訪客、選擇不被列出的人只算人數。
+# 曲名只在 bot 所在的語音頻道 @everyone 看得到時才顯示（頻道裡的人不一定看得到那個語音頻道）。
+# 每 20 秒檢查一次，內容變了才編輯；摘要存在設定裡，bot 重啟後不會把每則訊息都重新編輯一次。
+# 有人刪掉那則訊息（或整個頻道）就當作關掉，不會再貼一則新的。
+
+STATUS_MESSAGE_CONFIG_KEY = "explore_status_message"  # {"channel_id", "message_id", "digest"}；關掉時是 None
+STATUS_MESSAGE_TICK_SECONDS = 20
+STATUS_MESSAGE_LIST_LIMIT = 15
+STATUS_MESSAGE_COLOR = 0x5CA9FF
+_status_message_targets: dict[str, dict] | None = None  # guild_id -> 設定；None 代表還沒從資料庫讀
+_status_message_load_lock = threading.Lock()
+
+
+def _load_status_message_targets() -> dict[str, dict]:
+    """所有開了狀態訊息的伺服器（只在第一次用到時讀資料庫，之後由指令維護）。"""
+    global _status_message_targets
+    with _status_message_load_lock:
+        if _status_message_targets is None:
+            targets = {}
+            for guild_id, entry in (get_all_server_config_key(STATUS_MESSAGE_CONFIG_KEY) or {}).items():
+                if isinstance(entry, dict) and str(entry.get("channel_id") or "").isdigit() \
+                        and str(entry.get("message_id") or "").isdigit():
+                    targets[str(guild_id)] = dict(entry)
+            _status_message_targets = targets
+        return _status_message_targets
+
+
+def count_recent_space_visitors(guild_id, now: float | None = None) -> int:
+    """最近 7 天來過這個空間的人數（成員和其他伺服器的訪客都算；選擇不被列出的人本來就沒有紀錄）。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM explore_space_visits WHERE space_key = ? AND last_visit >= ?",
+            (_space_key(guild_id), now - VISIT_KEEP_SECONDS),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _status_message_stored(guild_id, user_ids, preferred_locale=None) -> dict:
+    """狀態訊息要從資料庫讀的部分（在工作執行緒跑）。"""
+    gid = str(guild_id)
+    return {
+        "locale": _status_message_locale(gid, preferred_locale),
+        "enabled": bool(get_explore_server(int(gid)).get("enabled")),
+        "minutes": get_space_growth_minutes(gid),
+        "recent": count_recent_space_visitors(gid),
+        "hidden": {str(uid) for uid in user_ids if is_visits_hidden(uid)},
+    }
+
+
+def _status_message_locale(guild_id, preferred_locale=None) -> str:
+    """伺服器的語言：/language 的伺服器設定，沒有就用伺服器在 Discord 的偏好語言。"""
+    try:
+        return i18n.resolve_locale(guild_id=int(guild_id), discord_locale=preferred_locale)
+    except Exception:
+        return i18n.DEFAULT_LOCALE
+
+
+def _status_message_music(guild) -> dict | None:
+    """正在播放的歌；bot 所在的語音頻道不是 @everyone 都看得到時不顯示。"""
+    channel = getattr(getattr(guild, "voice_client", None), "channel", None)
+    default_role = getattr(guild, "default_role", None)
+    if channel is None or default_role is None:
+        return None
+    try:
+        if not channel.permissions_for(default_role).view_channel:
+            return None
+        state = _get_music_state(int(guild.id))
+    except Exception:
+        return None
+    if not state or state.get("is_paused") or not state.get("title"):
+        return None
+    return {"title": str(state.get("title"))[:200], "author": str(state.get("author") or "")[:100]}
+
+
+def _status_message_snapshot(guild, players: list[dict], stored: dict) -> dict:
+    """
+    狀態訊息顯示的內容（純資料，用來比較有沒有變）。players 是 space_players 的複本。
+    成長用整數小時，才不會每分鐘都要編輯一次。
+    """
+    listed = []
+    unnamed = 0
+    # 坐著的人排前面，再依名字排，順序穩定才不會白白編輯
+    for player in sorted(players, key=lambda p: (not p.get("seat"), str(p.get("name") or "").lower(), str(p.get("user_id")))):
+        uid = str(player.get("user_id"))
+        if not player.get("member") or uid in stored["hidden"] or len(listed) >= STATUS_MESSAGE_LIST_LIMIT:
+            unnamed += 1
+            continue
+        member = guild.get_member(int(uid)) if uid.isdigit() else None
+        name = getattr(member, "display_name", None) or player.get("name") or "?"
+        listed.append({
+            "name": str(name)[:VISIT_NAME_MAX],
+            "seated": bool(player.get("seat")),
+            "status": player.get("status") or None,
+        })
+    minutes = int(stored["minutes"])
+    thresholds = sorted(
+        int(item["unlock"]) * 60 for item in _get_furniture_catalog().values() if item.get("unlock")
+    )
+    next_unlock = next((value for value in thresholds if value > minutes), None)
+    return {
+        "locale": stored["locale"],
+        "name": str(getattr(guild, "name", "") or ""),
+        "enabled": bool(stored["enabled"]),
+        "players": listed,
+        "unnamed": unnamed,
+        "hours": minutes // 60,
+        "next_unlock_hours": None if next_unlock is None else -(-(next_unlock - minutes) // 60),
+        "recent": int(stored["recent"]),
+        "music": _status_message_music(guild),
+    }
+
+
+def _status_message_digest(snapshot: dict) -> str:
+    raw = json.dumps(snapshot, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _status_label(status) -> str:
+    """狀態文字在 Discord 裡的樣子；呼叫端要先設定語言。"""
+    if not isinstance(status, dict):
+        return ""
+    preset = status.get("preset") if status.get("preset") in STATUS_PRESETS else None
+    text = status.get("text")
+    emoji = STATUS_PRESET_EMOJI[preset] if preset else STATUS_CUSTOM_EMOJI
+    if text:
+        return f"{emoji} {discord.utils.escape_markdown(str(text))}"
+    if preset:
+        return f"{emoji} {t(f'explore.status.preset.{preset}')}"
+    return ""
+
+
+def _status_message_embed(snapshot: dict) -> discord.Embed:
+    """依快照畫出嵌入訊息；呼叫端要先切到 snapshot["locale"]。"""
+    embed = discord.Embed(title=t("explore.status.title", name=snapshot["name"]), color=STATUS_MESSAGE_COLOR)
+    lines = []
+    players = snapshot["players"]
+    total = len(players) + snapshot["unnamed"]
+    if not snapshot["enabled"]:
+        lines.append(t("explore.status.disabled"))
+    elif total:
+        lines.append(t("explore.status.here", count=total))
+        for player in players:
+            line = f"{'🪑' if player['seated'] else '🚶'} **{discord.utils.escape_markdown(player['name'])}**"
+            label = _status_label(player.get("status"))
+            if label:
+                line += f" · {label}"
+            lines.append(line)
+        if snapshot["unnamed"]:
+            lines.append(t("explore.status.others", count=snapshot["unnamed"]))
+    else:
+        lines.append(t("explore.status.empty"))
+    embed.description = "\n".join(lines)
+    music = snapshot.get("music")
+    if snapshot["enabled"] and music:
+        title = discord.utils.escape_markdown(music["title"])
+        author = discord.utils.escape_markdown(music["author"]) if music.get("author") else ""
+        embed.add_field(name=t("explore.status.music"), value=f"{title} — {author}" if author else title, inline=False)
+    growth = t("explore.status.growth_value", count=snapshot["hours"])
+    if snapshot["next_unlock_hours"] is None:
+        growth += "\n" + t("explore.status.all_unlocked")
+    else:
+        growth += "\n" + t("explore.status.next_unlock", count=snapshot["next_unlock_hours"])
+    embed.add_field(name=t("explore.status.growth"), value=growth, inline=True)
+    embed.add_field(name=t("explore.status.recent"), value=t("explore.status.recent_value", count=snapshot["recent"]), inline=True)
+    embed.set_footer(text=t("explore.status.footer"))
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+class StatusMessageView(i18n.I18nView):
+    """狀態訊息下面的進入按鈕（常駐，bot 重啟後舊訊息的按鈕也能用）。"""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label=i18n.K("explore.status.enter"), style=discord.ButtonStyle.primary, emoji="🏠", custom_id="explore_status_enter")
+    async def enter_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.launch_activity()
+
+
+async def _status_message_render(guild) -> tuple[dict, discord.Embed, StatusMessageView]:
+    """讀目前的狀態，回傳 (快照, 嵌入訊息, 按鈕)。文字用伺服器的語言。"""
+    gid = str(guild.id)
+    with _presence_lock:
+        players = [dict(p) for p in (space_players.get(gid) or {}).values()]
+    stored = await asyncio.to_thread(
+        _status_message_stored, gid, [p.get("user_id") for p in players], getattr(guild, "preferred_locale", None)
+    )
+    snapshot = _status_message_snapshot(guild, players, stored)
+    with i18n.use_locale(snapshot["locale"]):
+        return snapshot, _status_message_embed(snapshot), StatusMessageView()
+
+
+async def _save_status_message_target(guild_id, entry: dict | None) -> None:
+    gid = str(guild_id)
+    targets = await asyncio.to_thread(_load_status_message_targets)
+    if entry is None:
+        targets.pop(gid, None)
+    else:
+        targets[gid] = dict(entry)
+    await asyncio.to_thread(set_server_config, int(gid), STATUS_MESSAGE_CONFIG_KEY, dict(entry) if entry else None)
+
+
+async def _delete_status_message(guild_id) -> None:
+    """刪掉目前的狀態訊息並關掉（找不到訊息也沒關係）。"""
+    gid = str(guild_id)
+    targets = await asyncio.to_thread(_load_status_message_targets)
+    entry = targets.get(gid)
+    if entry is None:
+        return
+    await _save_status_message_target(gid, None)
+    channel = bot.get_channel(int(entry["channel_id"]))
+    if channel is None:
+        return
+    try:
+        await channel.get_partial_message(int(entry["message_id"])).delete()
+    except discord.NotFound:
+        pass
+    except (discord.Forbidden, discord.HTTPException) as e:
+        log(f"Explore status message delete failed for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+
+
+async def post_status_message(guild, channel) -> bool:
+    """在頻道貼一則新的狀態訊息（原本那則會先刪掉）。失敗時回傳 False，設定不變。"""
+    snapshot, embed, view = await _status_message_render(guild)
+    try:
+        message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException) as e:
+        log(f"Explore status message send failed for guild {guild.id}: {e}", level=logging.WARNING, module_name="Explore")
+        return False
+    await _delete_status_message(guild.id)
+    await _save_status_message_target(guild.id, {
+        "channel_id": str(channel.id),
+        "message_id": str(message.id),
+        "digest": _status_message_digest(snapshot),
+    })
+    return True
+
+
+async def refresh_status_message(guild_id, force: bool = False) -> None:
+    """內容變了就編輯那則狀態訊息。訊息或頻道不見了就關掉；沒有權限時等內容再變才重試。"""
+    gid = str(guild_id)
+    targets = await asyncio.to_thread(_load_status_message_targets)
+    entry = targets.get(gid)
+    if entry is None:
+        return
+    guild = bot.get_guild(int(gid))
+    if guild is None:
+        return  # bot 不在這個伺服器（或還沒載入）：設定先留著
+    snapshot, embed, view = await _status_message_render(guild)
+    digest = _status_message_digest(snapshot)
+    if digest == entry.get("digest") and not force:
+        return
+    channel = guild.get_channel(int(entry["channel_id"]))
+    try:
+        if channel is None:
+            gone = True  # 頻道被刪掉了（bot 準備好之後，頻道都在快取裡）
+        else:
+            await channel.get_partial_message(int(entry["message_id"])).edit(embed=embed, view=view)
+            gone = False
+    except discord.NotFound:
+        gone = True
+    except discord.Forbidden as e:
+        gone = False
+        log(f"Explore status message edit forbidden for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+    except discord.HTTPException as e:
+        log(f"Explore status message edit failed for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+        return  # 暫時性錯誤：下一輪再試
+    if gone:
+        log(f"Explore status message for guild {gid} is gone; turning it off", module_name="Explore")
+        if targets.get(gid) is entry:
+            await _save_status_message_target(gid, None)
+        return
+    # 沒有權限時也記下摘要：不要每 20 秒重試一次，等內容再變才試
+    if targets.get(gid) is entry:
+        await _save_status_message_target(gid, {**entry, "digest": digest})
+
+
+async def _status_message_loop() -> None:
+    """bot 準備好之後一直跑：每 20 秒檢查每則狀態訊息。"""
+    while True:
+        try:
+            targets = await asyncio.to_thread(_load_status_message_targets)
+            for gid in list(targets):
+                try:
+                    await refresh_status_message(gid)
+                except Exception as exc:
+                    log(f"Explore status message refresh failed for guild {gid}: {exc}", level=logging.WARNING, module_name="Explore")
+        except Exception as exc:
+            log(f"Explore status message loop failed: {exc}", level=logging.WARNING, module_name="Explore")
+        await asyncio.sleep(STATUS_MESSAGE_TICK_SECONDS)
+
+
 # --- Discord Commands ---
 
 class PlayView(i18n.I18nView):
@@ -4263,6 +4626,8 @@ class PlayView(i18n.I18nView):
         await interaction.response.launch_activity()
 
 bot.add_view(PlayView())
+bot.add_view(StatusMessageView())
+on_ready_tasks.append(_status_message_loop)
 
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -4403,6 +4768,42 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
         await interaction.response.send_message(
             t("explore.msg.chat_bridge_set", channel=channel.mention)
         )
+
+    @app_commands.command(name=app_commands.locale_str("status-channel", i18n_key="cmd.explore.explore_settings.status_channel.name"), description=app_commands.locale_str("Keep a message showing who is in the Explore space in a channel", i18n_key="cmd.explore.explore_settings.status_channel.desc"))
+    async def status_channel(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | None = None,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(t("explore.err.guild_only"), ephemeral=True)
+            return
+        guild = interaction.guild
+
+        if channel is None:
+            await interaction.response.defer()
+            await _delete_status_message(guild.id)
+            await interaction.followup.send(t("explore.msg.status_message_disabled"))
+            return
+
+        if not get_explore_server(guild.id).get("enabled"):
+            await interaction.response.send_message(t("explore.err.status_needs_enabled"), ephemeral=True)
+            return
+        bot_member = _get_explore_bot_member(guild)
+        if bot_member is not None:
+            perms = channel.permissions_for(bot_member)
+            if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                await interaction.response.send_message(
+                    t("explore.err.no_status_channel_permission", channel=channel.mention),
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer()
+        if not await post_status_message(guild, channel):
+            await interaction.followup.send(t("explore.err.status_send_failed", channel=channel.mention))
+            return
+        await interaction.followup.send(t("explore.msg.status_message_set", channel=channel.mention))
 
     banned_words = app_commands.Group(name=app_commands.locale_str("banned-words", i18n_key="cmd.explore.banned_words.root.name"), description=app_commands.locale_str("Manage custom banned words for the Explore chat", i18n_key="cmd.explore.banned_words.root.desc"))
 
