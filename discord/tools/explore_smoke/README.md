@@ -24,6 +24,7 @@ node driver.mjs scenarios/cache.mjs
 node driver.mjs scenarios/i18n.mjs
 node driver.mjs scenarios/rooms.mjs
 node driver.mjs scenarios/seats.mjs
+node driver.mjs scenarios/board.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -37,6 +38,7 @@ node driver.mjs scenarios/seats.mjs
 | `space` | 伺服器空間：從伺服器開啟會進到該伺服器的空間、管理員放的圖塊存到後端且重開後還在、公開空間可參觀但不能編輯、進不去的私人空間會回到大廳（需要有合併登入的前端版本） |
 | `rooms` | 空間家具：管理員擺放與收回、家具會擋路、重開後還在、管理員在面板開放成員佈置、成員只能收回自己的、公開空間的訪客不能佈置（需要有家具的前端版本） |
 | `seats` | 座位（兩個玩家）：確定鍵坐下並畫在椅子前面、後加入的玩家看得到誰坐著、另一位玩家坐下時本機畫出坐姿、點地圖起身並走過去、有人坐的位子被拒絕、點座位走過去坐下、家具被收走時兩人都起身（需要有座位的前端版本） |
+| `board` | 留言簿（兩個玩家）：家具疊圖、確定鍵打開時角色不動、在輸入框打字按 Enter 留言（Enter 不會傳給遊戲）、複本貼到假的 Discord 橋接頻道、冷卻時間內的第二則被拒絕並在面板顯示原因、Esc 關閉且不開選單、另一位玩家留言時出現提示與驚嘆號、點留言簿走過去打開、刪除要按兩次且 Discord 複本一起刪、點背景關閉、收起留言簿後留言還在、以成員身分重開只能刪自己的（需要有留言簿的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
@@ -45,7 +47,7 @@ node driver.mjs scenarios/seats.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms` 與 `seats` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats` 與 `board` 會把截圖存到這裡
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
 ## 運作方式
@@ -55,10 +57,11 @@ node driver.mjs scenarios/seats.mjs
   路由讓情境讀取狀態、清除 token。`/__discord/` 模擬 Activity 的網域：根對應
   `/` → `/explore`，而且像 Discord 的代理一樣自己跟轉址，瀏覽器看不到 302。
   路由讓情境讀取狀態、清除 token、切換測試使用者的管理權限、以別人的身分放家具，
-  以及在後端行程裡開第二個 Socket.IO 用戶端（`/__test/peer/*`）當作另一位玩家。
+  在後端行程裡開第二個 Socket.IO 用戶端（`/__test/peer/*`）當作另一位玩家，
+  以及把家的聊天橋接到假的 Discord 頻道（`/__test/bridge/1`，傳送與刪除都記在 `/__test/state` 的 `bridge`）。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`space`、`rooms` 與 `seats` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`space`、`rooms`、`seats` 與 `board` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
@@ -73,4 +76,5 @@ node driver.mjs scenarios/seats.mjs
   代理改寫的標頭、注入的 shim 與 WebSocket 處理仍要在 Discord 裡確認
 - 手機上的效能、溫度、鍵盤與背景切換
 - 兩個以上的「真實」遊戲畫面同時在線（`seats` 的第二位玩家是後端裡的 Socket.IO 用戶端，不是另一個遊戲畫面）、伺服器清單畫面、需要先加入伺服器的邀請流程
-- 音樂播放器與聊天橋接（需要語音頻道與真的 Discord 頻道）
+- 音樂播放器與聊天橋接（需要語音頻道與真的 Discord 頻道；`board` 的橋接頻道是假的，只確認後端有呼叫傳送與刪除）
+- 手機上在留言簿輸入框打字（螢幕鍵盤、輸入法）
