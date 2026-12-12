@@ -2,7 +2,8 @@
 // runs hot, while the game logic keeps its 60 updates a second.
 // Counts real calls to the PIXI app's render() and Graphics.frameCount (logic frames) for a few
 // seconds at a time: standing -> seated (after the 2 s settle) -> a key press while seated -> stood
-// up -> picture-in-picture -> thermal state SERIOUS, standing and seated -> back to normal.
+// up -> picture-in-picture -> thermal state SERIOUS, standing and seated -> back to normal -> a
+// simulated 120 Hz screen (no redraw on the ticks where the logic did not run).
 // Runs as a mobile client, the only platform that subscribes to thermal updates.
 import {
   startBackend, stopBackend, state, until, sleep, gameUrl, check, pressOk,
@@ -36,6 +37,19 @@ const SAMPLE = `(async () => {
   const s = ExploreIdle.snapshot();
   const rate = (n) => Math.round((n / secs) * 10) / 10;
   return { renders: rate(window.__renders - r0), logic: rate(Graphics.frameCount - f0), cap: s.cap, reasons: s.reasons };
+})()`;
+
+// 120 ticks of half a frame each (deltaTime 0.5), with the real ticker paused meanwhile.
+const HIGH_REFRESH = `(() => {
+  const ticker = Graphics._app.ticker;
+  ticker.stop();
+  const r0 = window.__renders, f0 = Graphics.frameCount, u0 = ExploreIdle.snapshot().unchanged;
+  try {
+    for (let i = 0; i < 120; i++) Graphics._onTick(0.5);
+  } finally {
+    ticker.start();
+  }
+  return { ticks: 120, renders: window.__renders - r0, logic: Graphics.frameCount - f0, unchanged: ExploreIdle.snapshot().unchanged - u0 };
 })()`;
 
 async function press(page, key, vk) {
@@ -131,6 +145,18 @@ export default async (page) => {
     await page.waitFor(`!${SEATED} && ${capIs(0)}`, 5000, "stood up, no cap");
     out.after = await page.evaluate(SAMPLE);
     check(out.after.cap === 0 && near(out.after.renders, out.after.logic, out.after.logic * 0.1), "back to one redraw per logic frame");
+
+    // 8) A 120 Hz screen: the ticker is paused and driven by hand with half-frame ticks, the way PIXI
+    //    calls RMMZ on a 120 Hz display. The logic runs on every other tick; the ticks in between
+    //    would draw the same picture again, so they are skipped.
+    out.highRefresh = await page.evaluate(HIGH_REFRESH);
+    check(out.highRefresh.logic >= 55 && out.highRefresh.logic <= 65, "120 Hz: the logic runs on about every other tick");
+    check(out.highRefresh.renders <= out.highRefresh.logic + 1, "120 Hz: no redraw without a logic update");
+    check(out.highRefresh.renders >= out.highRefresh.logic - 1, "120 Hz: every logic update is drawn");
+    await sleep(500);
+    out.afterHighRefresh = await page.evaluate(SAMPLE);
+    check(near(out.afterHighRefresh.renders, out.afterHighRefresh.logic, out.afterHighRefresh.logic * 0.1)
+      && out.afterHighRefresh.logic >= 50, "the normal loop runs again afterwards");
     return out;
   } finally {
     stopBackend();
