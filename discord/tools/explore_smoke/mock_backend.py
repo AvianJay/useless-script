@@ -9,8 +9,11 @@ the Discord user/guild lookups are stubbed, and every other outbound request rai
 import asyncio
 import os
 import sqlite3
+import struct
 import sys
+import time
 import urllib.parse
+import zlib
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -202,7 +205,28 @@ Explore._verify_discord_user_token = _fake_verify
 Explore._fetch_discord_user_guild_ids = lambda token: set(USER_GUILD_IDS)
 Explore._fetch_discord_user_guild_ids_result = lambda token: (True, set(USER_GUILD_IDS))
 
+def _solid_png(size, rgb):
+    """A tiny solid-colour PNG (the home server's fake icon), built without extra libraries."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes(rgb) * size for _ in range(size))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+HOME_ICON_PNG = _solid_png(32, (88, 101, 242))
+GUILDS[GUILD_HOME].icon = SimpleNamespace(key="smoke-icon", url="https://cdn.invalid/icon.png")
+
+
+def _fake_guild_icon(guild_id):
+    # The real route fetches Discord's CDN; here the home server has a solid blue icon.
+    if int(guild_id) != GUILD_HOME:
+        return jsonify({"error": "Guild has no icon"}), 404
+    return HOME_ICON_PNG, 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=60"}
+
+
 app = Explore.app
+app.view_functions["explore_guild_icon"] = _fake_guild_icon
 app.view_functions["api_status"] = lambda: jsonify({"id": "123456789012345678", "status": "online"})
 if os.environ.get("SMOKE_LEGACY_LOGIN"):
     # A backend from before /api/explore/auth/session existed: the client must fall back.
@@ -222,6 +246,12 @@ def _test_state():
             guild_id: {uid: {key: p.get(key) for key in ("x", "y", "direction", "seat")} for uid, p in room.items()}
             for guild_id, room in Explore.space_players.items()
         }
+    with closing(sqlite3.connect(db_path, timeout=10)) as conn:
+        visits = [
+            list(row) for row in conn.execute(
+                "SELECT space_key, user_id, name, is_member FROM explore_space_visits ORDER BY space_key, user_id"
+            )
+        ]
     with Explore._session_lock:
         sessions = [
             {"sid": sid, **{key: sess.get(key) for key in ("user_id", "guild_id", "platform")}}
@@ -242,6 +272,8 @@ def _test_state():
         "notes": {str(guild_id): Explore.get_space_notes(guild_id) for guild_id in GUILDS},
         "bridge": bridge_log,
         "growth": {str(guild_id): Explore.get_space_growth_minutes(guild_id) for guild_id in GUILDS},
+        "visits": visits,
+        "visits_hidden": Explore.is_visits_hidden(SMOKE_USER_ID),
     })
 
 
@@ -383,6 +415,17 @@ def _test_music_tick():
     """One round of the jukebox timer (every 10 s on the real server), run on the server's event loop."""
     asyncio.run_coroutine_threadsafe(Explore._sync_space_music(), _server_loop).result(10)
     return jsonify({"ok": True})
+
+
+@app.route("/__test/visit", methods=["POST"])
+def _test_visit():
+    """An earlier visit to the home space. Body: {"user_id", "name", "member", "hours_ago"}."""
+    body = request.get_json(silent=True) or {}
+    recorded = Explore.record_space_visit(
+        GUILD_HOME, int(body["user_id"]), body.get("name"), bool(body.get("member", True)),
+        now=time.time() - float(body.get("hours_ago", 0)) * 3600,
+    )
+    return jsonify({"ok": recorded})
 
 
 @app.route("/__test/forget-tokens", methods=["POST"])

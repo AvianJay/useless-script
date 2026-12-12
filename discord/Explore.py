@@ -128,6 +128,18 @@ def init_db():
                 minutes INTEGER NOT NULL DEFAULT 0
             )
         ''')
+        # 最近來過的人（門牌卡片）：每人每個空間一筆，只留最近 7 天。
+        # 其他伺服器來的訪客（is_member = 0）不存名字，只用來算人數。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_space_visits (
+                space_key TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                name TEXT,
+                is_member INTEGER NOT NULL,
+                last_visit REAL NOT NULL,
+                PRIMARY KEY (space_key, user_id)
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -2114,6 +2126,132 @@ def _ensure_background_tasks() -> None:
     sio.start_background_task(_space_music_loop)
 
 
+# --- 最近來過的人（門牌卡片） ---
+# 讓沒人在線時房間也不是空的。每人每個空間只留一筆（最後一次的時間），超過 7 天就刪。
+# 只有伺服器成員看得到名單；其他伺服器來的訪客只算人數，不存名字。
+# 玩家可以選擇不被列出（VISIT_HIDE_KEY），選了就刪掉他在所有空間的紀錄，之後也不再記。
+# 這是遊戲功能，和 explore_metrics 的匿名每日彙總分開。
+
+VISIT_KEEP_SECONDS = 7 * 24 * 3600
+VISIT_LIST_LIMIT = 12
+VISIT_NAME_MAX = 64
+VISIT_HIDE_KEY = "explore_hide_visits"
+
+
+def is_visits_hidden(user_id) -> bool:
+    try:
+        return bool(get_user_data(0, int(user_id), VISIT_HIDE_KEY, False))
+    except (TypeError, ValueError):
+        return True
+
+
+def set_visits_hidden(user_id, hidden: bool) -> bool:
+    """不被列出：記下設定，並刪掉這個人在所有空間的到訪紀錄。"""
+    uid = int(user_id)
+    set_user_data(0, uid, VISIT_HIDE_KEY, bool(hidden))
+    if hidden:
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM explore_space_visits WHERE user_id = ?", (str(uid),))
+            conn.commit()
+    return bool(hidden)
+
+
+def record_space_visit(guild_id, user_id, name, is_member: bool, now: float | None = None) -> bool:
+    """進入伺服器空間時記一筆（同一個人同一個空間只留最後一次），順便刪掉過期的。大廳不記。"""
+    if not str(guild_id).isdigit() or is_visits_hidden(user_id):
+        return False
+    now = time.time() if now is None else float(now)
+    key = _space_key(guild_id)
+    stored_name = str(name or "")[:VISIT_NAME_MAX] if is_member else None
+    with db.get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO explore_space_visits (space_key, user_id, name, is_member, last_visit)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (key, str(int(user_id)), stored_name, 1 if is_member else 0, now),
+        )
+        conn.execute(
+            "DELETE FROM explore_space_visits WHERE space_key = ? AND last_visit < ?",
+            (key, now - VISIT_KEEP_SECONDS),
+        )
+        conn.commit()
+    return True
+
+
+def touch_space_visit(guild_id, user_id, now: float | None = None) -> None:
+    """離開時把時間改成現在：「3 小時前來過」指的是離開的時候，不是進來的時候。"""
+    if not str(guild_id).isdigit():
+        return
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE explore_space_visits SET last_visit = ? WHERE space_key = ? AND user_id = ?",
+            (now, _space_key(guild_id), str(int(user_id))),
+        )
+        conn.commit()
+
+
+def get_space_visits(guild_id, viewer_id=None, now: float | None = None) -> dict:
+    """最近 7 天來過的成員（新的在前，不含看的人自己），以及其他伺服器訪客的人數。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT user_id, name, is_member, last_visit FROM explore_space_visits"
+            " WHERE space_key = ? AND last_visit >= ? ORDER BY last_visit DESC",
+            (_space_key(guild_id), now - VISIT_KEEP_SECONDS),
+        ).fetchall()
+    viewer = str(viewer_id) if viewer_id is not None else None
+    members = [
+        {"user_id": str(uid), "name": name or "", "ts": int(ts)}
+        for uid, name, is_member, ts in rows
+        if is_member and str(uid) != viewer
+    ]
+    others = sum(1 for uid, _name, is_member, _ts in rows if not is_member and str(uid) != viewer)
+    return {
+        "members": members[:VISIT_LIST_LIMIT],
+        "more": max(0, len(members) - VISIT_LIST_LIMIT),
+        "others": others,
+    }
+
+
+def _build_space_visits_payload(guild_id, user_id, guild_ids) -> dict:
+    """門牌卡片的「最近來過的人」。不是成員的人看不到名單，只看得到自己的設定。"""
+    can_see = _is_explore_server_member(guild_id, guild_ids)
+    payload = {
+        "hidden": is_visits_hidden(user_id),
+        "can_see": can_see,
+        "keep_days": VISIT_KEEP_SECONDS // 86400,
+        "members": [],
+        "more": 0,
+        "others": 0,
+    }
+    if can_see:
+        payload.update(get_space_visits(guild_id, user_id))
+    return payload
+
+
+def _build_space_server_payload(guild_id, server: dict) -> dict:
+    """門牌：伺服器名稱與圖示（圖示走不用登入的代理路由，遊戲可以直接載入）。"""
+    try:
+        guild = bot.get_guild(int(guild_id))
+    except (TypeError, ValueError):
+        guild = None
+    return {
+        "name": getattr(guild, "name", None),
+        "icon_url": f"/api/explore/icon/guild/{guild_id}" if guild is not None and getattr(guild, "icon", None) else None,
+        "is_public": bool(server.get("is_public")),
+    }
+
+
+async def _touch_visit_later(guild_id, user_id) -> None:
+    """離開空間時更新到訪時間；寫資料庫的部分放到執行緒，失敗只記 log。"""
+    if not guild_id or not str(guild_id).isdigit() or not user_id:
+        return
+    try:
+        await asyncio.to_thread(touch_space_visit, guild_id, user_id)
+    except Exception as exc:
+        log(f"Explore visit update failed: {exc}", level=logging.WARNING, module_name="Explore")
+
+
 def get_available_skins(user_id: int | None = None) -> list[dict]:
     """Full skin catalog; when user_id is given, mark ownership."""
     owned = get_user_owned_skins(int(user_id)) if user_id is not None else set()
@@ -2662,7 +2800,10 @@ def explore_get_space_data(guild_id: str):
 
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
     if gid == 'world':
-        return jsonify({'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None})
+        return jsonify({
+            'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
+            'server': None, 'visits': None,
+        })
     return jsonify({
         'tiles': tiles,
         'objects': get_space_objects(gid),
@@ -2670,7 +2811,36 @@ def explore_get_space_data(guild_id: str):
         'notes': get_space_notes(gid),
         'board': _build_space_board_payload(gid, g.explore_user["user_id"], guild_ids),
         'growth': _build_space_growth_payload(gid),
+        'server': _build_space_server_payload(gid, server),
+        'visits': _build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids),
     })
+
+
+@app.route('/api/explore/space/<guild_id>/visits', methods=['GET'])
+@_require_explore_auth
+def explore_get_space_visits(guild_id: str):
+    """門牌卡片打開時重新讀一次「最近來過的人」。和讀空間資料的權限一樣。"""
+    gid = str(guild_id)
+    if not gid.isdigit():
+        return jsonify({'error': 'Not found'}), 404
+    server = get_explore_server(int(gid))
+    if not server or not server.get('enabled'):
+        return jsonify({'error': 'Server not enabled'}), 404
+    guild_ids = _get_request_explore_guild_ids(refresh=False)
+    if not _can_access_explore_server(server, gid, guild_ids):
+        return jsonify({'error': 'Forbidden'}), 403
+    return jsonify(_build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids))
+
+
+@app.route('/api/explore/visits/hidden', methods=['POST'])
+@_require_explore_auth
+def explore_set_visits_hidden():
+    """不要把我列進最近來過的人：設成 true 時刪掉自己在所有空間的紀錄。"""
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload.get('hidden'), bool):
+        return jsonify({'error': 'hidden must be true or false'}), 400
+    hidden = set_visits_hidden(g.explore_user["user_id"], payload['hidden'])
+    return jsonify({'hidden': hidden})
 
 
 def _display_currency_name(name):
@@ -3255,6 +3425,7 @@ async def disconnect(sid):
         removed = _remove_user_from_space(str(gid), str(uid))
         if removed:
             await sio.emit("user_left", {"guild_id": str(gid), "user_id": str(uid)}, room=str(gid), skip_sid=sid)
+            await _touch_visit_later(gid, uid)
         log(f"User {sess.get('username','Unknown')} ({uid}) disconnected (sid={sid})", module_name="Explore")
 
 
@@ -3331,6 +3502,7 @@ async def on_join(sid, data=None):
         await sio.leave_room(sid, previous_guild_id)
         if _remove_user_from_space(previous_guild_id, uid):
             await sio.emit("user_left", {"guild_id": previous_guild_id, "user_id": uid}, room=previous_guild_id, skip_sid=sid)
+            await _touch_visit_later(previous_guild_id, uid)
 
     with _session_lock:
         if sid in socket_sessions:
@@ -3390,6 +3562,13 @@ async def on_join(sid, data=None):
     # 自動風琴：每次進空間都告訴他現在的狀態（大廳不算，_sync_space_music 會略過）
     await _sync_space_music(guild_id, sid=sid, force=True)
 
+    if guild_id != "world":
+        # 最近來過的人：成員記名字，其他伺服器的訪客只記有來過（選擇不被列出的人不記）
+        try:
+            await asyncio.to_thread(record_space_visit, guild_id, uid, username, str(guild_id) in allowed)
+        except Exception as exc:
+            log(f"Explore visit record failed: {exc}", level=logging.WARNING, module_name="Explore")
+
 
 @sio.on("leave")
 async def on_leave(sid, data=None):
@@ -3410,6 +3589,7 @@ async def on_leave(sid, data=None):
     await sio.emit("left", {"guild_id": guild_id, "user_id": uid}, to=sid)
     if removed:
         await sio.emit("user_left", {"guild_id": guild_id, "user_id": uid}, room=guild_id, skip_sid=sid)
+        await _touch_visit_later(guild_id, uid)
 
 
 # Largest RMMZ map is 256x256; anything far outside is a broken or hostile client.

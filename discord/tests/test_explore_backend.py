@@ -1930,6 +1930,159 @@ class SpaceMusicTests(ExploreBackendTestCase):
         self.assertNotIn("sid-2", Explore._space_music_sent)
 
 
+class VisitTests(ExploreBackendTestCase):
+    """門牌卡片的「最近來過的人」：成員看得到成員的名字，其他伺服器的訪客只算人數，可以選擇不被列出。"""
+
+    GUILD = "111"
+    HOUR = 3600
+
+    def setUp(self):
+        super().setUp()
+        self.NOW = float(int(time.time()))  # 讀名單的地方用現在的時間，測試資料要貼近現在
+        guild = SimpleNamespace(
+            id=int(self.GUILD), name="Yee Home", icon=SimpleNamespace(key="abc"),
+            voice_client=None, get_member=lambda uid: None,
+        )
+        fake_bot = SimpleNamespace(guilds=[guild], get_guild=lambda gid: guild if str(gid) == self.GUILD else None)
+        patcher = patch.object(Explore, "bot", fake_bot)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def visit(self, user_id, name, member=True, hours_ago=0.0):
+        Explore.record_space_visit(self.GUILD, user_id, name, member, now=self.NOW - hours_ago * self.HOUR)
+
+    def rows(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            return conn.execute(
+                "SELECT space_key, user_id, name, is_member FROM explore_space_visits ORDER BY user_id"
+            ).fetchall()
+
+    def listed(self, viewer="1"):
+        return Explore.get_space_visits(self.GUILD, viewer, now=self.NOW)
+
+    async def test_members_see_other_members_newest_first(self):
+        self.visit("2", "Alice", hours_ago=5)
+        self.visit("3", "Bob", hours_ago=1)
+        self.visit("1", "Me", hours_ago=0)
+        visits = self.listed(viewer="1")
+        self.assertEqual([(m["name"], m["ts"]) for m in visits["members"]], [("Bob", int(self.NOW - self.HOUR)), ("Alice", int(self.NOW - 5 * self.HOUR))])
+        self.assertEqual((visits["more"], visits["others"]), (0, 0))
+
+    async def test_visitors_from_other_servers_are_only_counted(self):
+        self.visit("2", "Alice")
+        self.visit("8", "Stranger", member=False)
+        self.assertEqual(self.listed()["others"], 1)
+        self.assertEqual([m["user_id"] for m in self.listed()["members"]], ["2"])
+        self.assertEqual(self.rows(), [("guild:111", "2", "Alice", 1), ("guild:111", "8", None, 0)])  # 訪客的名字不存
+
+    async def test_a_week_old_visit_is_gone(self):
+        self.visit("2", "Alice", hours_ago=7 * 24 + 1)
+        self.assertEqual(self.listed()["members"], [])
+        self.visit("3", "Bob")  # 下一次寫入時刪掉過期的
+        self.assertEqual([row[1] for row in self.rows()], ["3"])
+
+    async def test_the_list_is_capped(self):
+        for index in range(Explore.VISIT_LIST_LIMIT + 3):
+            self.visit(str(100 + index), f"p{index}", hours_ago=index / 10)
+        visits = self.listed()
+        self.assertEqual(len(visits["members"]), Explore.VISIT_LIST_LIMIT)
+        self.assertEqual(visits["more"], 3)
+        self.assertEqual(visits["members"][0]["name"], "p0")
+
+    async def test_non_members_see_no_names(self):
+        self.visit("2", "Alice")
+        payload = Explore._build_space_visits_payload(self.GUILD, "9", set())
+        self.assertEqual(
+            (payload["can_see"], payload["members"], payload["others"]),
+            (False, [], 0),
+        )
+        member_view = Explore._build_space_visits_payload(self.GUILD, "1", {self.GUILD})
+        self.assertEqual([m["name"] for m in member_view["members"]], ["Alice"])
+
+    async def test_hiding_removes_every_visit_and_stops_new_ones(self):
+        self.visit("2", "Alice")
+        Explore.record_space_visit("222", "2", "Alice", True, now=self.NOW)
+        Explore.set_visits_hidden("2", True)
+        self.assertEqual(self.rows(), [])
+        self.visit("2", "Alice")
+        self.assertEqual(self.rows(), [])
+        self.assertTrue(Explore._build_space_visits_payload(self.GUILD, "2", {self.GUILD})["hidden"])
+
+        Explore.set_visits_hidden("2", False)
+        self.visit("2", "Alice")
+        self.assertEqual(len(self.rows()), 1)
+
+    async def test_joining_records_the_visit_and_leaving_updates_its_time(self):
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+
+        async def join(sid, user_id, member):
+            self.add_session(sid, user_id, room=None, token=f"tok-{user_id}")
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD} if member else set(), True)), \
+                    patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+                await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+
+        await join("sid-2", "2", member=True)
+        await join("sid-8", "8", member=False)
+        self.assertEqual(self.rows(), [("guild:111", "2", "tester", 1), ("guild:111", "8", None, 0)])
+
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            conn.execute("UPDATE explore_space_visits SET last_visit = 5")
+            conn.commit()
+        await Explore.on_leave("sid-2", {"guild_id": self.GUILD})
+        await Explore.disconnect("sid-8")
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            times = [row[0] for row in conn.execute("SELECT last_visit FROM explore_space_visits")]
+        self.assertTrue(times and all(t >= self.NOW for t in times))  # 離開時更新成現在
+
+    async def test_the_lobby_is_not_recorded(self):
+        sid = self.add_session("sid-2", "2", room=None)
+        await Explore.on_join(sid, {"guild_id": "world", "map_id": 1})
+        self.assertEqual(self.rows(), [])
+
+    async def test_only_what_the_card_needs_is_stored(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_space_visits)")]
+        self.assertEqual(columns, ["space_key", "user_id", "name", "is_member", "last_visit"])
+
+    def get(self, path, user_id=1, guild_ids=None):
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(user_id, "tester", guild_ids if guild_ids is not None else {self.GUILD})
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            return client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+    async def test_space_data_has_the_door_plate_and_visits(self):
+        self.visit("2", "Alice")
+        body = self.get(f"/api/explore/space/{self.GUILD}").get_json()
+        self.assertEqual(body["server"], {"name": "Yee Home", "icon_url": f"/api/explore/icon/guild/{self.GUILD}", "is_public": False})
+        self.assertEqual([m["name"] for m in body["visits"]["members"]], ["Alice"])
+        lobby = self.get("/api/explore/space/world").get_json()
+        self.assertIsNone(lobby["server"])
+        self.assertIsNone(lobby["visits"])
+
+    async def test_visits_endpoint_follows_the_space_rules(self):
+        self.visit("2", "Alice")
+        self.assertEqual(self.get(f"/api/explore/space/{self.GUILD}/visits", guild_ids=set()).status_code, 403)  # 私人空間
+        member = self.get(f"/api/explore/space/{self.GUILD}/visits").get_json()
+        self.assertEqual([m["name"] for m in member["members"]], ["Alice"])
+
+        Explore._update_explore_server_config(int(self.GUILD), is_public=True)
+        visitor = self.get(f"/api/explore/space/{self.GUILD}/visits", user_id=9, guild_ids=set())
+        self.assertEqual(visitor.status_code, 200)
+        self.assertEqual((visitor.get_json()["can_see"], visitor.get_json()["members"]), (False, []))
+
+    async def test_hide_endpoint(self):
+        self.visit("1", "Me")
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(1, "tester", {self.GUILD})
+        headers = {"Authorization": f"Bearer {token}"}
+        self.assertEqual(client.post("/api/explore/visits/hidden", json={"hidden": "yes"}, headers=headers).status_code, 400)
+        response = client.post("/api/explore/visits/hidden", json={"hidden": True}, headers=headers)
+        self.assertEqual(response.get_json(), {"hidden": True})
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(client.post("/api/explore/visits/hidden", json={"hidden": True}).status_code, 401)
+
+
 async def asgi_post(app, path, chunks, content_length=None):
     """One POST through an ASGI app; the body arrives in `chunks`. Returns (status, body, chunks the app read)."""
     sent = []
