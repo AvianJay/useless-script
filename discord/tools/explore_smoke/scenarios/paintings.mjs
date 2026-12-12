@@ -54,13 +54,14 @@ export default async (page) => {
     await post("/__test/peer/start/15/6");
     await until(async () => ((await state()).players[HOME] || {})[PEER], 10000, "the peer joined");
 
-    // 1) Which cells are wall faces: the inner wall, but not its decorated part, the floor or the
-    //    outer wall (nothing to stand on below it).
+    // 1) Which cells are wall faces: the inner wall, also above the map's own cabinets (x 3-7 and
+    //    15-19 of row 2), but not where the map draws something on the wall, the floor or the outer
+    //    wall (outside the map below it).
     out.walls = await page.evaluate(`({
-      inner: ExploreRooms.wallAt(3, 1), right: ExploreRooms.wallAt(15, 1), decorated: ExploreRooms.wallAt(13, 1),
-      floor: ExploreRooms.wallAt(3, 5), outer: ExploreRooms.wallAt(3, 12),
+      inner: ExploreRooms.wallAt(9, 1), aboveCabinet: ExploreRooms.wallAt(5, 1), right: ExploreRooms.wallAt(15, 1),
+      decorated: ExploreRooms.wallAt(13, 1), floor: ExploreRooms.wallAt(3, 5), outer: ExploreRooms.wallAt(3, 12),
     })`);
-    check(out.walls.inner && out.walls.right && !out.walls.decorated && !out.walls.floor && !out.walls.outer,
+    check(out.walls.inner && out.walls.aboveCabinet && out.walls.right && !out.walls.decorated && !out.walls.floor && !out.walls.outer,
       `wall faces (got ${JSON.stringify(out.walls)})`);
 
     // 2) The picker lists the emojis everyone can use, sorted by name.
@@ -93,16 +94,16 @@ export default async (page) => {
 
     // 4) Hung on the wall: stored with the emoji, drawn in its frame under the characters,
     //    and the peer is told which emoji.
-    await page.evaluate(tap(3, 1));
+    await page.evaluate(tap(9, 1));
     const stored = await until(async () => {
       const list = await objects();
       return list.length === 1 && list[0];
     }, 10000, "painting stored");
     out.stored = stored.value;
-    check(out.stored.item_id === "emoji_frame" && out.stored.x === 3 && out.stored.y === 1, "stored where tapped");
+    check(out.stored.item_id === "emoji_frame" && out.stored.x === 9 && out.stored.y === 1, "stored where tapped");
     check(JSON.stringify(out.stored.emoji) === JSON.stringify({ id: "6002", name: "smoke_green" }), "stored with its emoji");
-    await page.waitFor(`(${PAINTING(3, 1)}) && (${PAINTING(3, 1)}).ready`, 10000, "painting drawn");
-    out.drawn = await page.evaluate(PAINTING(3, 1));
+    await page.waitFor(`(${PAINTING(9, 1)}) && (${PAINTING(9, 1)}).ready`, 10000, "painting drawn");
+    out.drawn = await page.evaluate(PAINTING(9, 1));
     check(out.drawn.z === 1 && out.drawn.centre === GREEN, `the emoji is in the frame, below the characters (got ${JSON.stringify(out.drawn)})`);
     const peerSaw = await until(async () => (await peerEvents()).find(([name, data]) => name === "object_placed" && data.object && data.object.emoji), 10000, "the peer was told");
     out.peer = peerSaw.value[1].object.emoji;
@@ -111,7 +112,7 @@ export default async (page) => {
     // 5) The server only takes emojis everyone can use (integration-managed, role-limited, unknown).
     const before = (await state()).emoji_fetches.length;
     for (const emojiId of ["6004", "6005", "123"]) {
-      await page.evaluate(`DiscordExploreBridge.emit('object_place', { item_id: 'emoji_frame', x: 5, y: 1, emoji_id: '${emojiId}' }); 0`);
+      await page.evaluate(`DiscordExploreBridge.emit('object_place', { item_id: 'emoji_frame', x: 10, y: 1, emoji_id: '${emojiId}' }); 0`);
     }
     await page.waitFor(`${HINT}.includes('表情符號')`, 5000, "refusal hinted");
     await page.sleep(500);
@@ -120,18 +121,18 @@ export default async (page) => {
     check(out.refusedIcon === 404 && (await state()).emoji_fetches.length === before, "their images are not served either");
 
     // 6) Touching the painting hints which emoji it is.
-    await page.evaluate("ExploreRooms.closePanel(); $gamePlayer.locate(3, 2); $gamePlayer.setDirection(8); $gamePlayer.triggerTouchActionD2(3, 1); 0");
+    await page.evaluate("ExploreRooms.closePanel(); $gamePlayer.locate(9, 2); $gamePlayer.setDirection(8); $gamePlayer.triggerTouchActionD2(9, 1); 0");
     out.lookHint = await page.evaluate(HINT);
     check(out.lookHint.includes(":smoke_green:"), `touching it names the emoji (got ${out.lookHint})`);
 
     // 7) Someone else's painting whose emoji was deleted in Discord: the frame stays, with a "?".
-    await post(`/__test/place-object/emoji_frame/5/1?emoji=6003`);
+    await post(`/__test/place-object/emoji_frame/10/1?emoji=6003`);
     await post("/__test/emoji/delete/6003");
     await launch();
-    await page.waitFor(`(${PAINTING(5, 1)}) && (${PAINTING(5, 1)}).error && (${PAINTING(3, 1)}) && (${PAINTING(3, 1)}).ready`, 15000, "both paintings drawn after a relaunch");
-    out.deleted = await page.evaluate(PAINTING(5, 1));
+    await page.waitFor(`(${PAINTING(10, 1)}) && (${PAINTING(10, 1)}).error && (${PAINTING(9, 1)}) && (${PAINTING(9, 1)}).ready`, 15000, "both paintings drawn after a relaunch");
+    out.deleted = await page.evaluate(PAINTING(10, 1));
     check(out.deleted.centre !== GOLD, "a deleted emoji is not drawn");
-    await page.evaluate("$gamePlayer.locate(5, 2); $gamePlayer.setDirection(8); $gamePlayer.triggerTouchActionD2(5, 1); 0");
+    await page.evaluate("$gamePlayer.locate(10, 2); $gamePlayer.setDirection(8); $gamePlayer.triggerTouchActionD2(10, 1); 0");
     out.deletedHint = await page.evaluate(HINT);
     check(out.deletedHint.includes(":smoke_gold:"), "the painting still knows the emoji's name");
     await page.evaluate(click("#ed-launcher"));
@@ -141,7 +142,7 @@ export default async (page) => {
     await page.evaluate("ExploreRooms.closePanel(); 0");
 
     if (process.env.SMOKE_SHOTS) {
-      await page.evaluate("$gamePlayer.locate(4, 3); 0");
+      await page.evaluate("$gamePlayer.locate(9, 4); 0");
       await page.sleep(500);
       await page.screenshot(path.join(process.env.SMOKE_SHOTS, "paintings.png"));
     }
@@ -150,7 +151,7 @@ export default async (page) => {
     //    door plate must not count as "Failed to load" for the whole game.
     await post("/__test/icon-broken/1");
     await launch();
-    await page.waitFor(`(${PAINTING(5, 1)}) && (${PAINTING(5, 1)}).error`, 15000, "painting with the deleted emoji drawn");
+    await page.waitFor(`(${PAINTING(10, 1)}) && (${PAINTING(10, 1)}).error`, 15000, "painting with the deleted emoji drawn");
     await page.waitFor("(() => { const p = SceneManager._scene._spriteset._exploreDoorPlate; return !!(p && p._icon && p._icon.isError()); })()", 15000, "the door plate's icon failed");
     await page.evaluate("SceneManager.push(Scene_Menu); 0");
     await page.waitFor(`(SceneManager._scene instanceof Scene_Menu && SceneManager._scene.isStarted()) || ${ERROR_SHOWN}`, 15000, "menu opened or failed");
@@ -164,9 +165,9 @@ export default async (page) => {
     // 9) Picked up with the remove tool.
     await page.evaluate(click("#ed-launcher"));
     check(await page.evaluate(click("#ed-remove")), "remove tool");
-    await page.evaluate(tap(3, 1));
-    await until(async () => !(await objects()).some((o) => o.x === 3 && o.y === 1), 10000, "painting picked up");
-    await page.waitFor(`!(${PAINTING(3, 1)})`, 5000, "painting no longer drawn");
+    await page.evaluate(tap(9, 1));
+    await until(async () => !(await objects()).some((o) => o.x === 9 && o.y === 1), 10000, "painting picked up");
+    await page.waitFor(`!(${PAINTING(9, 1)})`, 5000, "painting no longer drawn");
     return out;
   } finally {
     try {
