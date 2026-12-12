@@ -713,10 +713,17 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0})
-        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0})
+        plain = {"wall": False, "emoji": False}
+        self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0, **plain})
+        self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertFalse(catalog["bookshelf"]["seat"])
-        self.assertEqual(catalog["guestbook"], {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True, "unlock": 0})
+        self.assertEqual(catalog["guestbook"], {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True, "unlock": 0, **plain})
+        # 掛畫：掛在牆上、要選表情符號，一開始就能擺
+        self.assertEqual(
+            catalog["emoji_frame"],
+            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True},
+        )
+        self.assertEqual([item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"]], ["emoji_frame"])
 
     def test_game_catalog_unlocks(self):
         if not Path(Explore.EXPLORE_FURNITURE_PATH).is_file():
@@ -735,10 +742,217 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path = Path(tmp) / "catalog.json"
             self.assertEqual(Explore._load_furniture_catalog(str(path)), {})
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
-            self.assertEqual(Explore._load_furniture_catalog(str(path)), {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0}})
+            self.assertEqual(
+                Explore._load_furniture_catalog(str(path)),
+                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False}},
+            )
             path.write_text('{"items": [{"id": "typo", "unlock": "soon"}, {"id": "neg", "unlock": -3}]}', encoding="utf-8")
             self.assertEqual(list(Explore._load_furniture_catalog(str(path))), ["neg"])
             self.assertEqual(Explore._load_furniture_catalog(str(path))["neg"]["unlock"], 0)
+
+
+def fake_emoji(emoji_id, name, *, managed=False, roles=(), available=True, animated=False):
+    return SimpleNamespace(id=int(emoji_id), name=name, managed=managed, roles=list(roles), available=available, animated=animated)
+
+
+class PaintingTests(ExploreBackendTestCase):
+    """表情符號掛畫：伺服器自己的表情符號掛在牆上。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1},
+        "emoji_frame": {"id": "emoji_frame", "fw": 1, "fh": 1, "wall": True, "emoji": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD),
+            emojis=(
+                fake_emoji(30, "Zebra"),
+                fake_emoji(10, "apple", animated=True),
+                fake_emoji(20, "twitch_sub", managed=True),       # 整合服務管理的
+                fake_emoji(40, "mods_only", roles=["role"]),      # 限定身分組
+                fake_emoji(50, "lost_boost", available=False),    # 加成等級掉了暫時不能用
+                fake_emoji(60, "banana"),
+            ),
+        )
+        for target, name, value in (
+            (Explore, "_furniture_catalog", dict(self.CATALOG)),
+            (Explore, "_space_map_size", (23, 13)),
+            (Explore, "_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+            (Explore.bot, "get_guild", lambda guild_id: self.guild if int(guild_id) == int(self.GUILD) else None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = Explore.app.test_client()
+
+    def join(self, user_id, *, member=True):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        return sid
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    def get(self, path, user_id=None, guild_ids=()):
+        headers = {}
+        if user_id is not None:
+            token = Explore._issue_explore_auth_token(int(user_id), "tester", set(guild_ids))
+            headers["Authorization"] = f"Bearer {token}"
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            return self.client.get(path, headers=headers)
+
+    def test_only_emojis_everyone_can_use_are_offered(self):
+        self.assertEqual(
+            Explore.painting_emojis(self.guild),
+            [
+                {"id": "10", "name": "apple", "animated": True},
+                {"id": "60", "name": "banana", "animated": False},
+                {"id": "30", "name": "Zebra", "animated": False},
+            ],
+        )
+        self.assertEqual(Explore.painting_emojis(None), [])
+        with patch.object(Explore, "PAINTING_EMOJI_LIMIT", 2):
+            self.assertEqual(len(Explore.painting_emojis(self.guild)), 2)
+        self.assertEqual(Explore.find_painting_emoji(self.GUILD, "60"), {"id": "60", "name": "banana"})
+        for emoji_id in ("20", "40", "50", "999", "abc", None):
+            with self.subTest(emoji_id=emoji_id):
+                self.assertIsNone(Explore.find_painting_emoji(self.GUILD, emoji_id))
+        self.assertIsNone(Explore.find_painting_emoji("222", "60"))  # 別的伺服器的表情符號不行
+
+    async def test_hanging_a_painting_stores_the_emoji(self):
+        admin = self.join(self.ADMIN)
+        # 名字用伺服器上的，不用客戶端送來的
+        await Explore.on_object_place(admin, {"item_id": "emoji_frame", "x": 3, "y": 1, "emoji_id": "60", "emoji_name": "fake"})
+
+        placed = self.emitted("object_placed")
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(placed[0].args[1]["object"]["emoji"], {"id": "60", "name": "banana"})
+        stored = Explore.get_space_objects(self.GUILD)
+        self.assertEqual([(o["item_id"], o["x"], o["y"], o["emoji"]) for o in stored], [("emoji_frame", 3, 1, {"id": "60", "name": "banana"})])
+
+    async def test_painting_needs_an_emoji_everyone_can_use(self):
+        admin = self.join(self.ADMIN)
+        for emoji_id in (None, "", "20", "40", "50", "999", "not-a-number"):
+            payload = {"item_id": "emoji_frame", "x": 3, "y": 1}
+            if emoji_id is not None:
+                payload["emoji_id"] = emoji_id
+            await Explore.on_object_place(admin, payload)
+        self.assertEqual(self.decor_errors(), ["unknown_emoji"] * 7)
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+
+    async def test_permission_is_checked_before_the_emoji(self):
+        await Explore.on_object_place(self.join("2"), {"item_id": "emoji_frame", "x": 3, "y": 1, "emoji_id": "999"})
+        self.assertEqual(self.decor_errors(), ["forbidden"])
+
+    async def test_paintings_follow_the_normal_placement_rules(self):
+        admin = self.join(self.ADMIN)
+        hang = {"item_id": "emoji_frame", "emoji_id": "30"}
+        await Explore.on_object_place(admin, {**hang, "x": 3, "y": 1})
+        await Explore.on_object_place(admin, {**hang, "x": 3, "y": 1})   # 同一格
+        await Explore.on_object_place(admin, {**hang, "x": 23, "y": 1})  # 超出地圖
+        await Explore.on_object_place(admin, {**hang, "x": 11, "y": 11})  # 出生點
+        self.assertEqual(self.decor_errors(), ["occupied", "out_of_bounds", "reserved"])
+
+    async def test_other_items_ignore_an_emoji(self):
+        await Explore.on_object_place(self.join(self.ADMIN), {"item_id": "chair", "x": 3, "y": 4, "emoji_id": "60"})
+        stored = Explore.get_space_objects(self.GUILD)
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn("emoji", stored[0])
+
+    def test_place_space_object_rejects_a_painting_without_an_emoji(self):
+        for emoji in (None, {}, {"id": "abc"}, {"id": None}):
+            with self.subTest(emoji=emoji):
+                with self.assertRaises(Explore.SpaceObjectError) as caught:
+                    Explore.place_space_object(self.GUILD, self.ADMIN, "emoji_frame", 3, 1, is_admin=True, emoji=emoji)
+                self.assertEqual(caught.exception.code, "unknown_emoji")
+        long_name = Explore.place_space_object(self.GUILD, self.ADMIN, "emoji_frame", 4, 1, is_admin=True, emoji={"id": "7", "name": "x" * 80})
+        self.assertEqual(long_name["emoji"], {"id": "7", "name": "x" * Explore.EMOJI_NAME_MAX})
+
+    def test_painting_keeps_its_emoji_after_the_emoji_is_deleted(self):
+        Explore.place_space_object(self.GUILD, self.ADMIN, "emoji_frame", 3, 1, is_admin=True, emoji={"id": "60", "name": "banana"})
+        self.guild.emojis = tuple(e for e in self.guild.emojis if e.id != 60)
+        # 畫框還在（圖載不到時遊戲畫問號），只有圖片網址找不到
+        self.assertEqual(Explore.get_space_objects(self.GUILD)[0]["emoji"], {"id": "60", "name": "banana"})
+        self.assertEqual(self.client.get(f"/api/explore/icon/emoji/{self.GUILD}/60").status_code, 404)
+
+    def test_broken_object_data_is_ignored(self):
+        for data in (None, "", "not json", "[]", '{"emoji_id": "x"}', '{"name": "a"}', '{"emoji_id": "5"}'):
+            with self.subTest(data=data):
+                emoji = Explore._object_emoji(data)
+                self.assertEqual(emoji, {"id": "5", "name": ""} if data == '{"emoji_id": "5"}' else None)
+
+    def test_old_databases_get_the_data_column_and_keep_their_objects(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            conn.execute("DROP TABLE explore_space_objects")
+            conn.execute(
+                "CREATE TABLE explore_space_objects (id INTEGER PRIMARY KEY AUTOINCREMENT, space_key TEXT NOT NULL, "
+                "item_id TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, variant INTEGER NOT NULL DEFAULT 0, "
+                "placed_by INTEGER NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.execute(
+                "INSERT INTO explore_space_objects (space_key, item_id, x, y, placed_by) VALUES (?, 'chair', 2, 3, 1)",
+                (Explore._space_key(self.GUILD),),
+            )
+            conn.commit()
+        Explore.init_db()
+        Explore.init_db()  # 第二次不會再加一次欄位
+
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_space_objects)")]
+        self.assertEqual(columns.count("data"), 1)
+        self.assertEqual([(o["item_id"], o["x"], o["y"]) for o in Explore.get_space_objects(self.GUILD)], [("chair", 2, 3)])
+        Explore.place_space_object(self.GUILD, self.ADMIN, "emoji_frame", 3, 1, is_admin=True, emoji={"id": "60", "name": "banana"})
+        self.assertEqual(Explore.get_space_objects(self.GUILD)[1]["emoji"], {"id": "60", "name": "banana"})
+
+    def test_emoji_list_is_for_people_who_can_decorate(self):
+        path = f"/api/explore/space/{self.GUILD}/emojis"
+        self.assertEqual(self.get(path).status_code, 401)
+        self.assertEqual(self.get(path, "2", [self.GUILD]).status_code, 403)
+
+        admin = self.get(path, self.ADMIN, [self.GUILD])
+        self.assertEqual(admin.status_code, 200)
+        body = admin.get_json()
+        self.assertEqual([e["name"] for e in body["emojis"]], ["apple", "banana", "Zebra"])
+        self.assertEqual(body["image_size"], Explore.EMOJI_IMAGE_SIZE)
+
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        self.assertEqual(self.get(path, "2", [self.GUILD]).status_code, 200)
+        self.assertEqual(self.get(path, "3", []).status_code, 403)  # 訪客不能佈置
+
+        self.assertEqual(self.get("/api/explore/space/abc/emojis", self.ADMIN, [self.GUILD]).status_code, 404)
+        Explore.toggle_explore_server(int(self.GUILD), False)
+        self.assertEqual(self.get(path, self.ADMIN, [self.GUILD]).status_code, 404)
+
+    def test_emoji_image_is_proxied_from_the_cdn_and_cached(self):
+        upstream = fake_icon_response(b"EMOJIPNG")
+        with patch.object(Explore.requests, "get", return_value=upstream) as fake_get:
+            first = self.client.get(f"/api/explore/icon/emoji/{self.GUILD}/60")
+            second = self.client.get(f"/api/explore/icon/emoji/{self.GUILD}/60")
+        self.assertEqual((first.status_code, first.data, second.data), (200, b"EMOJIPNG", b"EMOJIPNG"))
+        fake_get.assert_called_once()
+        self.assertEqual(fake_get.call_args.args[0], f"https://cdn.discordapp.com/emojis/60.png?size={Explore.EMOJI_IMAGE_SIZE}")
+        self.assertEqual(fake_get.call_args.kwargs["timeout"], Explore.ICON_FETCH_TIMEOUT_SECONDS)
+        self.assertTrue(upstream.raw.closed)
+
+    def test_emoji_image_only_serves_emojis_a_painting_could_use(self):
+        with patch.object(Explore.requests, "get") as fake_get:
+            for path in (
+                f"/api/explore/icon/emoji/{self.GUILD}/20",    # 整合服務管理的
+                f"/api/explore/icon/emoji/{self.GUILD}/40",    # 限定身分組
+                f"/api/explore/icon/emoji/{self.GUILD}/999",   # 不是這個伺服器的
+                "/api/explore/icon/emoji/222/60",              # 沒有這個伺服器
+                "/api/explore/icon/emoji/abc/60",
+                f"/api/explore/icon/emoji/{self.GUILD}/abc",
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 404)
+            Explore.toggle_explore_server(int(self.GUILD), False)
+            self.assertEqual(self.client.get(f"/api/explore/icon/emoji/{self.GUILD}/60").status_code, 404)
+        fake_get.assert_not_called()
 
 
 class EntryPageTests(ExploreBackendTestCase):

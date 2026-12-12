@@ -105,6 +105,10 @@ def init_db():
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_explore_space_objects_space ON explore_space_objects (space_key)"
         )
+        # 物件的額外資料（JSON），例如掛畫掛的是哪個表情符號。舊資料庫補上這個欄位；原本的資料不變。
+        object_columns = {row[1] for row in cursor.execute("PRAGMA table_info(explore_space_objects)")}
+        if "data" not in object_columns:
+            cursor.execute("ALTER TABLE explore_space_objects ADD COLUMN data TEXT")
         # 留言簿：留言屬於空間，不屬於某一件留言簿家具（收起來再擺回去，留言還在）。
         # 轉貼到 Discord 橋接頻道時記下訊息位置，遊戲裡刪除留言時一起刪掉。
         cursor.execute('''
@@ -1761,6 +1765,8 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             "seat": bool(entry.get("seat")),
             "board": bool(entry.get("board")),
             "unlock": max(0, unlock),  # 空間要累積幾小時才能擺；0 = 一開始就能擺
+            "wall": bool(entry.get("wall")),  # 掛在牆上（牆面由遊戲判斷，和地板家具一樣不擋路的檢查在遊戲端）
+            "emoji": bool(entry.get("emoji")),  # 掛畫：擺的時候要選一個伺服器的表情符號
         }
     return catalog
 
@@ -1809,27 +1815,53 @@ def find_space_seat(guild_id, x: int, y: int) -> dict | None:
     return None
 
 
+def _object_payload(object_id, item_id, x, y, variant, placed_by, data) -> dict:
+    payload = {"id": int(object_id), "item_id": item_id, "x": int(x), "y": int(y), "variant": int(variant), "placed_by": str(placed_by)}
+    emoji = _object_emoji(data)
+    if emoji:
+        payload["emoji"] = emoji
+    return payload
+
+
+def _object_emoji(data) -> dict | None:
+    """掛畫的表情符號 {"id", "name"}（資料庫裡的 JSON）；沒有或壞掉時回傳 None。"""
+    if not data:
+        return None
+    try:
+        parsed = json.loads(data) if isinstance(data, str) else data
+        emoji_id = str(parsed["emoji_id"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not emoji_id.isdigit():
+        return None
+    return {"id": emoji_id, "name": str(parsed.get("emoji_name") or "")[:EMOJI_NAME_MAX]}
+
+
 def get_space_objects(guild_id) -> list[dict]:
     """空間裡的物件；目錄裡已經沒有的物品不回傳，也不佔位置。"""
     catalog = _get_furniture_catalog()
     with db.get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, item_id, x, y, variant, placed_by FROM explore_space_objects WHERE space_key = ? ORDER BY id",
+            "SELECT id, item_id, x, y, variant, placed_by, data FROM explore_space_objects WHERE space_key = ? ORDER BY id",
             (_space_key(guild_id),),
         ).fetchall()
-    return [
-        {"id": int(r[0]), "item_id": r[1], "x": int(r[2]), "y": int(r[3]), "variant": int(r[4]), "placed_by": str(r[5])}
-        for r in rows
-        if r[1] in catalog
-    ]
+    return [_object_payload(*r) for r in rows if r[1] in catalog]
 
 
-def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_admin: bool) -> dict:
-    """驗證後存檔並回傳新物件；不符合時丟出 SpaceObjectError。權限由呼叫端判斷。"""
+def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_admin: bool, emoji: dict | None = None) -> dict:
+    """
+    驗證後存檔並回傳新物件；不符合時丟出 SpaceObjectError。權限由呼叫端判斷。
+    掛畫（目錄 emoji: true）一定要有 emoji {"id", "name"}，呼叫端要先確認它是這個伺服器能用的表情符號。
+    """
     catalog = _get_furniture_catalog()
     item = catalog.get(str(item_id))
     if not item:
         raise SpaceObjectError("unknown_item")
+    data = None
+    if item.get("emoji"):
+        if not emoji or not str(emoji.get("id") or "").isdigit():
+            raise SpaceObjectError("unknown_emoji")
+        data = json.dumps({"emoji_id": str(emoji["id"]), "emoji_name": str(emoji.get("name") or "")[:EMOJI_NAME_MAX]})
     width, height = _get_space_map_size()
     cells = _object_cells(item, x, y)
     if any(not (0 <= cx < width and 0 <= cy < height) for cx, cy in cells):
@@ -1851,12 +1883,12 @@ def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_ad
                 raise SpaceObjectError("occupied")
         with db.get_connection() as conn:
             cursor = conn.execute(
-                "INSERT INTO explore_space_objects (space_key, item_id, x, y, variant, placed_by) VALUES (?, ?, ?, ?, 0, ?)",
-                (_space_key(guild_id), item["id"], x, y, int(user_id)),
+                "INSERT INTO explore_space_objects (space_key, item_id, x, y, variant, placed_by, data) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                (_space_key(guild_id), item["id"], x, y, int(user_id), data),
             )
             conn.commit()
             object_id = int(cursor.lastrowid)
-    return {"id": object_id, "item_id": item["id"], "x": x, "y": y, "variant": 0, "placed_by": str(user_id)}
+    return _object_payload(object_id, item["id"], x, y, 0, user_id, data)
 
 
 def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) -> dict:
@@ -2243,6 +2275,48 @@ def _build_space_server_payload(guild_id, server: dict) -> dict:
         "icon_url": f"/api/explore/icon/guild/{guild_id}" if guild is not None and getattr(guild, "icon", None) else None,
         "is_public": bool(server.get("is_public")),
     }
+
+
+# --- 掛畫：伺服器自己的表情符號掛在牆上 ---
+# 幾乎不花美術成本：每個伺服器的房間自然就不一樣，而且這些圖本來就由伺服器自己管理。
+# 只用所有人都能用的自訂表情符號：整合服務（例如 Twitch）管理的、限定身分組的、
+# 暫時不能用的（加成等級掉了）都不算。物件只記表情符號的 id 和當時的名字；
+# 之後表情符號被刪掉，圖就載不到，畫框還在。
+EMOJI_NAME_MAX = 32
+PAINTING_EMOJI_LIMIT = 500
+EMOJI_IMAGE_SIZE = 64  # Discord CDN 的 size 要是 16～4096 之間的 2 的次方；掛畫在畫面上是 48 像素
+
+
+def _usable_emoji(emoji) -> bool:
+    return bool(
+        getattr(emoji, "id", None)
+        and getattr(emoji, "available", True)
+        and not getattr(emoji, "managed", False)
+        and not getattr(emoji, "roles", None)
+    )
+
+
+def painting_emojis(guild) -> list[dict]:
+    """掛畫可以選的表情符號，依名字排序。"""
+    emojis = [emoji for emoji in (getattr(guild, "emojis", None) or ()) if _usable_emoji(emoji)]
+    emojis.sort(key=lambda emoji: (str(emoji.name).lower(), int(emoji.id)))
+    return [
+        {"id": str(emoji.id), "name": str(emoji.name)[:EMOJI_NAME_MAX], "animated": bool(getattr(emoji, "animated", False))}
+        for emoji in emojis[:PAINTING_EMOJI_LIMIT]
+    ]
+
+
+def find_painting_emoji(guild_id, emoji_id) -> dict | None:
+    """這個伺服器能拿來掛的表情符號 {"id", "name"}；不是的話回傳 None。"""
+    try:
+        guild = bot.get_guild(int(guild_id))
+        wanted = int(emoji_id)
+    except (TypeError, ValueError):
+        return None
+    for emoji in getattr(guild, "emojis", None) or ():
+        if getattr(emoji, "id", None) == wanted and _usable_emoji(emoji):
+            return {"id": str(wanted), "name": str(emoji.name)[:EMOJI_NAME_MAX]}
+    return None
 
 
 async def _touch_visit_later(guild_id, user_id) -> None:
@@ -2835,6 +2909,23 @@ def explore_get_space_visits(guild_id: str):
     return jsonify(_build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids))
 
 
+@app.route('/api/explore/space/<guild_id>/emojis', methods=['GET'])
+@_require_explore_auth
+def explore_get_space_emojis(guild_id: str):
+    """掛畫可以選的表情符號。只給能佈置這個空間的人。"""
+    gid = str(guild_id)
+    if not gid.isdigit():
+        return jsonify({'error': 'Not found'}), 404
+    server = get_explore_server(int(gid))
+    if not server or not server.get('enabled'):
+        return jsonify({'error': 'Server not enabled'}), 404
+    guild_ids = _get_request_explore_guild_ids(refresh=False)
+    can_decorate, _is_admin = _space_decor_access(gid, g.explore_user["user_id"], guild_ids, server)
+    if not can_decorate:
+        return jsonify({'error': 'Forbidden'}), 403
+    return jsonify({'emojis': painting_emojis(bot.get_guild(int(gid))), 'image_size': EMOJI_IMAGE_SIZE})
+
+
 @app.route('/api/explore/visits/hidden', methods=['POST'])
 @_require_explore_auth
 def explore_set_visits_hidden():
@@ -3099,8 +3190,22 @@ def explore_guild_icon(guild_id):
         return jsonify({"error": "Guild not found"}), 404
     if not guild.icon:
         return jsonify({"error": "Guild has no icon"}), 404
+    return _proxy_image(f"{guild.id}:{guild.icon.key}", guild.icon.url)
 
-    cache_key = f"{guild.id}:{guild.icon.key}"
+
+@app.route("/api/explore/icon/emoji/<guild_id>/<emoji_id>", methods=["GET"])
+def explore_emoji_icon(guild_id, emoji_id):
+    # 掛畫的圖。和伺服器圖示一樣不用登入（遊戲直接當圖片網址載入），所以只給有開探索空間的伺服器、
+    # 所有人都能用的表情符號，不能拿來代理任意的圖。動畫表情符號用 PNG 取第一格。
+    emoji = find_painting_emoji(guild_id, emoji_id)
+    if emoji is None or not get_explore_server(int(guild_id)).get("enabled"):
+        return jsonify({"error": "Emoji not found"}), 404
+    url = f"https://cdn.discordapp.com/emojis/{emoji['id']}.png?size={EMOJI_IMAGE_SIZE}"
+    return _proxy_image(f"emoji:{emoji['id']}", url)
+
+
+def _proxy_image(cache_key: str, url: str):
+    """抓 Discord CDN 的圖並短暫快取：逾時、大小上限都有，不會卡住共用的執行緒。"""
     now = time.time()
     with _icon_cache_lock:
         cached = _icon_cache.get(cache_key)
@@ -3109,7 +3214,7 @@ def explore_guild_icon(guild_id):
 
     try:
         # stream=True 只讀了標頭；用 with 確保錯誤、過大或讀到一半時連線都會關掉
-        with requests.get(guild.icon.url, timeout=ICON_FETCH_TIMEOUT_SECONDS, stream=True) as resp:
+        with requests.get(url, timeout=ICON_FETCH_TIMEOUT_SECONDS, stream=True) as resp:
             if resp.status_code != 200:
                 return jsonify({"error": "Upstream error"}), 502
             content_type = resp.headers.get('Content-Type', 'image/png')
@@ -3745,8 +3850,18 @@ async def on_object_place(sid, data=None):
     if not can_decorate:
         await _emit_decor_error(sid, guild_id, "forbidden")
         return
+    emoji = None
+    item = _get_furniture_catalog().get(item_id)
+    if item and item.get("emoji"):
+        # 掛畫：一定要是這個伺服器所有人都能用的表情符號
+        emoji = find_painting_emoji(guild_id, payload.get("emoji_id"))
+        if emoji is None:
+            await _emit_decor_error(sid, guild_id, "unknown_emoji")
+            return
     try:
-        placed = await asyncio.to_thread(place_space_object, guild_id, sess["user_id"], item_id, ix, iy, is_admin=is_admin)
+        placed = await asyncio.to_thread(
+            place_space_object, guild_id, sess["user_id"], item_id, ix, iy, is_admin=is_admin, emoji=emoji
+        )
     except SpaceObjectError as exc:
         await _emit_decor_error(sid, guild_id, exc.code)
         return
