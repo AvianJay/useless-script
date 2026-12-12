@@ -92,11 +92,20 @@ export default async (page) => {
     out.sdk = { orientationLock: lockCalls, subscribed };
     if (subscribed.length) {
       check(lockCalls.length === (PLATFORM === "mobile" ? 1 : 0), "orientation is locked on mobile only");
+      // Builds with the idle display (ExploreIdle.js) also lower the redraw rate in
+      // picture-in-picture and follow the thermal state, which Discord only sends on mobile.
+      const hasIdle = await page.evaluate("typeof ExploreIdle !== 'undefined'");
+      if (hasIdle) {
+        check(subscribed.includes("THERMAL_STATE_UPDATE") === (PLATFORM === "mobile"), "thermal updates are subscribed on mobile only");
+      }
+      const idlePip = () => page.evaluate("typeof ExploreIdle !== 'undefined' && ExploreIdle.snapshot().pip");
       const normal = await page.evaluate(VISIBLE_DOCK);
       await page.evaluate(fireLayoutMode(1));
       const inPip = await page.evaluate(VISIBLE_DOCK);
+      const idleInPip = await idlePip();
       await page.evaluate(fireLayoutMode(0));
       const afterPip = await page.evaluate(VISIBLE_DOCK);
+      if (hasIdle) check(idleInPip && !(await idlePip()), "picture-in-picture reaches the idle display");
       await page.evaluate(setSafeArea("40px", "20px"));
       const withSafeArea = await page.evaluate(VISIBLE_DOCK);
       await page.evaluate(setSafeArea("0px", "0px"));
