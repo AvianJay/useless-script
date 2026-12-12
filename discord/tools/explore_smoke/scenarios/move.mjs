@@ -2,7 +2,8 @@
 // inside the mock backend ("peer").
 // The admin picks the move tool -> taps the sofa the peer sits on, which is drawn faded -> a spot
 // taken by other furniture is refused before anything is sent -> the new spot is stored, both
-// players see it and the peer stands up -> tapping its own spot puts it back without sending
+// players see it and the peer stands up -> a one-cell shift that overlaps its own old cells is
+// allowed -> tapping its own spot puts it back without sending
 // anything -> a painting moves along the wall but not onto the floor, and keeps its emoji -> a
 // member moves their own furniture but not someone else's, and the server refuses that too.
 //   SMOKE_SHOTS=<folder>   also save a screenshot while the sofa is being carried
@@ -94,15 +95,20 @@ export default async (page) => {
     check((await playerIn(PEER)).seat === null, "the server stood the peer up");
     await page.waitFor(STANDING(REMOTE), 10000, "the browser draws the peer standing");
 
-    // 4) Tapping its own spot puts it back without sending anything.
+    // 4) One cell to the right overlaps its own old cells: allowed.
+    await page.evaluate(`${tap(9, 5)}; ${tap(10, 5)}`); // now (9..12, 5)
+    await until(async () => (await byItem("sofa")).x === 9, 10000, "sofa shifted by one cell");
+
+    // 5) Tapping its own spot puts it back without sending anything.
+    await page.waitFor(`${SNAP}.objects.some((o) => o.item_id === 'sofa' && o.x === 9)`, 5000, "the browser shifted it");
     const movesBefore = (await peerEvents()).filter(([name]) => name === "object_moved").length;
-    await page.evaluate(`${tap(9, 5)}; ${tap(9, 5)}`);
+    await page.evaluate(`${tap(10, 5)}; ${tap(10, 5)}`);
     await page.sleep(800);
     out.putBack = await page.evaluate(`${SNAP}.tool`);
     check(out.putBack.objectId === undefined, "tapping its own spot drops it");
     check((await peerEvents()).filter(([name]) => name === "object_moved").length === movesBefore, "nothing sent for putting it back");
 
-    // 5) A painting moves along the wall, not onto the floor, and keeps its emoji.
+    // 6) A painting moves along the wall, not onto the floor, and keeps its emoji.
     await page.evaluate(tap(3, 1));
     check((await page.evaluate(`${SNAP}.tool`)).objectId === painting.id, "picked up the painting");
     await page.evaluate(tap(5, 4));
@@ -115,7 +121,7 @@ export default async (page) => {
     }, 10000, "painting moved");
     check(movedPainting.value.y === 1 && movedPainting.value.emoji && movedPainting.value.emoji.id === "6001", "the painting kept its emoji");
 
-    // 6) A member moves their own furniture but not someone else's.
+    // 7) A member moves their own furniture but not someone else's.
     await page.evaluate(click("#ed-member"));
     await until(async () => (await state()).member_decor[HOME], 10000, "member decorating opened");
     await post("/__test/set-admin/0");
@@ -136,7 +142,7 @@ export default async (page) => {
     await page.evaluate(`DiscordExploreBridge.emit('object_move', { id: ${sofa.id}, x: 8, y: 7 }); 0`);
     await page.sleep(1000);
     const sofaNow = await byItem("sofa");
-    check(sofaNow.x === 8 && sofaNow.y === 5, "the server refuses it too");
+    check(sofaNow.x === 9 && sofaNow.y === 5, "the server refuses it too");
     out.cactus = cactus.value.id;
     await post("/__test/set-admin/1");
     return out;
