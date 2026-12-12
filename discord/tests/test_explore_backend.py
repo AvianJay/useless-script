@@ -1,4 +1,5 @@
 import asyncio
+import io
 import sqlite3
 import sys
 import tempfile
@@ -25,7 +26,9 @@ finally:
     globalenv.modules[:] = _original_modules
 
 import database
+import discord
 import explore_metrics
+from PIL import Image as PILImage
 
 _real_ensure_background_tasks = Explore._ensure_background_tasks
 
@@ -713,7 +716,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        plain = {"wall": False, "emoji": False}
+        plain = {"wall": False, "emoji": False, "sticker": False}
         self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertFalse(catalog["bookshelf"]["seat"])
@@ -721,9 +724,17 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         # 掛畫：掛在牆上、要選表情符號，一開始就能擺
         self.assertEqual(
             catalog["emoji_frame"],
-            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True},
+            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False},
         )
-        self.assertEqual([item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"]], ["emoji_frame"])
+        # 貼圖海報：一樣掛在牆上，要選貼圖
+        self.assertEqual(
+            catalog["sticker_poster"],
+            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True},
+        )
+        self.assertEqual(
+            [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"]],
+            ["emoji_frame", "sticker_poster"],
+        )
 
     def test_game_catalog_unlocks(self):
         if not Path(Explore.EXPLORE_FURNITURE_PATH).is_file():
@@ -744,8 +755,12 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
             self.assertEqual(
                 Explore._load_furniture_catalog(str(path)),
-                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False}},
+                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False}},
             )
+            # 同時寫 emoji 和 sticker 的算掛畫，不會兩種都要
+            path.write_text('{"items": [{"id": "both", "emoji": true, "sticker": true}]}', encoding="utf-8")
+            both = Explore._load_furniture_catalog(str(path))["both"]
+            self.assertEqual((both["emoji"], both["sticker"]), (True, False))
             path.write_text('{"items": [{"id": "typo", "unlock": "soon"}, {"id": "neg", "unlock": -3}]}', encoding="utf-8")
             self.assertEqual(list(Explore._load_furniture_catalog(str(path))), ["neg"])
             self.assertEqual(Explore._load_furniture_catalog(str(path))["neg"]["unlock"], 0)
@@ -952,6 +967,233 @@ class PaintingTests(ExploreBackendTestCase):
                     self.assertEqual(self.client.get(path).status_code, 404)
             Explore.toggle_explore_server(int(self.GUILD), False)
             self.assertEqual(self.client.get(f"/api/explore/icon/emoji/{self.GUILD}/60").status_code, 404)
+        fake_get.assert_not_called()
+
+
+def fake_sticker(sticker_id, name, fmt="png", *, available=True):
+    return SimpleNamespace(id=int(sticker_id), name=name, format=getattr(discord.StickerFormatType, fmt), available=available)
+
+
+def sticker_image(fmt="PNG", size=(320, 320), colors=((200, 30, 30), (30, 30, 200))):
+    """假的貼圖原圖：第一格是 colors[0]，動畫格式再多一格 colors[1]。"""
+    frames = [PILImage.new("RGBA", size, color + (255,)) for color in colors]
+    out = io.BytesIO()
+    if fmt == "PNG":
+        frames[0].save(out, format="PNG")
+    else:  # APNG（Pillow 用 PNG 加 save_all 存）或 GIF：兩格動畫
+        frames[0].save(out, format="PNG" if fmt == "APNG" else fmt, save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return out.getvalue()
+
+
+class StickerTests(ExploreBackendTestCase):
+    """貼圖海報：伺服器自己的貼圖貼在牆上。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1},
+        "emoji_frame": {"id": "emoji_frame", "fw": 1, "fh": 1, "wall": True, "emoji": True},
+        "sticker_poster": {"id": "sticker_poster", "fw": 1, "fh": 1, "wall": True, "sticker": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD),
+            emojis=(fake_emoji(60, "banana"),),
+            stickers=(
+                fake_sticker(300, "zebra", "png"),
+                fake_sticker(100, "Apple", "apng"),
+                fake_sticker(200, "dancing", "gif"),
+                fake_sticker(400, "vector_cat", "lottie"),             # 遊戲畫不出來
+                fake_sticker(500, "lost_boost", available=False),      # 加成等級掉了暫時不能用
+            ),
+        )
+        for target, name, value in (
+            (Explore, "_furniture_catalog", dict(self.CATALOG)),
+            (Explore, "_space_map_size", (23, 13)),
+            (Explore, "_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+            (Explore.bot, "get_guild", lambda guild_id: self.guild if int(guild_id) == int(self.GUILD) else None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = Explore.app.test_client()
+
+    def join(self, user_id, *, member=True):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        return sid
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    def get(self, path, user_id=None, guild_ids=()):
+        headers = {}
+        if user_id is not None:
+            token = Explore._issue_explore_auth_token(int(user_id), "tester", set(guild_ids))
+            headers["Authorization"] = f"Bearer {token}"
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            return self.client.get(path, headers=headers)
+
+    def test_only_stickers_the_game_can_draw_are_offered(self):
+        self.assertEqual(
+            Explore.painting_stickers(self.guild),
+            [{"id": "100", "name": "Apple"}, {"id": "200", "name": "dancing"}, {"id": "300", "name": "zebra"}],
+        )
+        self.assertEqual(Explore.painting_stickers(None), [])
+        self.assertEqual(Explore.painting_stickers(SimpleNamespace(stickers=())), [])
+        with patch.object(Explore, "PAINTING_STICKER_LIMIT", 2):
+            self.assertEqual(len(Explore.painting_stickers(self.guild)), 2)
+        self.assertEqual(Explore.find_painting_sticker(self.GUILD, "200"), {"id": "200", "name": "dancing", "format": "gif"})
+        self.assertEqual(Explore.find_painting_sticker(self.GUILD, 100)["format"], "apng")
+        for sticker_id in ("400", "500", "60", "999", "abc", None):
+            with self.subTest(sticker_id=sticker_id):
+                self.assertIsNone(Explore.find_painting_sticker(self.GUILD, sticker_id))
+        self.assertIsNone(Explore.find_painting_sticker("222", "300"))  # 別的伺服器的貼圖不行
+
+    async def test_hanging_a_poster_stores_the_sticker(self):
+        admin = self.join(self.ADMIN)
+        # 名字用伺服器上的，不用客戶端送來的
+        await Explore.on_object_place(admin, {"item_id": "sticker_poster", "x": 3, "y": 1, "sticker_id": "300", "sticker_name": "fake"})
+
+        placed = self.emitted("object_placed")
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(placed[0].args[1]["object"]["sticker"], {"id": "300", "name": "zebra"})
+        self.assertNotIn("emoji", placed[0].args[1]["object"])
+        stored = Explore.get_space_objects(self.GUILD)
+        self.assertEqual([(o["item_id"], o["x"], o["y"], o["sticker"]) for o in stored], [("sticker_poster", 3, 1, {"id": "300", "name": "zebra"})])
+
+    async def test_poster_needs_a_sticker_the_game_can_draw(self):
+        admin = self.join(self.ADMIN)
+        for sticker_id in (None, "", "400", "500", "60", "999", "not-a-number"):
+            payload = {"item_id": "sticker_poster", "x": 3, "y": 1}
+            if sticker_id is not None:
+                payload["sticker_id"] = sticker_id
+            await Explore.on_object_place(admin, payload)
+        self.assertEqual(self.decor_errors(), ["unknown_sticker"] * 7)
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+
+    async def test_paintings_and_posters_do_not_mix(self):
+        admin = self.join(self.ADMIN)
+        await Explore.on_object_place(admin, {"item_id": "emoji_frame", "x": 3, "y": 1, "sticker_id": "300"})
+        await Explore.on_object_place(admin, {"item_id": "sticker_poster", "x": 4, "y": 1, "emoji_id": "60"})
+        self.assertEqual(self.decor_errors(), ["unknown_emoji", "unknown_sticker"])
+        await Explore.on_object_place(admin, {"item_id": "chair", "x": 3, "y": 4, "sticker_id": "300"})
+        self.assertNotIn("sticker", Explore.get_space_objects(self.GUILD)[0])
+
+    async def test_permission_is_checked_before_the_sticker(self):
+        await Explore.on_object_place(self.join("2"), {"item_id": "sticker_poster", "x": 3, "y": 1, "sticker_id": "999"})
+        self.assertEqual(self.decor_errors(), ["forbidden"])
+
+    def test_place_space_object_rejects_a_poster_without_a_sticker(self):
+        for sticker in (None, {}, {"id": "abc"}, {"id": None}):
+            with self.subTest(sticker=sticker):
+                with self.assertRaises(Explore.SpaceObjectError) as caught:
+                    Explore.place_space_object(self.GUILD, self.ADMIN, "sticker_poster", 3, 1, is_admin=True, sticker=sticker)
+                self.assertEqual(caught.exception.code, "unknown_sticker")
+        with self.assertRaises(Explore.SpaceObjectError) as caught:
+            Explore.place_space_object(self.GUILD, self.ADMIN, "sticker_poster", 3, 1, is_admin=True, emoji={"id": "60", "name": "banana"})
+        self.assertEqual(caught.exception.code, "unknown_sticker")
+        long_name = Explore.place_space_object(self.GUILD, self.ADMIN, "sticker_poster", 4, 1, is_admin=True, sticker={"id": "7", "name": "x" * 80})
+        self.assertEqual(long_name["sticker"], {"id": "7", "name": "x" * Explore.STICKER_NAME_MAX})
+
+    def test_poster_keeps_its_sticker_when_moved_and_after_deletion(self):
+        poster = Explore.place_space_object(self.GUILD, self.ADMIN, "sticker_poster", 3, 1, is_admin=True, sticker={"id": "300", "name": "zebra"})
+        _before, after = Explore.move_space_object(self.GUILD, self.ADMIN, poster["id"], 5, 1, is_admin=True)
+        self.assertEqual((after["x"], after["sticker"]), (5, {"id": "300", "name": "zebra"}))
+        self.guild.stickers = tuple(s for s in self.guild.stickers if s.id != 300)
+        # 海報還在（圖載不到時遊戲畫問號），只有圖片網址找不到
+        self.assertEqual(Explore.get_space_objects(self.GUILD)[0]["sticker"], {"id": "300", "name": "zebra"})
+        self.assertEqual(self.client.get(f"/api/explore/icon/sticker/{self.GUILD}/300").status_code, 404)
+
+    def test_broken_sticker_data_is_ignored(self):
+        for data in (None, "", "not json", "[]", '{"sticker_id": "x"}', '{"emoji_id": "5"}', '{"sticker_id": "5"}'):
+            with self.subTest(data=data):
+                self.assertEqual(
+                    Explore._object_art(data, "sticker"),
+                    {"id": "5", "name": ""} if data == '{"sticker_id": "5"}' else None,
+                )
+
+    def test_sticker_list_comes_with_the_emoji_list(self):
+        path = f"/api/explore/space/{self.GUILD}/emojis"
+        self.assertEqual(self.get(path, "2", [self.GUILD]).status_code, 403)
+        body = self.get(path, self.ADMIN, [self.GUILD]).get_json()
+        self.assertEqual([s["name"] for s in body["stickers"]], ["Apple", "dancing", "zebra"])
+        self.assertEqual([e["name"] for e in body["emojis"]], ["banana"])
+
+    def fetch_image(self, path, upstream_body):
+        upstream = fake_icon_response(upstream_body, content_type="image/apng")
+        with patch.object(Explore.requests, "get", return_value=upstream) as fake_get:
+            response = self.client.get(path)
+        return response, fake_get, upstream
+
+    def test_sticker_image_is_shrunk_to_its_first_frame_and_cached(self):
+        path = f"/api/explore/icon/sticker/{self.GUILD}/100"
+        first, fake_get, upstream = self.fetch_image(path, sticker_image("PNG"))
+        self.assertEqual(first.status_code, 200)
+        fake_get.assert_called_once()
+        self.assertEqual(fake_get.call_args.args[0], "https://cdn.discordapp.com/stickers/100.png")
+        self.assertEqual(fake_get.call_args.kwargs["timeout"], Explore.ICON_FETCH_TIMEOUT_SECONDS)
+        self.assertTrue(upstream.raw.closed)
+        self.assertEqual(first.headers["Content-Type"], "image/png")
+        with PILImage.open(io.BytesIO(first.data)) as image:
+            self.assertEqual((image.format, image.size), ("PNG", (Explore.STICKER_IMAGE_SIZE,) * 2))
+
+        # 第二次直接用快取
+        with patch.object(Explore.requests, "get") as fake_get:
+            second = self.client.get(path)
+        fake_get.assert_not_called()
+        self.assertEqual(second.data, first.data)
+
+    def test_animated_stickers_show_their_first_frame(self):
+        for sticker_id, fmt, url in (
+            ("100", "APNG", "https://cdn.discordapp.com/stickers/100.png"),   # APNG 也從 .png 拿
+            ("200", "GIF", "https://media.discordapp.net/stickers/200.gif"),  # GIF 貼圖在另一個網域
+        ):
+            with self.subTest(fmt=fmt):
+                Explore._icon_cache.clear()
+                body = sticker_image(fmt)
+                with PILImage.open(io.BytesIO(body)) as check:
+                    self.assertTrue(check.is_animated)  # 假原圖真的是兩格動畫
+                response, fake_get, _upstream = self.fetch_image(f"/api/explore/icon/sticker/{self.GUILD}/{sticker_id}", body)
+                self.assertEqual(fake_get.call_args.args[0], url)
+                with PILImage.open(io.BytesIO(response.data)) as image:
+                    self.assertFalse(getattr(image, "is_animated", False))
+                    red, green, blue, _alpha = image.convert("RGBA").getpixel((48, 48))
+                    self.assertGreater(red, 150)
+                    self.assertLess(blue, 80)
+
+    def test_small_stickers_are_not_enlarged(self):
+        response, _fake_get, _upstream = self.fetch_image(f"/api/explore/icon/sticker/{self.GUILD}/300", sticker_image("PNG", size=(40, 20)))
+        with PILImage.open(io.BytesIO(response.data)) as image:
+            self.assertEqual(image.size, (40, 20))
+
+    def test_bad_sticker_images_are_refused_and_not_cached(self):
+        path = f"/api/explore/icon/sticker/{self.GUILD}/300"
+        for body in (b"not an image", sticker_image("PNG", size=(2048, 1024))):  # 讀不了；像素太多
+            with self.subTest(size=len(body)):
+                response, _fake_get, _upstream = self.fetch_image(path, body)
+                self.assertEqual(response.status_code, 502)
+        good, fake_get, _upstream = self.fetch_image(path, sticker_image("PNG"))
+        self.assertEqual(good.status_code, 200)
+        fake_get.assert_called_once()
+
+    def test_sticker_image_only_serves_stickers_a_poster_could_use(self):
+        with patch.object(Explore.requests, "get") as fake_get:
+            for path in (
+                f"/api/explore/icon/sticker/{self.GUILD}/400",   # Lottie
+                f"/api/explore/icon/sticker/{self.GUILD}/500",   # 暫時不能用
+                f"/api/explore/icon/sticker/{self.GUILD}/60",    # 那是表情符號
+                f"/api/explore/icon/sticker/{self.GUILD}/999",   # 不是這個伺服器的
+                "/api/explore/icon/sticker/222/300",             # 沒有這個伺服器
+                "/api/explore/icon/sticker/abc/300",
+                f"/api/explore/icon/sticker/{self.GUILD}/abc",
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 404)
+            Explore.toggle_explore_server(int(self.GUILD), False)
+            self.assertEqual(self.client.get(f"/api/explore/icon/sticker/{self.GUILD}/300").status_code, 404)
         fake_get.assert_not_called()
 
 
