@@ -955,6 +955,130 @@ class PaintingTests(ExploreBackendTestCase):
         fake_get.assert_not_called()
 
 
+class MoveTests(ExploreBackendTestCase):
+    """移動已經擺好的物件。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1},
+        "table": {"id": "table", "fw": 2, "fh": 1},
+        "bed": {"id": "bed", "fw": 1, "fh": 2},
+        "sofa": {"id": "sofa", "fw": 2, "fh": 1, "seat": True},
+        "emoji_frame": {"id": "emoji_frame", "fw": 1, "fh": 1, "wall": True, "emoji": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def join(self, user_id):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD)
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD]
+        return sid
+
+    def place(self, item_id, x, y, user_id=None, **extra):
+        user_id = user_id or self.ADMIN
+        return Explore.place_space_object(self.GUILD, user_id, item_id, x, y, is_admin=user_id == self.ADMIN, **extra)
+
+    async def move(self, sid, object_id, x, y):
+        await Explore.on_object_move(sid, {"id": object_id, "x": x, "y": y})
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    def where(self):
+        return {o["id"]: (o["x"], o["y"]) for o in Explore.get_space_objects(self.GUILD)}
+
+    async def test_moving_is_stored_and_told_to_the_room(self):
+        table = self.place("table", 3, 4)
+        await self.move(self.join(self.ADMIN), table["id"], 6, 6)
+
+        self.assertEqual(self.where(), {table["id"]: (6, 6)})
+        moved = self.emitted("object_moved")
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].args[1], {"guild_id": self.GUILD, "object": {**table, "x": 6, "y": 6}})
+        self.assertEqual(moved[0].kwargs["room"], self.GUILD)
+        self.assertNotIn("skip_sid", moved[0].kwargs)
+
+    async def test_members_move_only_their_own(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        mine = self.place("chair", 1, 5, user_id="2")
+        theirs = self.place("chair", 2, 5, user_id="4")
+        member = self.join("2")
+        await self.move(member, mine["id"], 1, 7)
+        await self.move(member, theirs["id"], 2, 7)
+        self.assertEqual(self.decor_errors(), ["not_owner"])
+        await self.move(self.join(self.ADMIN), theirs["id"], 3, 7)  # 管理員可以搬任何人的
+        self.assertEqual(self.where(), {mine["id"]: (1, 7), theirs["id"]: (3, 7)})
+
+    async def test_moving_needs_the_right_to_decorate(self):
+        # 收回自己的東西不用（見 SpaceObjectTests），移動算是佈置
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        mine = self.place("chair", 1, 5, user_id="2")
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=False)
+        await self.move(self.join("2"), mine["id"], 1, 7)
+        visitor = self.add_session(sid="sid-v", user_id="9", room=self.GUILD)
+        await self.move(visitor, mine["id"], 1, 8)
+        self.assertEqual(self.decor_errors(), ["forbidden", "forbidden"])
+        self.assertEqual(self.where(), {mine["id"]: (1, 5)})
+
+    async def test_placement_rules_apply_but_not_against_itself(self):
+        admin = self.join(self.ADMIN)
+        table = self.place("table", 3, 4)      # (3,4) (4,4)
+        bed = self.place("bed", 8, 4)          # (8,4) (8,5)
+        await self.move(admin, table["id"], 4, 4)   # 和自己原本的位置重疊：可以
+        await self.move(admin, table["id"], 7, 5)   # 蓋到床的下半部
+        await self.move(admin, table["id"], 22, 0)  # 右邊超出地圖
+        await self.move(admin, table["id"], 10, 11)  # 蓋到門口
+        await self.move(admin, 9999, 1, 1)
+        self.assertEqual(self.decor_errors(), ["occupied", "out_of_bounds", "reserved", "not_found"])
+        self.assertEqual(self.where(), {table["id"]: (4, 4), bed["id"]: (8, 4)})
+
+    async def test_objects_of_other_spaces_cannot_be_moved(self):
+        chair = self.place("chair", 1, 1)
+        other = self.add_session(sid="sid-other", user_id=self.ADMIN, room="222")
+        await self.move(other, chair["id"], 2, 2)
+        self.assertEqual(self.decor_errors(), ["not_found"])
+        self.assertEqual(self.where(), {chair["id"]: (1, 1)})
+
+    async def test_moving_a_seat_stands_up_whoever_sat_on_it(self):
+        sofa = self.place("sofa", 3, 4)
+        admin = self.join(self.ADMIN)
+        Explore.space_players.setdefault(self.GUILD, {})["2"] = {"user_id": "2", "x": 4, "y": 4, "direction": 2, "seat": {"x": 4, "y": 4}}
+        Explore.space_players[self.GUILD]["3"] = {"user_id": "3", "x": 9, "y": 9, "direction": 4, "seat": None}
+
+        await self.move(admin, sofa["id"], 3, 4)  # 原地：沒有人要起來
+        self.assertEqual(self.emitted("user_stood"), [])
+        await self.move(admin, sofa["id"], 3, 7)
+        stood = self.emitted("user_stood")
+        self.assertEqual([call.args[1] for call in stood], [{"guild_id": self.GUILD, "user_id": "2", "x": 4, "y": 4, "direction": 2}])
+        self.assertIsNone(Explore.space_players[self.GUILD]["2"]["seat"])
+
+    async def test_a_moved_painting_keeps_its_emoji(self):
+        painting = self.place("emoji_frame", 3, 1, emoji={"id": "60", "name": "banana"})
+        await self.move(self.join(self.ADMIN), painting["id"], 5, 1)
+        self.assertEqual(self.emitted("object_moved")[0].args[1]["object"]["emoji"], {"id": "60", "name": "banana"})
+        self.assertEqual(Explore.get_space_objects(self.GUILD)[0]["emoji"], {"id": "60", "name": "banana"})
+
+    async def test_bad_payloads_are_ignored(self):
+        chair = self.place("chair", 1, 1)
+        admin = self.join(self.ADMIN)
+        for payload in (None, {}, {"id": chair["id"], "x": "a", "y": 1}, {"id": "x", "x": 1, "y": 1}, {"id": chair["id"], "x": 2}):
+            await Explore.on_object_move(admin, payload)
+        world = self.add_session(sid="sid-w", user_id=self.ADMIN, room="world")
+        await self.move(world, chair["id"], 2, 2)
+        self.assertEqual(self.emitted("object_moved"), [])
+        self.assertEqual(self.where(), {chair["id"]: (1, 1)})
+
+
 class EntryPageTests(ExploreBackendTestCase):
     INDEX = b'<!DOCTYPE html>\n<html>\n<head>\n<link rel="stylesheet" href="css/game.css">\n</head>\n<body></body>\n</html>\n'
 

@@ -1891,6 +1891,35 @@ def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_ad
     return _object_payload(object_id, item["id"], x, y, 0, user_id, data)
 
 
+def move_space_object(guild_id, user_id, object_id: int, x: int, y: int, *, is_admin: bool) -> tuple[dict, dict]:
+    """
+    把物件移到 (x, y)，回傳 (移動前, 移動後)。規則和擺放一樣，只是不算自己原本佔的格子；
+    管理員可以移動任何物件，其他人只能移動自己放的。權限（能不能佈置）由呼叫端判斷。
+    """
+    catalog = _get_furniture_catalog()
+    width, height = _get_space_map_size()
+    with _space_objects_lock:
+        existing = get_space_objects(guild_id)
+        current = next((o for o in existing if o["id"] == int(object_id)), None)
+        if current is None:
+            raise SpaceObjectError("not_found")
+        if not is_admin and current["placed_by"] != str(user_id):
+            raise SpaceObjectError("not_owner")
+        item = catalog[current["item_id"]]
+        cells = _object_cells(item, x, y)
+        if any(not (0 <= cx < width and 0 <= cy < height) for cx, cy in cells):
+            raise SpaceObjectError("out_of_bounds")
+        if cells & SPACE_RESERVED_CELLS:
+            raise SpaceObjectError("reserved")
+        for other in existing:
+            if other["id"] != current["id"] and cells & _object_cells(catalog[other["item_id"]], other["x"], other["y"]):
+                raise SpaceObjectError("occupied")
+        with db.get_connection() as conn:
+            conn.execute("UPDATE explore_space_objects SET x = ?, y = ? WHERE id = ?", (int(x), int(y), current["id"]))
+            conn.commit()
+    return current, {**current, "x": int(x), "y": int(y)}
+
+
 def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) -> dict:
     """管理員可以移除任何物件，其他人只能移除自己放的。回傳被移除的物件。"""
     with _space_objects_lock:
@@ -3869,6 +3898,36 @@ async def on_object_place(sid, data=None):
     await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
 
 
+@sio.on("object_move")
+async def on_object_move(sid, data=None):
+    """移動已經擺好的物件：要能佈置，而且是管理員或自己放的。坐在上面的人會站起來。"""
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, server = ctx
+    payload = data if isinstance(data, dict) else {}
+    try:
+        object_id, ix, iy = int(payload.get("id")), int(payload.get("x")), int(payload.get("y"))
+    except (TypeError, ValueError):
+        return
+
+    can_decorate, is_admin = _space_decor_access(guild_id, sess["user_id"], set(sess.get("guild_ids") or []), server)
+    if not can_decorate:
+        await _emit_decor_error(sid, guild_id, "forbidden")
+        return
+    try:
+        before, after = await asyncio.to_thread(
+            move_space_object, guild_id, sess["user_id"], object_id, ix, iy, is_admin=is_admin
+        )
+    except SpaceObjectError as exc:
+        await _emit_decor_error(sid, guild_id, exc.code)
+        return
+    _mark_space_active(guild_id, sess["user_id"])
+    await sio.emit("object_moved", {"guild_id": guild_id, "object": after}, room=guild_id)
+    if (before["x"], before["y"]) != (after["x"], after["y"]):
+        await _release_seats(guild_id, before)
+
+
 @sio.on("object_remove")
 async def on_object_remove(sid, data=None):
     ctx = await _decor_context(sid)
@@ -3894,7 +3953,7 @@ async def on_object_remove(sid, data=None):
 
 
 async def _release_seats(guild_id: str, obj: dict) -> None:
-    """家具被收走時，坐在上面的人改成站在原地。"""
+    """家具被收走或搬走時，坐在上面（obj 原本的位置）的人改成站在原地。"""
     item = _get_furniture_catalog().get(obj["item_id"])
     cells = _seat_cells(item, obj["x"], obj["y"]) if item else set()
     if not cells:
