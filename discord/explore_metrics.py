@@ -305,6 +305,15 @@ def record_launch(buffer: MetricsBuffer, platform, from_discord: bool) -> None:
     buffer.incr("launch", normalize_platform(platform), "discord" if from_discord else "other")
 
 
+STREET_ACTIONS = ("directory", "random", "random_empty", "visit_other")
+
+
+def record_street(buffer: MetricsBuffer, action: str) -> None:
+    """大廳的公開空間目錄：打開幾次、隨機拜訪幾次（沒有可去的空間另外算），以及進到別人空間的次數。"""
+    if action in STREET_ACTIONS:
+        buffer.incr("street", action, "all")
+
+
 def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str, str, int]]:
     since = (datetime.now(_DAY_TZ) - timedelta(days=max(1, int(days)) - 1)).strftime("%Y-%m-%d")
     with closing(sqlite3.connect(db_path, timeout=10)) as conn:

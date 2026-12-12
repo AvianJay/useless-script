@@ -35,6 +35,7 @@ node driver.mjs scenarios/move.mjs
 node driver.mjs scenarios/stickers.mjs
 node driver.mjs scenarios/voice.mjs
 node driver.mjs scenarios/mascot.mjs
+node driver.mjs scenarios/street.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -59,6 +60,7 @@ node driver.mjs scenarios/mascot.mjs
 | `stickers` | 貼圖海報（兩個玩家）：佈置面板點海報先打開貼圖選擇，只列出遊戲畫得出來的貼圖（沒有 Lottie、沒有暫時不能用的）、依名字排序，圖是後端縮成 96 像素的版本；掛畫的表情符號選擇用同一次請求的結果，不再發第二次；選好後面板縮圖與說明換成那張貼圖；點地板在送出前就被拒絕；貼上牆後存了貼圖（沒有表情符號）、畫在角色下面一層，動畫貼圖畫第一格、比表情符號掛畫大，另一位玩家收到的物件帶著貼圖；Lottie、暫時不能用、表情符號的 id 與不存在的貼圖被伺服器拒絕，圖片網址也不代理；點海報時提示列顯示名字；重開後 GIF 貼圖畫第一格，在 Discord 刪掉的貼圖海報還在、畫問號、名字還記得，選擇清單少一張；用移動工具沿著牆移動，貼圖還在；用收回工具拿下來（貼圖原檔由假的 CDN 產生 320×320 的單色檔，經過真的縮圖；需要有貼圖海報的前端版本） |
 | `voice` | 語音看板（兩個玩家）：還沒擺看板時誰都收不到語音資料；管理員擺上看板後，每個人只收到自己看得到的頻道（「Staff」只有管理伺服器的人看得到，另一位玩家收不到），bot 不列出；看板的燈亮起；卡片列出每個人，現在也在房間裡的標「在這裡」，只用 Discord 的人顯示靜音；自己加入、別人離開語音時（真的 `on_voice_state_update` 監聽，不靠計時）馬上更新，兩邊都看到；管理員在卡片裡關掉後只送「已關閉」、不再送名字，關著時有人進語音也不送，再打開恢復；重開後一進空間就拿到看板內容；收掉看板後語音變化與補漏計時都不再送（語音頻道是假的；需要有語音看板的前端版本） |
 | `mascot` | 吉祥物（兩個玩家）：先放一隻寂寞的柴犬（摸過 3 次、最後一次 4 天前），空間差 1 分鐘到 Lv.2；擺好後畫出名字與等級、用 Nature.png 的柴犬；60 個走動目標都是房間裡的地板，不會在家具上、不會在門口那一排；寂寞時跑到玩家前面打招呼並顯示提示；點牠打開卡片、角色不會走過去、卡片開著不能走；卡片顯示名字、等級、心情、次數與 20 小時的規則；摸一下算進次數、冒出愛心、心情變好，伺服器記的是自己的名字；連點兩下只送一次、今天第二次摸不算；另一位玩家摸了之後，卡片的今天名單列出這位玩家、不含自己；一般成員改設定被拒絕；管理員改名（禁字過濾）並換成黑貓，名字欄位換成存下來的名字，另一位玩家也收到；共同成長跨過 1 小時後牠升到 Lv.2、變大一點；Esc 關卡片，站在旁邊按確定鍵打開；藏起來後管理員看到半透明、按鈕停用，另一位玩家摸不到；以一般成員重開看不到牠，而且算出的 60 個走動目標和第一次一樣（需要有吉祥物的前端版本） |
+| `street` | 街（大廳的公開空間目錄與隨機拜訪的門）：走到導覽員面前按確定鍵打開目錄，只列出任何人都進得去的空間（私人空間不列），有名稱與吉祥物，打開時不能走、Esc 關閉；家改成公開、另一位玩家在裡面時，家排第一、標「你的伺服器」與在裡面的人數；按「前往」以訪客身分進到公開空間（不能佈置），匿名計數記一次跨伺服器拜訪；在那個空間裡打開目錄，自己所在的標「你在這裡」，隨機拜訪找不到別處可去（不挑現在所在的、也不挑自己是成員的）；回大廳走到門前按確定鍵，被帶到公開空間；公開空間改成私人後，門顯示沒有地方可去、留在大廳（需要有街的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
@@ -67,7 +69,7 @@ node driver.mjs scenarios/mascot.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move`、`stickers`、`voice` 與 `mascot` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot` 與 `street` 會把截圖存到這裡
 - `SMOKE_KEEP=1`：通過時也保留暫存資料夾（資料庫與 `backend.log`）；預設只有失敗時保留。headless Chrome 的設定檔每次跑完都會刪掉
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
@@ -91,10 +93,11 @@ node driver.mjs scenarios/mascot.mjs
   `/__test/place-object/<item>/<x>/<y>?sticker=<id>` 替另一位成員貼海報。
   家有兩個假的語音頻道：「Lounge」所有成員看得到，「Staff」只有管理伺服器的人看得到。`/__test/voice/join/<頻道>/<user id>/<名字>`（`?mute=1`、`?deaf=1`、`?bot=1`）與
   `/__test/voice/leave/<user id>` 讓人進出語音，並呼叫真的 `on_voice_state_update`；`/__test/voice/tick` 推進一輪 30 秒的補漏計時。
+  `/__test/server-config/<guild id>` 改假伺服器的 Explore 設定（`enabled`、`is_public`、`require_join`）。
   `/__test/mascot` 設定家的吉祥物（種類、名字、藏起來、次數、最後被摸是幾小時前），`/__test/peer/mascot-pet` 與 `/__test/peer/mascot-settings` 讓另一位玩家摸牠或試著改設定。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice` 與 `mascot` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot` 與 `street` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
@@ -118,4 +121,5 @@ node driver.mjs scenarios/mascot.mjs
 - 語音看板用的是真的 Discord 語音狀態與頻道權限：`voice` 的頻道、成員與權限都是假的，真的 `channel.members`、`permissions_for` 與 Discord 送語音事件的頻率沒有跑到
 - 海報真的從 Discord CDN 抓貼圖（`.png`／`media.discordapp.net` 的 `.gif` 網址、真的 APNG 第一格是不是空白、CDN 的錯誤）；`stickers` 的原檔是 Pillow 產生的單色檔
 - 吉祥物在兩個「真實」遊戲畫面裡走到同一格：`mascot` 只比對同一個畫面重開前後算出的目標；不同裝置的時鐘差幾秒時，牠會晚幾秒走
+- 公開空間目錄在很多伺服器時的樣子與速度：假的 bot 只有三個伺服器，目錄最多兩列；排序規則只有單元測試
 - 共同成長的真實計時迴圈（每分鐘一次、閒置 30 分鐘後不算）跑一段時間的結果；閒置規則只有單元測試
