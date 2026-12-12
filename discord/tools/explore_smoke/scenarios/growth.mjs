@@ -3,9 +3,11 @@
 // be picked, and the server refuses them even when the client is bypassed -> a second player
 // ("peer", a Socket.IO client in the mock backend) joins and one timer minute counts both players,
 // crossing the first threshold: both players are told and the item can be placed -> after enough
-// time everything is unlocked and the top tier is placed -> relaunching shows the stored total.
+// time everything is unlocked and the top tier is placed -> relaunching shows the stored total ->
+// a member who cannot decorate gets a read-only growth card in the same dock spot, updated live.
 // The timer is driven by /__test/growth/tick instead of the real once-a-minute loop.
-//   SMOKE_SHOTS=<folder>   also save screenshots of the panel with locks and of unlocked furniture
+//   SMOKE_SHOTS=<folder>   also save screenshots of the panel with locks, of unlocked furniture
+//                          and of the growth card
 import path from "node:path";
 import {
   startBackend, stopBackend, state, post, until, gameUrl, check,
@@ -27,6 +29,15 @@ const PROGRESS = `({
   text: document.getElementById('ed-growth-text').textContent,
   next: document.getElementById('ed-growth-next').textContent,
   bar: document.getElementById('ed-growth-bar').style.width,
+})`;
+const SHOWN = (id) => `(() => { const el = document.getElementById('${id}'); return !!el && getComputedStyle(el).display !== 'none'; })()`;
+const VIEWER = `({
+  open: ${SNAP}.growthOpen,
+  text: document.getElementById('eg-growth-text').textContent,
+  next: document.getElementById('eg-growth-next').textContent,
+  bar: document.getElementById('eg-growth-bar').style.width,
+  items: [...document.querySelectorAll('#eg-grid [data-item]')].map((el) => el.dataset.item),
+  locked: [...document.querySelectorAll('#eg-grid [data-locked]')].map((el) => el.dataset.item),
 })`;
 const objectsIn = async () => (await state()).objects[HOME].map((o) => o.item_id);
 const peerEvents = async () => (await fetch(`${ORIGIN}/__test/peer/events`)).json();
@@ -119,6 +130,39 @@ export default async (page) => {
     await launch();
     out.relaunch = await page.evaluate(`${SNAP}.growth`);
     check(out.relaunch && out.relaunch.minutes === ALL_UNLOCKED + 1, "the total survives a relaunch");
+
+    // 7) A member who cannot decorate (member decorating is off by default) sees the progress too:
+    //    a read-only growth card where the decorate button would be, updated live by the timer.
+    await post("/__test/set-admin/0");
+    await post("/__test/growth/119");
+    await launch();
+    await page.waitFor(`${SNAP}.decor && !${SNAP}.decor.can_decorate && ${SNAP}.growth.minutes === 119`, 5000, "member view loaded");
+    await page.waitFor(SHOWN("explore-growth-shell"), 5000, "growth button shown to a member who cannot decorate");
+    check(!(await page.evaluate(SHOWN("explore-decor-shell"))), "no decorate button for them");
+    out.viewerDock = await page.evaluate("document.getElementById('explore-growth-shell').style.bottom");
+    check(out.viewerDock.startsWith("calc("), "the growth button takes a dock slot");
+    await page.evaluate(click("#eg-launcher"));
+    out.viewer = await page.evaluate(VIEWER);
+    check(out.viewer.open && out.viewer.text.includes("1.9"), "the card shows the hours spent");
+    check(out.viewer.next.includes("禮物堆") && out.viewer.next.includes("0.1"), "the card shows the next unlock and the time left");
+    check(out.viewer.items.length === 10 && out.viewer.items[0] === "fruit_basket", "every unlockable item is listed by threshold");
+    check(out.viewer.locked.length === 9 && !out.viewer.locked.includes("fruit_basket"), "unlocked and locked items are told apart");
+    await page.evaluate(click('#eg-grid [data-item="gift_pile"]'));
+    out.viewerTap = await page.evaluate(`({ tool: ${SNAP}.tool, panelOpen: ${SNAP}.panelOpen, hint: ${HINT} })`);
+    check(out.viewerTap.tool === null && !out.viewerTap.panelOpen && out.viewerTap.hint.includes("2 小時"), "tapping an item only explains it");
+    await post("/__test/peer/start/9/9");
+    await until(async () => (await peerEvents()).some(([name]) => name === "room_state"), 10000, "peer joined again");
+    out.viewerTick = await post("/__test/growth/tick");
+    check(out.viewerTick.growth === 121, "both players still count");
+    await page.waitFor(`${SNAP}.growth.minutes === 121`, 5000, "the member got the new total");
+    out.viewerAfter = await page.evaluate(VIEWER);
+    out.viewerHint = await page.evaluate(HINT);
+    check(out.viewerAfter.open && out.viewerAfter.locked.length === 8 && out.viewerAfter.next.includes("沙漏"), "the open card updates live");
+    check(out.viewerHint.includes("禮物堆"), "the member is told what was unlocked");
+    if (process.env.SMOKE_SHOTS) {
+      await page.sleep(500);
+      await page.screenshot(path.join(process.env.SMOKE_SHOTS, "growth-viewer.png"));
+    }
     return out;
   } finally {
     await post("/__test/peer/stop").catch(() => null);
