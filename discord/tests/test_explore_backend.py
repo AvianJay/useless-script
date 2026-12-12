@@ -56,6 +56,40 @@ class FakeEconomy:
         self.transactions.append(args)
 
 
+def fake_bridge_channel(guild_id, rights=None, channel_id=555, **extra):
+    """橋接頻道的替身。rights 是 {user_id: (看得到, 能發言, 能看歷史)}；不在裡面的人不是伺服器成員。"""
+    rights = {str(uid): value for uid, value in (rights or {}).items()}
+    members = {int(uid): SimpleNamespace(id=int(uid)) for uid in rights}
+    guild = SimpleNamespace(id=int(guild_id), get_member=lambda uid: members.get(int(uid)))
+
+    def permissions_for(member):
+        view, send, history = rights[str(member.id)]
+        return SimpleNamespace(view_channel=view, send_messages=send, read_message_history=history)
+
+    return SimpleNamespace(id=channel_id, guild=guild, permissions_for=permissions_for, **extra)
+
+
+class _FakeRaw:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.closed = False
+
+    def read(self, amt=None, decode_content=None):
+        return self.data if amt is None else self.data[:amt]
+
+    def close(self):
+        self.closed = True
+
+
+def fake_icon_response(body: bytes, status: int = 200, content_type: str = "image/png"):
+    """真的 requests.Response（關閉行為和 requests 一樣），內文來自假的 raw。"""
+    response = Explore.requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = content_type
+    response.raw = _FakeRaw(body)
+    return response
+
+
 class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # database.py leaves SQLite handles to the garbage collector, which keeps the file
@@ -77,6 +111,10 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             Explore._icon_cache,
         ):
             store.clear()
+        # 登入流量上限是整個程序共用的；每個測試從滿額開始
+        login_bucket = getattr(Explore, "_login_bucket", None)
+        if login_bucket is not None:
+            login_bucket.reset()
 
         self.economy = FakeEconomy()
         self.metrics = explore_metrics.MetricsBuffer(lambda: database.db.db_path, "testbuild", flush_interval=3600)
@@ -88,6 +126,7 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             (Explore.sio, "emit", self.emit),
             (Explore.sio, "enter_room", AsyncMock()),
             (Explore.sio, "leave_room", AsyncMock()),
+            (Explore.sio, "disconnect", AsyncMock()),
             # 共同成長的計時迴圈要在真的伺服器裡才跑；測試直接呼叫 _growth_tick
             (Explore, "_ensure_growth_task", lambda: None),
         ):
@@ -95,13 +134,15 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def add_session(self, sid="sid-1", user_id="42", room=None):
+    def add_session(self, sid="sid-1", user_id="42", room=None, token="tok"):
+        # 連線的登入 token 要有效：token 過期或不存在時，所有事件都當作未登入
+        Explore.auth_tokens.setdefault(token, {"user_id": int(user_id), "guild_ids": set(), "expires_at": time.time() + 3600})
         Explore.socket_sessions[sid] = {
             "user_id": user_id,
             "username": "tester",
             "guild_id": room,
             "music_guild_id": None,
-            "auth_token": "tok",
+            "auth_token": token,
             "guild_ids": [],
             "platform": "desktop",
             "connected_at": 1.0,
@@ -196,10 +237,10 @@ class JoinTests(ExploreBackendTestCase):
 
         def fake_refresh(_sid):
             seen["thread"] = threading.get_ident()
-            return {"111"}
+            return {"111"}, True
 
         with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+                patch.object(Explore, "_refresh_socket_membership", fake_refresh):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2, "x": 5, "y": 6})
 
         self.assertIn("thread", seen)
@@ -214,10 +255,10 @@ class JoinTests(ExploreBackendTestCase):
 
         def fake_refresh(_sid):
             Explore.socket_sessions.pop(sid, None)
-            return {"111"}
+            return {"111"}, True
 
         with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", fake_refresh):
+                patch.object(Explore, "_refresh_socket_membership", fake_refresh):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
 
         self.assertEqual(Explore.space_players, {})
@@ -227,7 +268,7 @@ class JoinTests(ExploreBackendTestCase):
         sid = self.add_session(room=None)
         server = dict(self.SERVER, is_public=False)
         with patch.object(Explore, "get_explore_server", return_value=server), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value=set()):
+                patch.object(Explore, "_refresh_socket_membership", return_value=(set(), True)):
             await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
 
         self.assertIsNone(Explore.socket_sessions[sid]["guild_id"])
@@ -316,10 +357,7 @@ class HttpRouteTests(ExploreBackendTestCase):
 
     async def test_guild_icon_uses_timeout_and_caches(self):
         guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="abc", url="https://cdn.example/icon.png"))
-        upstream = MagicMock()
-        upstream.status_code = 200
-        upstream.headers = {"Content-Type": "image/png"}
-        upstream.raw.read.return_value = b"PNGDATA"
+        upstream = fake_icon_response(b"PNGDATA")
         with patch.object(Explore.bot, "get_guild", return_value=guild), \
                 patch.object(Explore.requests, "get", return_value=upstream) as fake_get:
             first = self.client.get("/api/explore/icon/guild/111")
@@ -333,14 +371,27 @@ class HttpRouteTests(ExploreBackendTestCase):
 
     async def test_guild_icon_rejects_oversized_body(self):
         guild = SimpleNamespace(id=111, icon=SimpleNamespace(key="big", url="https://cdn.example/icon.png"))
-        upstream = MagicMock()
-        upstream.status_code = 200
-        upstream.headers = {"Content-Type": "image/png"}
-        upstream.raw.read.return_value = b"x" * (Explore.ICON_MAX_BYTES + 1)
+        upstream = fake_icon_response(b"x" * (Explore.ICON_MAX_BYTES + 1))
         with patch.object(Explore.bot, "get_guild", return_value=guild), \
                 patch.object(Explore.requests, "get", return_value=upstream):
             response = self.client.get("/api/explore/icon/guild/111")
         self.assertEqual(response.status_code, 502)
+
+    async def test_guild_icon_closes_the_upstream_response(self):
+        # stream=True 的回應要關掉，連線才會釋放：成功、上游錯誤、過大三條路都一樣
+        cases = (
+            ("ok", fake_icon_response(b"PNGDATA"), 200),
+            ("upstream-error", fake_icon_response(b"", status=500), 502),
+            ("too-big", fake_icon_response(b"x" * (Explore.ICON_MAX_BYTES + 1)), 502),
+        )
+        for key, upstream, expected in cases:
+            with self.subTest(key):
+                guild = SimpleNamespace(id=111, icon=SimpleNamespace(key=key, url="https://cdn.example/icon.png"))
+                with patch.object(Explore.bot, "get_guild", return_value=guild), \
+                        patch.object(Explore.requests, "get", return_value=upstream):
+                    response = self.client.get("/api/explore/icon/guild/111")
+                self.assertEqual(response.status_code, expected)
+                self.assertTrue(upstream.raw.closed)
 
 
 class LoginSessionTests(ExploreBackendTestCase):
@@ -1045,7 +1096,7 @@ class SeatTests(ExploreBackendTestCase):
         await self.take(sid, 3, 4)
         server = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
         with patch.object(Explore, "get_explore_server", return_value=server), \
-                patch.object(Explore, "_refresh_socket_session_guild_ids", return_value={self.GUILD}):
+                patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)):
             await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2, "x": 3, "y": 4})
         self.assertIsNone(self.seat_of("2"))
         snapshot = self.emitted("room_state")[0].args[1]["players"]
@@ -1128,8 +1179,12 @@ class NoteTests(ExploreBackendTestCase):
         admin = Explore._build_space_board_payload(self.GUILD, self.ADMIN, set())
         self.assertEqual((visitor["can_post"], visitor["can_manage"]), (False, False))
         self.assertEqual((admin["can_post"], admin["can_manage"], admin["bridged"]), (True, True, False))
-        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
-            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
+        channel = fake_bridge_channel(self.GUILD, {"2": (True, True, True)})
+        with patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555), \
+                patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=channel))):
+            # 只有能在橋接頻道發言的人，留言才會貼過去；訪客不是成員
+            self.assertTrue(Explore._build_space_board_payload(self.GUILD, "2", {self.GUILD})["bridged"])
+            self.assertFalse(Explore._build_space_board_payload(self.GUILD, "3", set())["bridged"])
 
     async def test_cooldown_and_per_user_limit(self):
         self.board()
@@ -1186,7 +1241,8 @@ class NoteTests(ExploreBackendTestCase):
     async def test_bridge_gets_a_copy_that_is_deleted_with_the_note(self):
         self.board()
         partial = SimpleNamespace(delete=AsyncMock())
-        channel = SimpleNamespace(
+        channel = fake_bridge_channel(
+            self.GUILD, {"2": (True, True, True)},
             send=AsyncMock(return_value=SimpleNamespace(id=999)),
             get_partial_message=MagicMock(return_value=partial),
         )
@@ -1208,13 +1264,14 @@ class NoteTests(ExploreBackendTestCase):
 
     async def test_copy_is_deleted_if_the_note_went_away_while_posting(self):
         partial = SimpleNamespace(delete=AsyncMock())
-        channel = SimpleNamespace(
+        channel = fake_bridge_channel(
+            self.GUILD, {"2": (True, True, True)},
             send=AsyncMock(return_value=SimpleNamespace(id=999)),
             get_partial_message=MagicMock(return_value=partial),
         )
         with patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=channel))), \
                 patch.object(Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555):
-            await Explore._forward_note_to_discord(self.GUILD, {"id": 12345, "name": "a", "text": "gone"})
+            await Explore._forward_note_to_discord(self.GUILD, {"id": 12345, "user_id": "2", "name": "a", "text": "gone"})
         partial.delete.assert_awaited_once()
 
     async def test_space_endpoint_returns_latest_notes_and_rights(self):
@@ -1458,3 +1515,409 @@ class FlaskThreadTests(unittest.IsolatedAsyncioTestCase):
         status, body = await asgi_get(Explore.asgi_app, "/api/explore/space/world")
         self.assertEqual(status, 401)
         self.assertIn(b"Unauthorized", body)
+
+
+class ChatLockTests(ExploreBackendTestCase):
+    """P1：聊天限流的同步鎖裡不能 await，不然同一個 event loop 上的下一個事件會卡死整個 bot。"""
+
+    async def test_rate_limit_notice_is_sent_without_holding_the_lock(self):
+        sid = self.add_session(room="111")
+        held = []
+
+        async def emit(event, *args, **kwargs):
+            if event == "chat_error":
+                acquired = Explore._chat_lock.acquire(blocking=False)
+                if acquired:
+                    Explore._chat_lock.release()
+                held.append(not acquired)
+
+        with patch.object(Explore.sio, "emit", emit), patch.object(Explore, "_forward_chat_to_discord", AsyncMock()):
+            await Explore.on_chat_send(sid, {"text": "one"})
+            await Explore.on_chat_send(sid, {"text": "two"})  # 限流
+        self.assertEqual(held, [False])
+
+    async def test_a_slow_notice_does_not_block_other_chat(self):
+        first, second = self.add_session("sid-a", "1", room="111"), self.add_session("sid-b", "2", room="111")
+        Explore._chat_last_sent["1"] = time.time()  # 讓第一個人被限流
+        release = asyncio.Event()
+
+        async def emit(event, *args, **kwargs):
+            if event == "chat_error":
+                await release.wait()  # 提示還在傳送
+
+        with patch.object(Explore.sio, "emit", emit), patch.object(Explore, "_forward_chat_to_discord", AsyncMock()):
+            slow = asyncio.create_task(Explore.on_chat_send(first, {"text": "too fast"}))
+            try:
+                await asyncio.sleep(0)
+                # 提示還在傳送時，鎖必須是空的。修正前鎖被佔住：在 event loop 上直接拿會把整個 loop 卡死，
+                # 所以這裡在另一條執行緒用逾時去拿，修正前會在這裡失敗而不是卡住。
+                acquired = await asyncio.to_thread(Explore._chat_lock.acquire, True, 1)
+                if acquired:
+                    Explore._chat_lock.release()
+                self.assertTrue(acquired, "the chat lock is held while the rate-limit notice is being sent")
+                await asyncio.wait_for(Explore.on_chat_send(second, {"text": "hi"}), 2)
+                self.assertIn("2", Explore._chat_last_sent)
+            finally:
+                release.set()
+                await slow
+
+    def test_no_await_while_holding_a_sync_lock(self):
+        # 整個 Explore.py 都不能在 `with <同步鎖>:` 裡 await
+        import ast
+        source = Path(Explore.__file__).read_text(encoding="utf-8-sig")
+        problems = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.With) and any("lock" in ast.unparse(item.context_expr).lower() for item in node.items):
+                for inner in ast.walk(node):
+                    if isinstance(inner, (ast.Await, ast.AsyncWith, ast.AsyncFor)):
+                        problems.append(f"{node.lineno}: {ast.unparse(inner)[:60]}")
+        self.assertEqual(problems, [])
+
+
+class SocketRevocationTests(ExploreBackendTestCase):
+    """P1：權限不能只在 join 時檢查。設定改了、離開伺服器、token 到期，已經在空間裡的連線都要被請出去。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore.set_server_config(int(self.GUILD), "explore_config", {"enabled": True, "is_public": True})
+
+    def enter(self, sid, user_id, member):
+        self.add_session(sid, user_id, room=self.GUILD, token=f"tok-{user_id}")
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        if member:
+            Explore.auth_tokens[f"tok-{user_id}"]["guild_ids"] = {self.GUILD}
+        Explore.space_players.setdefault(self.GUILD, {})[user_id] = {"user_id": user_id, "x": 1, "y": 1}
+        return sid
+
+    def errors_to(self, sid):
+        return [call.args[1] for call in self.emitted("error") if call.kwargs.get("to") == sid]
+
+    async def settle(self):
+        while Explore._access_check_tasks:
+            await asyncio.gather(*list(Explore._access_check_tasks))
+
+    async def test_expired_token_stops_working_after_connect(self):
+        sid = self.enter("sid-v", "7", member=True)
+        Explore.auth_tokens["tok-7"]["expires_at"] = time.time() - 1
+        with patch.object(Explore, "_forward_chat_to_discord", AsyncMock()) as forward:
+            await Explore.on_chat_send(sid, {"text": "still here?"})
+        self.assertEqual(self.emitted("chat_message"), [])
+        forward.assert_not_awaited()
+        self.assertEqual(self.errors_to(sid), [{"message": "Unauthorized"}])
+
+    async def test_making_the_space_private_removes_visitors_but_not_members(self):
+        visitor = self.enter("sid-v", "7", member=False)
+        member = self.enter("sid-m", "8", member=True)
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+
+        self.assertIsNone(Explore.socket_sessions[visitor]["guild_id"])
+        self.assertEqual(self.errors_to(visitor), [{"message": "Forbidden", "guild_id": self.GUILD}])
+        Explore.sio.leave_room.assert_any_await(visitor, self.GUILD)
+        self.assertNotIn("7", Explore.space_players[self.GUILD])
+        self.assertEqual(Explore.socket_sessions[member]["guild_id"], self.GUILD)
+        self.assertEqual(self.errors_to(member), [])
+        left = [call.args[1] for call in self.emitted("user_left")]
+        self.assertEqual(left, [{"guild_id": self.GUILD, "user_id": "7"}])
+
+    async def test_disabling_the_space_removes_everyone(self):
+        member = self.enter("sid-m", "8", member=True)
+        Explore.toggle_explore_server(int(self.GUILD), False)
+        await self.settle()
+        self.assertIsNone(Explore.socket_sessions[member]["guild_id"])
+        self.assertEqual(self.errors_to(member)[0]["message"], "Server not enabled")
+
+    async def test_leaving_the_server_removes_access_to_a_private_space(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        member = self.enter("sid-m", "8", member=True)
+        other = self.enter("sid-o", "9", member=True)
+        await Explore._on_member_left(int(self.GUILD), 8)
+
+        self.assertIsNone(Explore.socket_sessions[member]["guild_id"])
+        self.assertEqual(self.errors_to(member)[0]["message"], "Forbidden")
+        self.assertEqual(Explore.socket_sessions[other]["guild_id"], self.GUILD)
+        # 登入資料也一起更新，之後的 join 與 HTTP API 不會再用舊清單放行
+        self.assertNotIn(self.GUILD, Explore.auth_tokens["tok-8"]["guild_ids"])
+        self.assertIn(self.GUILD, Explore.auth_tokens["tok-9"]["guild_ids"])
+
+    async def test_the_minute_loop_disconnects_expired_sessions(self):
+        sid = self.enter("sid-v", "7", member=True)
+        lobby = self.add_session("sid-l", "6", room=None, token="tok-6")
+        Explore.auth_tokens["tok-7"]["expires_at"] = time.time() - 1
+        Explore.auth_tokens["tok-6"]["expires_at"] = time.time() - 1
+        ticks = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        with patch.object(Explore.sio, "sleep", ticks), patch.object(Explore, "_growth_tick", AsyncMock()):
+            with self.assertRaises(asyncio.CancelledError):
+                await Explore._growth_loop()
+        disconnected = {call.args[0] for call in Explore.sio.disconnect.await_args_list}
+        self.assertEqual(disconnected, {sid, lobby})
+
+    async def test_a_stale_membership_list_does_not_open_a_private_space(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        stale = (({self.GUILD}), False)  # Discord 查詢失敗，只剩登入時的舊清單
+        for lookup, joined in (((None, None), False), ((False, None), False), ((True, object()), True)):
+            with self.subTest(lookup=lookup[0]):
+                self.emit.reset_mock()
+                Explore.space_players.clear()
+                sid = self.add_session("sid-j", "5", room=None, token="tok-5")
+                with patch.object(Explore, "_refresh_socket_membership", return_value=stale), \
+                        patch.object(Explore, "_lookup_guild_member", AsyncMock(return_value=lookup)):
+                    await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+                self.assertEqual(Explore.socket_sessions[sid]["guild_id"], self.GUILD if joined else None)
+                self.assertEqual(bool(self.emitted("joined")), joined)
+
+    async def test_a_verified_list_still_opens_without_asking_the_bot(self):
+        Explore.set_explore_privacy(int(self.GUILD), False)
+        await self.settle()
+        sid = self.add_session("sid-j", "5", room=None, token="tok-5")
+        lookup = AsyncMock()
+        with patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)), \
+                patch.object(Explore, "_lookup_guild_member", lookup):
+            await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+        lookup.assert_not_awaited()
+        self.assertEqual(Explore.socket_sessions[sid]["guild_id"], self.GUILD)
+
+    async def test_membership_lookup_uses_the_cache_then_the_gateway(self):
+        cached = SimpleNamespace(id=8)
+        queried = SimpleNamespace(id=9)
+        guild = SimpleNamespace(
+            get_member=lambda uid: cached if uid == 8 else None,
+            query_members=AsyncMock(side_effect=lambda user_ids, cache: [queried] if user_ids == [9] else []),
+        )
+        with patch.object(Explore.bot, "get_guild", lambda gid: guild if gid == 111 else None):
+            self.assertEqual(await Explore._lookup_guild_member("111", "8"), (True, cached))
+            self.assertEqual(await Explore._lookup_guild_member("111", "9"), (True, queried))
+            self.assertEqual(await Explore._lookup_guild_member("111", "10"), (False, None))
+            self.assertEqual(await Explore._lookup_guild_member("222", "8"), (None, None))
+            guild.query_members.side_effect = asyncio.TimeoutError()
+            self.assertEqual(await Explore._lookup_guild_member("111", "10"), (None, None))
+        self.assertTrue(all(call.kwargs.get("cache") for call in guild.query_members.await_args_list))
+
+
+class BridgePermissionTests(ExploreBackendTestCase):
+    """P1：Discord 橋接要看玩家本人在頻道的權限，不是能不能進空間。"""
+
+    GUILD = "111"
+
+    def setUp(self):
+        super().setUp()
+        Explore._chat_history.clear()
+        self.addCleanup(Explore._chat_history.clear)
+        # 2 看得到也能發言；3 看得到但不能發言（例如被禁言）；4 是成員但看不到頻道；5 是訪客（不是成員）
+        self.channel = fake_bridge_channel(
+            self.GUILD,
+            {"2": (True, True, True), "3": (True, False, True), "4": (False, False, False)},
+            send=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_partial_message=MagicMock(return_value=SimpleNamespace(delete=AsyncMock())),
+        )
+        fake_bot = SimpleNamespace(get_channel=MagicMock(return_value=self.channel), get_guild=lambda guild_id: None)
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_get_chat_bridge_channel_id", lambda guild_id: 555 if str(guild_id) == self.GUILD else None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for uid in ("2", "3", "4", "5"):
+            self.add_session(f"sid-{uid}", uid, room=self.GUILD, token=f"tok-{uid}")
+
+    def discord_message(self, text):
+        return SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=77, display_name="mod", name="mod"),
+            guild=SimpleNamespace(id=int(self.GUILD)),
+            channel=SimpleNamespace(id=555),
+            content=text,
+        )
+
+    async def test_discord_messages_only_reach_players_who_can_see_the_channel(self):
+        await Explore.ExplorerCommands.on_message(None, self.discord_message("staff only"))
+        calls = self.emitted("chat_message")
+        self.assertEqual({call.kwargs.get("to") for call in calls}, {"sid-2", "sid-3"})
+        self.assertTrue(all("room" not in call.kwargs for call in calls))
+
+    async def test_only_players_who_can_talk_in_the_channel_are_forwarded(self):
+        for uid in ("2", "3", "4", "5"):
+            Explore._chat_last_sent.clear()
+            await Explore.on_chat_send(f"sid-{uid}", {"text": f"from {uid}"})
+        sent = [call.args[0] for call in self.channel.send.await_args_list]
+        self.assertEqual(sent, ["\U0001F3AE **tester**: from 2"])
+        # 遊戲裡大家仍然看得到彼此的聊天，只是不會被帶到 Discord
+        self.assertEqual(len(self.emitted("chat_message")), 4)
+
+    async def test_history_hides_discord_messages_from_players_who_cannot_read_the_channel(self):
+        Explore._append_chat_history(self.GUILD, Explore._make_chat_message(self.GUILD, "77", "mod", "from discord", source="discord"))
+        Explore._append_chat_history(self.GUILD, Explore._make_chat_message(self.GUILD, "2", "p", "from game"))
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+        texts = {}
+        for uid, member in (("2", True), ("4", True), ("5", False)):
+            sid = f"join-{uid}"
+            self.add_session(sid, uid, room=None, token=f"tok-{uid}")
+            self.emit.reset_mock()
+            membership = ({self.GUILD} if member else set(), True)
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=membership):
+                await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+            history = self.emitted("chat_history")
+            texts[uid] = [message["text"] for message in history[0].args[1]["messages"]] if history else []
+        self.assertEqual(texts, {"2": ["from discord", "from game"], "4": ["from game"], "5": ["from game"]})
+
+    async def test_notes_are_copied_only_for_players_who_can_talk_in_the_channel(self):
+        for uid in ("2", "3", "5"):
+            await Explore._forward_note_to_discord(self.GUILD, {"id": int(uid), "user_id": uid, "name": "n", "text": f"note {uid}"})
+        self.assertEqual([call.args[0] for call in self.channel.send.await_args_list], ["\U0001F4CC **n**: note 2"])
+        rights = {uid: Explore._build_space_board_payload(self.GUILD, uid, {self.GUILD})["bridged"] for uid in ("2", "3", "4")}
+        self.assertEqual(rights, {"2": True, "3": False, "4": False})
+
+    async def test_a_channel_from_another_server_is_never_bridged(self):
+        other = fake_bridge_channel("999", {"2": (True, True, True)}, send=AsyncMock())
+        with patch.object(Explore, "bot", SimpleNamespace(get_channel=MagicMock(return_value=other))):
+            self.assertIsNone(Explore._get_chat_bridge_channel(self.GUILD))
+            await Explore._forward_chat_to_discord(self.GUILD, "p", "hi", "2")
+        other.send.assert_not_awaited()
+
+
+async def asgi_post(app, path, chunks, content_length=None):
+    """One POST through an ASGI app; the body arrives in `chunks`. Returns (status, body, chunks the app read)."""
+    sent = []
+    pending = list(chunks)
+    read = []
+
+    async def receive():
+        body = pending.pop(0) if pending else b""
+        read.append(body)
+        return {"type": "http.request", "body": body, "more_body": bool(pending)}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    if content_length is not None:
+        headers.append((b"content-length", str(content_length).encode()))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": headers,
+        "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80),
+    }
+    await app(scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"), read
+
+
+class RequestBodyLimitTests(unittest.IsolatedAsyncioTestCase):
+    """Explore 的請求內文有上限，超過就在收進來之前回 413（review P1：OAuth 請求大小限制）。"""
+
+    def setUp(self):
+        self.calls = []
+
+        def echo_app(environ, start_response):
+            body = environ["wsgi.input"].read()
+            self.calls.append(len(body))
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [str(len(body)).encode()]
+
+        self.app = Explore.ThreadPoolWsgiToAsgi(echo_app, ("/api/explore/",), 1024)
+
+    async def test_declared_oversized_body_is_refused_before_reading(self):
+        status, body, read = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 5000], content_length=5000)
+        self.assertEqual(status, 413)
+        self.assertIn(b"too large", body)
+        self.assertEqual(read, [])
+        self.assertEqual(self.calls, [])
+
+    async def test_streamed_oversized_body_stops_at_the_limit(self):
+        status, _, read = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 600] * 5)
+        self.assertEqual(status, 413)
+        self.assertEqual(len(read), 2)  # 第二塊就超過 1024，不再往下收
+        self.assertEqual(self.calls, [])
+
+    async def test_small_bodies_and_other_site_routes_are_unchanged(self):
+        status, body, _ = await asgi_post(self.app, "/api/explore/auth/session", [b"x" * 1024], content_length=1024)
+        self.assertEqual((status, body), (200, b"1024"))
+        # 網站其他模組不在這次的範圍內，維持原本的行為
+        status, body, _ = await asgi_post(self.app, "/dashboard", [b"x" * 5000], content_length=5000)
+        self.assertEqual((status, body), (200, b"5000"))
+
+    async def test_the_site_limits_explore_bodies(self):
+        self.assertEqual(Explore.flask_asgi.max_body_bytes, Explore.EXPLORE_MAX_BODY_BYTES)
+        size = Explore.EXPLORE_MAX_BODY_BYTES + 1
+        with patch.object(Explore, "_exchange_discord_code") as exchange:
+            status, _, read = await asgi_post(Explore.asgi_app, "/api/explore/auth/session", [b"x" * size], content_length=size)
+        self.assertEqual(status, 413)
+        self.assertEqual(read, [])
+        exchange.assert_not_called()
+
+
+class LoginEntryLimitTests(ExploreBackendTestCase):
+    """登入端點轉給 Discord 的量有上限（review P1：入口限流）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        self.now = 1000.0
+        self.verify = MagicMock(return_value={"id": "42", "username": "tester"})
+        self.discord_get = MagicMock(return_value=SimpleNamespace(status_code=401, json=lambda: {}))
+        self.discord_post = MagicMock(return_value=SimpleNamespace(status_code=400, json=lambda: {}))
+        for target, name, value in (
+            (Explore, "_verify_discord_user_token", self.verify),
+            (Explore, "_fetch_discord_user_guild_ids", MagicMock(return_value=set())),
+            (Explore.requests, "get", self.discord_get),
+            (Explore.requests, "post", self.discord_post),
+            (Explore, "_login_bucket", Explore._TokenBucket(1.0, 2, clock=lambda: self.now)),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def login(self):
+        return self.client.post("/api/explore/auth/session", json={"discord_token": "discord-abc"})
+
+    async def test_logins_past_the_burst_are_refused_without_asking_discord(self):
+        self.assertEqual([self.login().status_code for _ in range(2)], [200, 200])
+        refused = self.login()
+        self.assertEqual(refused.status_code, 429)
+        self.assertEqual(refused.headers["Retry-After"], "1")
+        self.assertEqual(self.verify.call_count, 2)
+
+    async def test_the_limit_refills_over_time(self):
+        for _ in range(2):
+            self.login()
+        self.assertEqual(self.login().status_code, 429)
+        self.now += 1.0
+        self.assertEqual(self.login().status_code, 200)
+
+    async def test_every_route_that_forwards_credentials_is_limited(self):
+        Explore._login_bucket.tokens = 0
+        requests_to_try = (
+            ("/api/explore/authenticate", {"json": {"code": "abc"}}),
+            ("/api/explore/auth/discord-token", {"json": {"discord_token": "x"}}),
+            ("/api/explore/auth/session", {"json": {"code": "abc"}}),
+            ("/api/explore/auth/session", {"json": {"discord_token": "x"}}),
+            ("/api/explore/skin", {"json": {}, "headers": {"Authorization": "Bearer x"}}),
+        )
+        for path, kwargs in requests_to_try:
+            with self.subTest(path):
+                self.assertEqual(self.client.post(path, **kwargs).status_code, 429)
+        self.verify.assert_not_called()
+        self.discord_get.assert_not_called()
+        self.discord_post.assert_not_called()
+
+    async def test_logins_cannot_take_more_than_their_share_of_threads(self):
+        slots = threading.BoundedSemaphore(1)
+        with patch.object(Explore, "_login_slots", slots):
+            slots.acquire()  # 另一個登入正在等 Discord
+            busy = self.login()
+            slots.release()
+            after = self.login()
+        self.assertEqual(busy.status_code, 503)
+        self.assertEqual(after.status_code, 200)
+        self.assertEqual(self.verify.call_count, 1)
+        self.assertLess(Explore.LOGIN_MAX_CONCURRENT, Explore.FLASK_WORKER_THREADS)
+
+    async def test_default_limits_stay_below_discords_invalid_request_ban(self):
+        # Discord：同一個 IP 10 分鐘內 10,000 個 401／403／429 會被暫時封鎖；一次登入最多兩個
+        worst_case = (Explore.LOGIN_RATE_PER_SECOND * 600 + Explore.LOGIN_RATE_BURST) * 2
+        self.assertLess(worst_case, 5000)

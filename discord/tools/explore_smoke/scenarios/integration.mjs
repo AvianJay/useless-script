@@ -1,5 +1,6 @@
 // End to end against the real backend handlers with a fake Discord SDK:
-// login -> socket join -> metrics -> layout support -> token refresh -> bot restart.
+// login -> socket join -> metrics -> layout support -> token refresh -> server drops an expired
+// session -> bot restart.
 // The game is opened on an Activity-shaped hostname (<client id>.discordsays.com).
 //
 //   SMOKE_PLATFORM=desktop|mobile   platform reported by the fake SDK (default desktop)
@@ -117,6 +118,28 @@ export default async (page) => {
     out.reauthorize = await page.evaluate(request("/api/explore/me"));
     out.reauthorize.sdkAuthorizeCalls = (await sdkCalls(page, "authorize")).length;
     check(out.reauthorize.ok && out.reauthorize.sdkAuthorizeCalls === 2, "falls back to a silent SDK re-authorize");
+
+    // 5b) The socket still carries the login token the server forgot (what an expired token looks like):
+    // the access check drops the connection, and socket.io does not reconnect by itself after a
+    // server-side disconnect. The client must get a new token and come back on its own.
+    const oldSid = joined(await state()).sid;
+    const verifyBeforeDrop = (await state()).counters.verify;
+    const errorsBeforeDrop = page.errors.length;
+    await post("/__test/revalidate");
+    const rejoined = await until(async () => {
+      const s = joined(await state());
+      return s && s.sid !== oldSid ? s : null;
+    }, 20000, "client reconnected after the server dropped its expired session");
+    // The server says "Session expired" before dropping the connection; the client logs it as a socket error.
+    const dropErrors = page.errors.splice(errorsBeforeDrop);
+    out.serverDrop = {
+      rejoinedAfterMs: rejoined.ms,
+      tokenReExchanges: (await state()).counters.verify - verifyBeforeDrop,
+      sdkAuthorizeCalls: (await sdkCalls(page, "authorize")).length,
+      expectedErrors: dropErrors,
+    };
+    check(out.serverDrop.tokenReExchanges >= 1 && out.serverDrop.sdkAuthorizeCalls === 2, "reconnected with a new token, no extra authorize");
+    check(dropErrors.every((e) => e.includes("Socket error")), "the only page error is the session-expired notice");
 
     // 6) Bot restart: the process dies, tokens are gone, the client must come back by itself.
     const errorsBefore = page.errors.length;
