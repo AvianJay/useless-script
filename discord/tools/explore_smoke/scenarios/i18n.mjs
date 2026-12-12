@@ -13,6 +13,27 @@ const EXPECTED = {
   ja: { level: "レベル", send: "送信", question: "パイプの世界へ行きますか？", choices: ["いいよ", "やめとく"], boss: "ミーム魔王", hint: "準備完了" },
 };
 const questName = "DiscordExploreBridge.request('/api/explore/quests').then(d => d.quests.find(q => q.id === 'vill_boss').name)";
+// Holds back i18n/en.json by 2.5 s and records when the chat panel was built and what it said then.
+const SLOW_EN_CATALOG = `(() => {
+  const realFetch = window.fetch.bind(window);
+  window.__slowCatalog = { builtAt: null, builtIn: null, servedAt: null };
+  window.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    const answer = realFetch(input, init);
+    if (!/i18n\\/en\\.json/.test(url)) return answer;
+    return answer.then((response) => new Promise((resolve) => setTimeout(() => {
+      window.__slowCatalog.servedAt = performance.now();
+      resolve(response);
+    }, 2500)));
+  };
+  new MutationObserver(() => {
+    const send = document.getElementById("ec-send");
+    if (window.__slowCatalog.builtAt === null && send) {
+      window.__slowCatalog.builtAt = performance.now();
+      window.__slowCatalog.builtIn = { send: send.textContent };
+    }
+  }).observe(document, { childList: true, subtree: true }); // documentElement doesn't exist yet
+})();`;
 
 export default async (page) => {
   const out = {};
@@ -52,6 +73,29 @@ export default async (page) => {
       }
       check(JSON.stringify(seen.choices) === JSON.stringify(expected.choices), `choices are shown in ${locale}`);
     }
+
+    // The language file can arrive after the socket (Discord's proxy is slower than our socket): the
+    // chat panel and the map editor get built in the language guessed at boot (here ja, remembered from
+    // the last launch) and must switch once the player's language arrives. Found in the live test,
+    // where they stayed in Chinese next to an English status panel.
+    await page.send("Page.addScriptToEvaluateOnNewDocument", { source: SLOW_EN_CATALOG });
+    await post("/__test/set-locale/en");
+    await page.navigate(url);
+    await page.waitFor(IN_WORLD, 90000, "reach the world (slow language file)");
+    const slow = await page.evaluate(`({ ...window.__slowCatalog, locale: ExploreI18n.locale(),
+      chatTitle: document.querySelector('#explore-chat-panel [data-i18n]').textContent,
+      send: document.getElementById('ec-send').textContent,
+      placeholder: document.getElementById('ec-input').placeholder,
+      chatButton: document.getElementById('explore-chat-toggle').title,
+      eraser: document.getElementById('ee-eraser').textContent,
+      editorButton: document.getElementById('ee-launcher').title })`);
+    out.slowCatalog = slow;
+    check(slow.builtAt !== null && slow.servedAt !== null && slow.builtAt < slow.servedAt,
+      `the panels were built before the language file arrived, so this checks the switch (got ${JSON.stringify(slow)})`);
+    check(slow.builtIn.send === "送信", `the panels started in the guessed language (got ${JSON.stringify(slow.builtIn)})`);
+    check(slow.locale === "en" && slow.chatTitle === "💬 Chat" && slow.send === "Send" && slow.placeholder === "Say something..."
+      && slow.chatButton === "Chat" && slow.eraser === "🧽 Eraser" && slow.editorButton === "Map Editor",
+      `the chat panel and the map editor switched to English (got ${JSON.stringify(slow)})`);
     return out;
   } finally {
     stopBackend();

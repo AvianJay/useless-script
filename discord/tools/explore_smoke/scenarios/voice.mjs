@@ -5,11 +5,12 @@
 // it) -> the board lights up with the count -> the card lists everyone, marks who is also in the room
 // and who is muted -> joining and leaving voice update it at once -> the admin turns it off from the
 // card and no names are sent any more, then turns it back on -> a relaunch gets the board straight
-// away -> after the board is taken down, voice changes send nothing.
+// away -> after the board is taken down, voice changes send nothing. A click on the board opens the
+// card from across the room (the cells under a wall board can be blocked; found in the live test).
 //   SMOKE_SHOTS=<folder>   also save a screenshot of the board and its card
 import path from "node:path";
 import {
-  startBackend, stopBackend, state, post, until, gameUrl, check,
+  startBackend, stopBackend, state, post, until, gameUrl, check, clickCell,
   installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN,
 } from "../harness.mjs";
 
@@ -77,6 +78,18 @@ export default async (page) => {
       `the peer only sees the channel open to them (got ${JSON.stringify(out.peer.channels.map((c) => c.name))}, ${out.peer.total})`);
     await page.evaluate("ExploreRooms.closePanel(); 0");
     await page.waitFor(`${LIGHT(5, 1)} === '${GREEN}'`, 5000, "the board's light is on");
+
+    // 2b) A real click on the board opens its card from across the room, without walking over: in the
+    //     live test a board hung above map-editor tiles could never be reached and so never opened.
+    await page.evaluate("$gamePlayer.locate(11, 8); 0");
+    await clickCell(page, 5, 1);
+    await page.waitFor(`${SNAP}.voice.open`, 5000, "card opened by a click from across the room");
+    await page.sleep(600);
+    out.clickFromAfar = await page.evaluate("[$gamePlayer.x, $gamePlayer.y, $gameTemp.isDestinationValid()]");
+    check(out.clickFromAfar[0] === 11 && out.clickFromAfar[1] === 8 && !out.clickFromAfar[2],
+      `the player stayed where they were (got ${JSON.stringify(out.clickFromAfar)})`);
+    check(await page.evaluate(click("#ev-close")), "closed the card");
+    await page.waitFor(`!${SNAP}.voice.open`, 5000, "card closed");
 
     // 3) The card lists everyone, marks who is also in the room, and who is muted.
     await page.evaluate("$gamePlayer.locate(5, 2); $gamePlayer.setDirection(8); $gamePlayer.triggerTouchActionD2(5, 1); 0");
