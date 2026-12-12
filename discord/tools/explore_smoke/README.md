@@ -32,6 +32,7 @@ node driver.mjs scenarios/idle.mjs
 node driver.mjs scenarios/status.mjs
 node driver.mjs scenarios/paintings.mjs
 node driver.mjs scenarios/move.mjs
+node driver.mjs scenarios/stickers.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -53,6 +54,7 @@ node driver.mjs scenarios/move.mjs
 | `status` | 狀態文字與 bot 的狀態訊息（兩個玩家）：空間沒人時貼出狀態訊息；進入後下一輪列出玩家、內容沒變時不編輯；在聊天面板選狀態，伺服器確認後畫在頭上；自訂文字經過聊天禁字過濾、顯示過濾後的版本；伺服器斷線重連後自動補送狀態；另一位玩家（一般成員）進來時 `room_state` 帶著狀態、不帶成員身分，坐下並選自己的狀態，本機畫在名字上面；狀態訊息坐著的人排前面、自訂文字跳脫 Markdown、顯示 @everyone 看得到的語音頻道正在播的歌；選擇不被列出的人只算人數；清除狀態後頭上的字消失；@everyone 看不到的語音頻道不顯示曲名；在 Discord 刪掉訊息後下一輪就關掉、不再編輯（假的頻道記錄傳送、編輯與刪除，計時改用 `/__test/status-message/tick` 手動推進；需要有狀態文字的前端版本） |
 | `paintings` | 表情符號掛畫（兩個玩家）：牆面判斷（內牆與地圖櫃子上面的牆可以；地圖畫了裝飾的牆、地板、外牆不行；暫時把一格改成牆，牆下面還是牆時也不行）；佈置面板點掛畫先打開表情符號選擇，只列出所有人都能用的自訂表情符號、依名字排序；選好後面板縮圖換成那個表情符號；點地板或有裝飾的牆在送出前就被拒絕；掛上牆後存了表情符號、畫在角色下面一層、畫框中間是那個表情符號的顏色，另一位玩家收到的物件帶著表情符號；整合服務管理、限定身分組與不存在的表情符號被伺服器拒絕，圖片網址也不代理；點掛畫時提示列顯示名字；在 Discord 刪掉的表情符號重開後畫框還在、畫問號、名字還記得，選擇清單少一個；表情符號載入失敗加上伺服器圖示載入失敗時，開選單再回到地圖都不會出現「載入失敗」畫面；用收回工具拿下來（表情符號的圖由假的 CDN 產生單色方塊；需要有掛畫的前端版本） |
 | `move` | 移動家具（兩個玩家）：另一位玩家坐在別人放的沙發上；管理員選「✋ 移動」、點沙發拿起來，沙發畫淡、面板顯示名字；新位置蓋到圓凳時在送出前就被拒絕；放到新位置後存起來、兩邊都看到、座位跟著移動、坐著的玩家被叫起來；往旁邊挪一格（和自己原本的位置重疊）可以；點原位等於放回去、不送任何東西；掛畫沿著牆移動，不能放到地板，表情符號還在；成員可以移動自己放的仙人掌，點別人的沙發只顯示說明，直接送出也被伺服器拒絕（需要有移動家具的前端版本） |
+| `stickers` | 貼圖海報（兩個玩家）：佈置面板點海報先打開貼圖選擇，只列出遊戲畫得出來的貼圖（沒有 Lottie、沒有暫時不能用的）、依名字排序，圖是後端縮成 96 像素的版本；掛畫的表情符號選擇用同一次請求的結果，不再發第二次；選好後面板縮圖與說明換成那張貼圖；點地板在送出前就被拒絕；貼上牆後存了貼圖（沒有表情符號）、畫在角色下面一層，動畫貼圖畫第一格、比表情符號掛畫大，另一位玩家收到的物件帶著貼圖；Lottie、暫時不能用、表情符號的 id 與不存在的貼圖被伺服器拒絕，圖片網址也不代理；點海報時提示列顯示名字；重開後 GIF 貼圖畫第一格，在 Discord 刪掉的貼圖海報還在、畫問號、名字還記得，選擇清單少一張；用移動工具沿著牆移動，貼圖還在；用收回工具拿下來（貼圖原檔由假的 CDN 產生 320×320 的單色檔，經過真的縮圖；需要有貼圖海報的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
@@ -61,7 +63,8 @@ node driver.mjs scenarios/move.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings` 與 `move` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move` 與 `stickers` 會把截圖存到這裡
+- `SMOKE_KEEP=1`：通過時也保留暫存資料夾（資料庫與 `backend.log`）；預設只有失敗時保留。headless Chrome 的設定檔每次跑完都會刪掉
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
 ## 運作方式
@@ -79,9 +82,12 @@ node driver.mjs scenarios/move.mjs
   家有五個假的自訂表情符號（三個能掛、一個整合服務管理、一個限定身分組）；表情符號圖片的路由本身是真的（伺服器圖示仍是假的路由），
   只把抓 Discord CDN 的那一步換成單色 PNG（抓過的網址記在 `emoji_fetches`）。`/__test/emoji/delete/<id>` 模擬在 Discord 刪掉表情符號，
   `/__test/icon-broken/1` 讓伺服器圖示回 404。
+  家也有五張假的貼圖（PNG、APNG、GIF 三張能貼，一張 Lottie、一張暫時不能用）；貼圖圖片的路由與縮圖是真的，
+  只把抓 CDN 的那一步換成 320×320 的單色檔（動畫的第二格是黑色，抓過的網址記在 `sticker_fetches`）。`/__test/sticker/delete/<id>` 模擬在 Discord 刪掉貼圖，
+  `/__test/place-object/<item>/<x>/<y>?sticker=<id>` 替另一位成員貼海報。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings` 與 `move` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move` 與 `stickers` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
@@ -102,4 +108,5 @@ node driver.mjs scenarios/move.mjs
 - 手機上在留言簿輸入框打字（螢幕鍵盤、輸入法）
 - 狀態訊息在真的 Discord 頻道裡的樣子：嵌入訊息的排版、按鈕能不能從頻道開啟 Activity、Discord 對編輯的速率限制、`on_ready` 之後的計時迴圈；`status` 只檢查送給假頻道的內容
 - 掛畫真的從 Discord CDN 抓表情符號（大小參數、動畫表情符號取第一格、CDN 的錯誤）；`paintings` 的圖是假的單色方塊
+- 海報真的從 Discord CDN 抓貼圖（`.png`／`media.discordapp.net` 的 `.gif` 網址、真的 APNG 第一格是不是空白、CDN 的錯誤）；`stickers` 的原檔是 Pillow 產生的單色檔
 - 共同成長的真實計時迴圈（每分鐘一次、閒置 30 分鐘後不算）跑一段時間的結果；閒置規則只有單元測試

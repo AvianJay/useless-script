@@ -15,6 +15,8 @@ from Activity import ActivityEntry
 import requests
 import secrets
 import uuid as _uuid_mod
+import io
+from PIL import Image
 from functools import wraps
 import threading
 import urllib.parse
@@ -1767,6 +1769,8 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             "unlock": max(0, unlock),  # 空間要累積幾小時才能擺；0 = 一開始就能擺
             "wall": bool(entry.get("wall")),  # 掛在牆上（牆面由遊戲判斷，和地板家具一樣不擋路的檢查在遊戲端）
             "emoji": bool(entry.get("emoji")),  # 掛畫：擺的時候要選一個伺服器的表情符號
+            # 貼圖海報：擺的時候要選一個伺服器的貼圖（和 emoji 同時寫的話算掛畫）
+            "sticker": bool(entry.get("sticker")) and not bool(entry.get("emoji")),
         }
     return catalog
 
@@ -1817,24 +1821,33 @@ def find_space_seat(guild_id, x: int, y: int) -> dict | None:
 
 def _object_payload(object_id, item_id, x, y, variant, placed_by, data) -> dict:
     payload = {"id": int(object_id), "item_id": item_id, "x": int(x), "y": int(y), "variant": int(variant), "placed_by": str(placed_by)}
-    emoji = _object_emoji(data)
-    if emoji:
-        payload["emoji"] = emoji
+    for kind in ("emoji", "sticker"):
+        art = _object_art(data, kind)
+        if art:
+            payload[kind] = art
     return payload
 
 
-def _object_emoji(data) -> dict | None:
-    """掛畫的表情符號 {"id", "name"}（資料庫裡的 JSON）；沒有或壞掉時回傳 None。"""
+def _object_art(data, kind: str) -> dict | None:
+    """
+    掛畫的表情符號或海報的貼圖 {"id", "name"}（資料庫裡的 JSON，鍵是 <kind>_id／<kind>_name）；
+    沒有或壞掉時回傳 None。
+    """
     if not data:
         return None
     try:
         parsed = json.loads(data) if isinstance(data, str) else data
-        emoji_id = str(parsed["emoji_id"])
+        art_id = str(parsed[f"{kind}_id"])
     except (TypeError, ValueError, KeyError):
         return None
-    if not emoji_id.isdigit():
+    if not art_id.isdigit():
         return None
-    return {"id": emoji_id, "name": str(parsed.get("emoji_name") or "")[:EMOJI_NAME_MAX]}
+    limit = STICKER_NAME_MAX if kind == "sticker" else EMOJI_NAME_MAX
+    return {"id": art_id, "name": str(parsed.get(f"{kind}_name") or "")[:limit]}
+
+
+def _object_emoji(data) -> dict | None:
+    return _object_art(data, "emoji")
 
 
 def get_space_objects(guild_id) -> list[dict]:
@@ -1848,10 +1861,14 @@ def get_space_objects(guild_id) -> list[dict]:
     return [_object_payload(*r) for r in rows if r[1] in catalog]
 
 
-def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_admin: bool, emoji: dict | None = None) -> dict:
+def place_space_object(
+    guild_id, user_id, item_id: str, x: int, y: int, *, is_admin: bool,
+    emoji: dict | None = None, sticker: dict | None = None,
+) -> dict:
     """
     驗證後存檔並回傳新物件；不符合時丟出 SpaceObjectError。權限由呼叫端判斷。
-    掛畫（目錄 emoji: true）一定要有 emoji {"id", "name"}，呼叫端要先確認它是這個伺服器能用的表情符號。
+    掛畫（目錄 emoji: true）一定要有 emoji {"id", "name"}，呼叫端要先確認它是這個伺服器能用的表情符號；
+    貼圖海報（sticker: true）一樣要有 sticker {"id", "name"}。
     """
     catalog = _get_furniture_catalog()
     item = catalog.get(str(item_id))
@@ -1862,6 +1879,10 @@ def place_space_object(guild_id, user_id, item_id: str, x: int, y: int, *, is_ad
         if not emoji or not str(emoji.get("id") or "").isdigit():
             raise SpaceObjectError("unknown_emoji")
         data = json.dumps({"emoji_id": str(emoji["id"]), "emoji_name": str(emoji.get("name") or "")[:EMOJI_NAME_MAX]})
+    elif item.get("sticker"):
+        if not sticker or not str(sticker.get("id") or "").isdigit():
+            raise SpaceObjectError("unknown_sticker")
+        data = json.dumps({"sticker_id": str(sticker["id"]), "sticker_name": str(sticker.get("name") or "")[:STICKER_NAME_MAX]})
     width, height = _get_space_map_size()
     cells = _object_cells(item, x, y)
     if any(not (0 <= cx < width and 0 <= cy < height) for cx, cy in cells):
@@ -2346,6 +2367,61 @@ def find_painting_emoji(guild_id, emoji_id) -> dict | None:
         if getattr(emoji, "id", None) == wanted and _usable_emoji(emoji):
             return {"id": str(wanted), "name": str(emoji.name)[:EMOJI_NAME_MAX]}
     return None
+
+
+# --- 貼圖海報：伺服器自己的貼圖貼在牆上 ---
+# 和掛畫同一個想法，貼圖比表情符號大，所以用海報（沒有畫框、上面兩角貼膠帶）。
+# Lottie 貼圖是向量動畫（JSON），遊戲畫不出來，不列出；暫時不能用的（加成等級掉了）也不算。
+# 貼圖的網址不吃 size 參數（原圖最大 320×320），所以後端抓回來先縮小、動畫只取第一格，
+# 每張海報不用下載原圖，快取也小。
+STICKER_NAME_MAX = 32
+PAINTING_STICKER_LIMIT = 200
+STICKER_IMAGE_SIZE = 96  # 海報裡的貼圖在畫面上是 34 像素；留兩倍多給高解析度螢幕
+STICKER_MAX_PIXELS = 1024 * 1024  # 比 Discord 的上限大很多；超過就不解碼
+_PAINTING_STICKER_FORMATS = {"png", "apng", "gif"}
+
+
+def _sticker_format(sticker) -> str:
+    fmt = getattr(sticker, "format", None)
+    return str(getattr(fmt, "name", fmt) or "").lower()
+
+
+def _usable_sticker(sticker) -> bool:
+    return bool(
+        getattr(sticker, "id", None)
+        and getattr(sticker, "available", True)
+        and _sticker_format(sticker) in _PAINTING_STICKER_FORMATS
+    )
+
+
+def painting_stickers(guild) -> list[dict]:
+    """海報可以選的貼圖，依名字排序。"""
+    stickers = [sticker for sticker in (getattr(guild, "stickers", None) or ()) if _usable_sticker(sticker)]
+    stickers.sort(key=lambda sticker: (str(sticker.name).lower(), int(sticker.id)))
+    return [
+        {"id": str(sticker.id), "name": str(sticker.name)[:STICKER_NAME_MAX]}
+        for sticker in stickers[:PAINTING_STICKER_LIMIT]
+    ]
+
+
+def find_painting_sticker(guild_id, sticker_id) -> dict | None:
+    """這個伺服器能拿來貼的貼圖 {"id", "name", "format"}；不是的話回傳 None。"""
+    try:
+        guild = bot.get_guild(int(guild_id))
+        wanted = int(sticker_id)
+    except (TypeError, ValueError):
+        return None
+    for sticker in getattr(guild, "stickers", None) or ():
+        if getattr(sticker, "id", None) == wanted and _usable_sticker(sticker):
+            return {"id": str(wanted), "name": str(sticker.name)[:STICKER_NAME_MAX], "format": _sticker_format(sticker)}
+    return None
+
+
+def _sticker_cdn_url(sticker: dict) -> str:
+    # GIF 貼圖不在一般的 CDN 網址上（Discord 文件：media.discordapp.net/stickers/<id>.gif）
+    if sticker["format"] == "gif":
+        return f"https://media.discordapp.net/stickers/{sticker['id']}.gif"
+    return f"https://cdn.discordapp.com/stickers/{sticker['id']}.png"
 
 
 async def _touch_visit_later(guild_id, user_id) -> None:
@@ -2941,7 +3017,7 @@ def explore_get_space_visits(guild_id: str):
 @app.route('/api/explore/space/<guild_id>/emojis', methods=['GET'])
 @_require_explore_auth
 def explore_get_space_emojis(guild_id: str):
-    """掛畫可以選的表情符號。只給能佈置這個空間的人。"""
+    """掛畫可以選的表情符號與海報可以選的貼圖。只給能佈置這個空間的人。"""
     gid = str(guild_id)
     if not gid.isdigit():
         return jsonify({'error': 'Not found'}), 404
@@ -2952,7 +3028,9 @@ def explore_get_space_emojis(guild_id: str):
     can_decorate, _is_admin = _space_decor_access(gid, g.explore_user["user_id"], guild_ids, server)
     if not can_decorate:
         return jsonify({'error': 'Forbidden'}), 403
-    return jsonify({'emojis': painting_emojis(bot.get_guild(int(gid))), 'image_size': EMOJI_IMAGE_SIZE})
+    guild = bot.get_guild(int(gid))
+    # 路徑沿用 /emojis（舊版遊戲只讀 emojis）；貼圖海報的清單一起給
+    return jsonify({'emojis': painting_emojis(guild), 'stickers': painting_stickers(guild), 'image_size': EMOJI_IMAGE_SIZE})
 
 
 @app.route('/api/explore/visits/hidden', methods=['POST'])
@@ -3233,8 +3311,37 @@ def explore_emoji_icon(guild_id, emoji_id):
     return _proxy_image(f"emoji:{emoji['id']}", url)
 
 
-def _proxy_image(cache_key: str, url: str):
-    """抓 Discord CDN 的圖並短暫快取：逾時、大小上限都有，不會卡住共用的執行緒。"""
+@app.route("/api/explore/icon/sticker/<guild_id>/<sticker_id>", methods=["GET"])
+def explore_sticker_icon(guild_id, sticker_id):
+    # 海報的圖：規則和掛畫一樣（不用登入、只給有開探索空間的伺服器能貼的貼圖）。
+    # 回傳縮小過的 PNG，動畫貼圖只有第一格。
+    sticker = find_painting_sticker(guild_id, sticker_id)
+    if sticker is None or not get_explore_server(int(guild_id)).get("enabled"):
+        return jsonify({"error": "Sticker not found"}), 404
+    return _proxy_image(f"sticker:{sticker['id']}", _sticker_cdn_url(sticker), shrink_to=STICKER_IMAGE_SIZE)
+
+
+def _shrink_image(body: bytes, size: int) -> bytes | None:
+    """縮到 size×size 以內的 PNG（動畫只取第一格，不會放大）；讀不了或太大時回傳 None。"""
+    try:
+        with Image.open(io.BytesIO(body)) as image:
+            if image.width * image.height > STICKER_MAX_PIXELS:
+                return None
+            image.seek(0)
+            frame = image.convert("RGBA")
+        frame.thumbnail((size, size), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        frame.save(out, format="PNG", optimize=True)
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+def _proxy_image(cache_key: str, url: str, *, shrink_to: int | None = None):
+    """
+    抓 Discord CDN 的圖並短暫快取：逾時、大小上限都有，不會卡住共用的執行緒。
+    shrink_to：存進快取前先縮成這個大小以內的 PNG（CDN 不能指定大小的圖，例如貼圖）。
+    """
     now = time.time()
     with _icon_cache_lock:
         cached = _icon_cache.get(cache_key)
@@ -3254,6 +3361,11 @@ def _proxy_image(cache_key: str, url: str):
         return jsonify({"error": "Upstream error"}), 502
     if len(body) > ICON_MAX_BYTES:
         return jsonify({"error": "Icon too large"}), 502
+    if shrink_to:
+        body = _shrink_image(body, shrink_to)
+        if body is None:
+            return jsonify({"error": "Bad image"}), 502
+        content_type = "image/png"
 
     with _icon_cache_lock:
         if len(_icon_cache) >= ICON_CACHE_MAX_ENTRIES:
@@ -3879,7 +3991,7 @@ async def on_object_place(sid, data=None):
     if not can_decorate:
         await _emit_decor_error(sid, guild_id, "forbidden")
         return
-    emoji = None
+    emoji = sticker = None
     item = _get_furniture_catalog().get(item_id)
     if item and item.get("emoji"):
         # 掛畫：一定要是這個伺服器所有人都能用的表情符號
@@ -3887,9 +3999,17 @@ async def on_object_place(sid, data=None):
         if emoji is None:
             await _emit_decor_error(sid, guild_id, "unknown_emoji")
             return
+    elif item and item.get("sticker"):
+        # 貼圖海報：一定要是這個伺服器能用、遊戲畫得出來的貼圖；名字用伺服器上的
+        found = find_painting_sticker(guild_id, payload.get("sticker_id"))
+        if found is None:
+            await _emit_decor_error(sid, guild_id, "unknown_sticker")
+            return
+        sticker = {"id": found["id"], "name": found["name"]}
     try:
         placed = await asyncio.to_thread(
-            place_space_object, guild_id, sess["user_id"], item_id, ix, iy, is_admin=is_admin, emoji=emoji
+            place_space_object, guild_id, sess["user_id"], item_id, ix, iy,
+            is_admin=is_admin, emoji=emoji, sticker=sticker,
         )
     except SpaceObjectError as exc:
         await _emit_decor_error(sid, guild_id, exc.code)
