@@ -269,7 +269,8 @@ def _fake_guild_icon(guild_id):
     # The real route fetches Discord's CDN; here the home server has a solid blue icon.
     if int(guild_id) != GUILD_HOME or icon_state["broken"]:
         return jsonify({"error": "Guild has no icon"}), 404
-    return HOME_ICON_PNG, 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=60"}
+    # no-store so /__test/icon-broken/1 takes effect on the next launch (no cached copy in Chrome)
+    return HOME_ICON_PNG, 200, {"Content-Type": "image/png", "Cache-Control": "no-store"}
 
 
 # The home server's custom emojis (emoji paintings). Only the first three can be hung: the real
@@ -297,7 +298,9 @@ def _fake_proxy_image(cache_key, url):
     emoji = next((e for e in GUILDS[GUILD_HOME].emojis if e.id == emoji_id), None)
     if emoji is None:
         return jsonify({"error": "Upstream error"}), 502
-    return _solid_png(64, emoji.smoke_rgb), 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=60"}
+    # no-store: the picker shows every emoji first, and `paintings` then deletes one; a cached copy
+    # would hide the 404 (the real route lets browsers keep the image for an hour)
+    return _solid_png(64, emoji.smoke_rgb), 200, {"Content-Type": "image/png", "Cache-Control": "no-store"}
 
 
 Explore._proxy_image = _fake_proxy_image
