@@ -1,11 +1,13 @@
 // End to end against the real backend handlers with a fake Discord SDK:
 // login -> socket join -> metrics -> layout support -> token refresh -> bot restart.
+// The game is opened on an Activity-shaped hostname (<client id>.discordsays.com).
 //
 //   SMOKE_PLATFORM=desktop|mobile   platform reported by the fake SDK (default desktop)
 //   SMOKE_CLICK=1                   for builds that still have the "click to start" gate
+//   SMOKE_LEGACY_LOGIN=1            the backend answers 404 on the merged login endpoint
 import {
-  startBackend, stopBackend, state, post, until, sleep, gameUrl, check,
-  installFakeDiscordSdk, IN_WORLD,
+  startBackend, stopBackend, state, post, until, sleep, gameUrl, check, apiCount,
+  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, CLIENT_ID,
 } from "../harness.mjs";
 
 const PLATFORM = process.env.SMOKE_PLATFORM || "desktop";
@@ -24,7 +26,7 @@ export default async (page) => {
   try {
     const boot = await startBackend();
     await installFakeDiscordSdk(page);
-    await page.navigate(gameUrl(boot.build, `instance_id=smoke&frame_id=smoke&platform=${PLATFORM}`));
+    await page.navigate(gameUrl(boot.build, `instance_id=smoke&frame_id=smoke&platform=${PLATFORM}`, ACTIVITY_ORIGIN));
 
     // 1) Login flow -> world map, controllable.
     if (process.env.SMOKE_CLICK) {
@@ -33,9 +35,34 @@ export default async (page) => {
       await page.evaluate("$gameSwitches.setValue(2, true); 0");
     }
     await page.waitFor(IN_WORLD, 90000, "reach the world");
-    out.landed = await page.evaluate("({ map: $gameMap.mapId(), pos: [$gamePlayer.x, $gamePlayer.y], authenticated: DiscordExploreBridge.isAuthenticated(), devMode: DiscordExploreBridge.isDevMode() })");
+    out.landed = await page.evaluate("({ map: $gameMap.mapId(), pos: [$gamePlayer.x, $gamePlayer.y], speed: $gamePlayer.moveSpeed(), authenticated: DiscordExploreBridge.isAuthenticated(), devMode: DiscordExploreBridge.isDevMode() })");
     out.marks = await page.evaluate("ExploreTelemetry.snapshot()");
     check(out.landed.authenticated && !out.landed.devMode, "logged in through the (fake) SDK");
+    check(out.landed.speed === 4, "the wait room's walking speed does not leak into the world");
+
+    // Round trips spent on logging in. Builds with the merged login use one backend call and
+    // take the client id from the hostname; older builds are only recorded.
+    const afterLogin = await state();
+    const count = (route) => apiCount(afterLogin, route);
+    out.loginRequests = {
+      status: count("GET /api/status"),
+      session: count("POST /api/explore/auth/session"),
+      legacyExchange: count("POST /api/explore/authenticate"),
+      legacyToken: count("POST /api/explore/auth/discord-token"),
+      me: count("GET /api/explore/me"),
+      saveData: count("GET /api/explore/me/save-data"),
+      quests: count("GET /api/explore/quests"),
+      sdkClientId: (await sdkCalls(page, "construct")).map((c) => c[1]),
+    };
+    if (out.loginRequests.session) {
+      const r = out.loginRequests;
+      if (process.env.SMOKE_LEGACY_LOGIN) {
+        check(r.session === 1 && r.legacyExchange === 1 && r.legacyToken === 1 && r.me === 1, "falls back to the two-step login on an older backend");
+      } else {
+        check(r.session === 1 && r.status + r.legacyExchange + r.legacyToken + r.me + r.saveData + r.quests === 0, "login takes a single backend round trip");
+      }
+      check(r.sdkClientId.length === 1 && r.sdkClientId[0] === CLIENT_ID, "the client id comes from the Activity hostname");
+    }
 
     // 2) Socket joined; platform and boot timings stored by the real backend.
     const first = await until(async () => {

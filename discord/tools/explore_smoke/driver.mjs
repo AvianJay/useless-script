@@ -38,7 +38,10 @@ const profile = mkdtempSync(join(tmpdir(), "explore-smoke-chrome-"));
 const proc = spawn(findChrome(), [
   "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
   "--no-first-run", "--mute-audio", "--autoplay-policy=no-user-gesture-required",
-  "--window-size=1280,720", "about:blank",
+  "--window-size=1280,720",
+  // Lets a scenario open the game on a real-looking Activity hostname served from this machine.
+  "--host-resolver-rules=MAP *.discordsays.com 127.0.0.1",
+  "about:blank",
 ], { stdio: "ignore" });
 
 async function debuggerUrl() {

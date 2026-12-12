@@ -63,8 +63,17 @@ export async function until(fn, timeoutMs, label) {
   throw new Error("timeout waiting for: " + label);
 }
 
+// Same shape as a real Activity origin (<application_id>.discordsays.com); the driver maps
+// *.discordsays.com to this machine. The game reads its client id from this hostname.
+export const CLIENT_ID = "123456789012345678";
+export const ACTIVITY_ORIGIN = `http://${CLIENT_ID}.discordsays.com:${PORT}`;
+/** Fake guilds known to mock_backend.py; the smoke user is a member (and admin) of `home` only. */
+export const GUILDS = { home: "900000000000000001", public: "900000000000000002", private: "900000000000000003" };
+
 /** URL of the game as served by the backend. Extra params switch off dev mode (instance_id). */
-export const gameUrl = (build, params = "") => `${ORIGIN}/explore/build/${build}/${params ? "?" + params : ""}`;
+export const gameUrl = (build, params = "", origin = ORIGIN) => `${origin}/explore/build/${build}/${params ? "?" + params : ""}`;
+/** Requests the backend has seen for an API route since it started, e.g. apiCount(st, "POST /api/explore/auth/session"). */
+export const apiCount = (st, route) => (st.api_requests && st.api_requests[route]) || 0;
 
 export const ON_MAP = "SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive()";
 /** Left the wait room (map 3) and the boot event has finished: the player can act. */
@@ -84,6 +93,7 @@ export class DiscordSDK {
   constructor(clientId) {
     const params = new URLSearchParams(window.location.search);
     if (!params.get("frame_id")) throw new Error("frame_id query param is not defined");
+    calls.push(["construct", clientId]);
     this.clientId = clientId;
     this.platform = params.get("platform");
     const record = (name, result) => async (args) => {
