@@ -23,12 +23,15 @@
         "invite_verify_failed": "Couldn't verify that invite link right now — please try again later.",
         "invite_wrong_guild": "That invite link doesn't belong to this server.",
         "no_channel_permission": "I don't have permission to view or send messages in {channel} — please adjust the channel permissions first.",
+        "no_status_channel_permission": "I can't view, send messages or embed links in {channel}. Please check the channel permissions.",
         "quest_already_completed": "You've already completed this quest",
         "quest_prerequisites_not_met": "The prerequisite quests aren't completed yet",
         "quest_reward_failed": "The reward couldn't be delivered, so the quest is still open. Please try again later",
         "skin_already_owned": "You already own this skin",
         "skin_is_free": "This skin is free, no need to buy it",
         "skin_not_owned": "You don't own this skin yet",
+        "status_needs_enabled": "Enable this server's Explore space first.",
+        "status_send_failed": "I couldn't send a message in {channel}. Please check the channel permissions.",
         "unknown_quest": "Unknown quest"
     },
     "msg": {
@@ -49,7 +52,9 @@
         "privacy_set": "This server has been set to {status} (it is {visibility} in the Explore lobby).",
         "require_join_disabled": "The requirement to join the server before entering Explore has been disabled.",
         "require_join_enabled": "Requiring server membership before entering Explore has been enabled. {source_text}: {link}",
-        "setup_toggled": "The Explore space has been {status} for this server."
+        "setup_toggled": "The Explore space has been {status} for this server.",
+        "status_message_disabled": "Stopped updating the Explore status message.",
+        "status_message_set": "Created the Explore status message in {channel}. It updates when people come and go. Delete that message to stop the updates."
     },
     "quest": {
         "vill_boss": {
@@ -101,6 +106,46 @@
         "villager_man": "Villager Man",
         "villager_woman": "Villager Woman",
         "warrior": "Warrior"
+    },
+    "status": {
+        "all_unlocked": "All furniture is unlocked",
+        "disabled": "The Explore space is closed right now.",
+        "empty": "Nobody is here right now. Press the button below to drop in.",
+        "enter": "Enter the space",
+        "footer": "Sit with everyone. No need to talk.",
+        "growth": "🌱 Time spent together",
+        "growth_value": {
+            "one": "{count} hour",
+            "other": "{count} hours"
+        },
+        "here": {
+            "one": "{count} person is here now",
+            "other": "{count} people are here now"
+        },
+        "music": "🎵 Now playing",
+        "next_unlock": {
+            "one": "Next furniture unlocks in {count} hour",
+            "other": "Next furniture unlocks in {count} hours"
+        },
+        "others": {
+            "one": "and {count} more",
+            "other": "and {count} more"
+        },
+        "preset": {
+            "away": "Away for a bit",
+            "chat": "Up for a chat",
+            "eat": "Eating",
+            "focus": "Focusing",
+            "game": "Gaming",
+            "music": "Listening to music",
+            "work": "Working"
+        },
+        "recent": "👣 Last 7 days",
+        "recent_value": {
+            "one": "{count} visitor",
+            "other": "{count} visitors"
+        },
+        "title": "{name}'s Explore space"
     },
     "value": {
         "global_currency_fallback": "Global Coins",

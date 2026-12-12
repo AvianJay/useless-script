@@ -18,7 +18,9 @@ const pick = (item) => click(`#ed-grid [data-item="${item}"]`);
 const tap = (x, y) => `ExploreRooms.tapCell(${x}, ${y}); 0`;
 const session = (st, guild) => st.sessions.find((s) => s.user_id === "4242" && s.guild_id === guild);
 const objectsIn = async (guild) => (await state()).objects[guild];
-const summary = (objects) => objects.map((o) => `${o.item_id}@${o.x},${o.y}`).join(" ");
+// Sorted: the server handles socket events concurrently, so taps sent back to back may be stored
+// (and numbered) in a different order than they were sent.
+const summary = (objects) => objects.map((o) => `${o.item_id}@${o.x},${o.y}`).sort().join(" ");
 
 export default async (page) => {
   const out = {};
@@ -54,7 +56,7 @@ export default async (page) => {
     out.admin.stored = summary(placed.value);
     // The tap is the middle of the footprint's bottom row: the 4-wide sofa starts one cell left,
     // the 2-tall bed starts one row up.
-    check(out.admin.stored === "table_round@3,7 sofa@7,8 bookshelf@13,4 piano@16,5 bed_single@20,5", "stored where tapped");
+    check(out.admin.stored === "bed_single@20,5 bookshelf@13,4 piano@16,5 sofa@7,8 table_round@3,7", `stored where tapped (got ${out.admin.stored})`);
     await page.waitFor(`${SPRITES} === ${placements.length}`, 5000, "furniture drawn");
 
     out.admin.collision = await page.evaluate("(() => { $gamePlayer.locate(3, 8); return { up: $gamePlayer.canPass(3, 8, 8), right: $gamePlayer.canPass(3, 8, 6) }; })()");

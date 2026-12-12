@@ -59,9 +59,20 @@ async function press(page, key, vk) {
   await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...k });
 }
 
+// Where the player is and why it might not be moving; attached to a walking timeout.
+const PLAYER_STATE = `JSON.stringify({
+  at: [$gamePlayer.x, $gamePlayer.y], moving: $gamePlayer.isMoving(), canMove: $gamePlayer.canMove(),
+  destination: $gameTemp.isDestinationValid() ? [$gameTemp.destinationX(), $gameTemp.destinationY()] : null,
+  dir4: Input.dir4, seated: !!$gamePlayer._exploreSeat, event: $gameMap.isEventRunning(), message: $gameMessage.isBusy(),
+})`;
+
 async function walkTo(page, x, y) {
   await page.evaluate(`$gameTemp.setDestination(${x}, ${y}); 0`);
-  await page.waitFor(`$gamePlayer.x === ${x} && $gamePlayer.y === ${y} && !$gamePlayer.isMoving()`, 15000, `walked to ${x},${y}`);
+  try {
+    await page.waitFor(`$gamePlayer.x === ${x} && $gamePlayer.y === ${y} && !$gamePlayer.isMoving()`, 15000, `walked to ${x},${y}`);
+  } catch (error) {
+    throw new Error(`${error.message} ${await page.evaluate(PLAYER_STATE).catch(() => "?")}`);
+  }
 }
 
 async function sitOnChair(page) {
