@@ -105,6 +105,8 @@ def _fake_guild(guild_id, name, members=(), plain_members=()):
         get_channel=lambda channel_id: _status_channel if int(channel_id) == STATUS_CHANNEL_ID else None,
         emojis=(),  # the home server gets some below (emoji paintings)
         stickers=(),  # and stickers (sticker posters)
+        voice_channels=[],  # the home server gets two below (voice board)
+        stage_channels=[],
     )
 
 
@@ -239,6 +241,26 @@ def _fake_music_state(guild_id):
 
 
 Explore._get_music_state = _fake_music_state
+
+
+# Voice channels of the home server (voice board). "Lounge" is open to every member; "Staff" only
+# to members with Manage Server (the smoke user, not the peer). People join and leave with
+# /__test/voice/..., which runs the real on_voice_state_update listener.
+class _FakeVoiceBoardChannel:
+    def __init__(self, channel_id, name, position, staff_only=False):
+        self.id, self.name, self.position, self.category = channel_id, name, position, None
+        self.staff_only = staff_only
+        self.members = []
+
+    def permissions_for(self, member):
+        perms = getattr(member, "guild_permissions", None)
+        return SimpleNamespace(view_channel=not self.staff_only or bool(getattr(perms, "manage_guild", False)))
+
+
+VOICE_LOUNGE = _FakeVoiceBoardChannel(9301, "Lounge", 0)
+VOICE_STAFF = _FakeVoiceBoardChannel(9302, "Staff", 1, staff_only=True)
+GUILDS[GUILD_HOME].voice_channels = [VOICE_LOUNGE, VOICE_STAFF]
+_VOICE_CHANNELS = {c.id: c for c in GUILDS[GUILD_HOME].voice_channels}
 
 
 Explore.bot = _FakeBot(Explore.bot)
@@ -419,7 +441,7 @@ _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
-    "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status",
+    "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
 )
 
 
@@ -569,6 +591,46 @@ def _test_music():
         GUILDS[GUILD_HOME].voice_client = None
     listening = bool(body.get("listening")) and music_state["state"] is not None
     GUILDS[GUILD_HOME].get_member(SMOKE_USER_ID).voice = SimpleNamespace(channel=_voice_channel) if listening else None
+    return jsonify({"ok": True})
+
+
+def _voice_state_changed(member):
+    """Like Discord's VOICE_STATE_UPDATE: the real listener resyncs the home server's voice boards."""
+    listener = Explore.ExplorerCommands.on_voice_state_update
+    asyncio.run_coroutine_threadsafe(listener(None, member, None, None), _server_loop).result(10)
+
+
+def _voice_person(user_id):
+    return next((m for c in _VOICE_CHANNELS.values() for m in c.members if m.id == user_id), None)
+
+
+@app.route("/__test/voice/join/<int:channel_id>/<int:user_id>/<name>", methods=["POST"])
+def _test_voice_join(channel_id, user_id, name):
+    """Someone joins a voice channel of the home server (?mute=1, ?deaf=1, ?bot=1)."""
+    _test_voice_leave(user_id, notify=False)
+    member = SimpleNamespace(
+        id=user_id, name=name, display_name=name, bot=request.args.get("bot") == "1", guild=GUILDS[GUILD_HOME],
+        voice=SimpleNamespace(self_mute=request.args.get("mute") == "1", mute=False, self_deaf=request.args.get("deaf") == "1", deaf=False),
+    )
+    _VOICE_CHANNELS[channel_id].members.append(member)
+    _voice_state_changed(member)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/voice/leave/<int:user_id>", methods=["POST"])
+def _test_voice_leave(user_id, notify=True):
+    member = _voice_person(user_id)
+    for channel in _VOICE_CHANNELS.values():
+        channel.members = [m for m in channel.members if m.id != user_id]
+    if member is not None and notify:
+        _voice_state_changed(member)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/voice/tick", methods=["POST"])
+def _test_voice_tick():
+    """One round of the voice board's fallback timer (every 30 s on the real server)."""
+    asyncio.run_coroutine_threadsafe(Explore._sync_space_voice(), _server_loop).result(10)
     return jsonify({"ok": True})
 
 
