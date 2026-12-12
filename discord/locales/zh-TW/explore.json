@@ -117,6 +117,22 @@
         "here": {
             "other": "現在有 {count} 位在裡面"
         },
+        "mascot": "🐾 吉祥物",
+        "mascot_mood": {
+            "happy": "心情很好",
+            "lonely": "好幾天沒人摸了，有點寂寞",
+            "new": "剛搬來，等大家來摸摸",
+            "ok": "有點想念大家"
+        },
+        "mascot_name": {
+            "cat": "煤球",
+            "dog": "阿福",
+            "pig": "嚕嚕",
+            "shiba": "小柴"
+        },
+        "mascot_today": {
+            "other": "今天有 {count} 人摸過牠"
+        },
         "music": "🎵 正在播放",
         "next_unlock": {
             "other": "再 {count} 小時解鎖下一件家具"

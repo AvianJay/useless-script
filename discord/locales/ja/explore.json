@@ -120,6 +120,22 @@
         "here": {
             "other": "いま {count} 人がいます"
         },
+        "mascot": "🐾 マスコット",
+        "mascot_mood": {
+            "happy": "ごきげん",
+            "lonely": "何日もなでてもらえず、ちょっとさみしい",
+            "new": "引っ越してきたばかり。なでてもらうのを待っています",
+            "ok": "みんなのことが少し恋しい"
+        },
+        "mascot_name": {
+            "cat": "すみ",
+            "dog": "ふく",
+            "pig": "ぶうぶう",
+            "shiba": "こしば"
+        },
+        "mascot_today": {
+            "other": "今日 {count} 人になでてもらいました"
+        },
         "music": "🎵 再生中",
         "next_unlock": {
             "other": "あと {count} 時間で次の家具が解放されます"

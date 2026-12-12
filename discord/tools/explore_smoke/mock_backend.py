@@ -399,6 +399,12 @@ def _test_state():
                 "SELECT space_key, user_id, name, is_member FROM explore_space_visits ORDER BY space_key, user_id"
             )
         ]
+    with closing(sqlite3.connect(db_path, timeout=10)) as conn:
+        mascot_pets = [
+            list(row) for row in conn.execute(
+                "SELECT user_id, name, is_member FROM explore_mascot_pets ORDER BY user_id"
+            )
+        ]
     with Explore._session_lock:
         sessions = [
             {"sid": sid, **{key: sess.get(key) for key in ("user_id", "guild_id", "platform")}}
@@ -425,6 +431,8 @@ def _test_state():
         "status_message": Explore.get_server_config(GUILD_HOME, Explore.STATUS_MESSAGE_CONFIG_KEY, None),
         "emoji_fetches": emoji_fetches,
         "sticker_fetches": sticker_fetches,
+        "mascot": Explore.get_space_mascot(GUILD_HOME),
+        "mascot_pets": mascot_pets,
     })
 
 
@@ -442,6 +450,7 @@ _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
+    "mascot_petted", "mascot_state", "mascot_error",
 )
 
 
@@ -484,6 +493,19 @@ def _test_peer_note(text):
 def _test_peer_status():
     """The second player's status text. Body: {"preset", "text"}; an empty body clears it."""
     _peer["client"].emit("status_set", request.get_json(silent=True) or {})
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/peer/mascot-pet", methods=["POST"])
+def _test_peer_mascot_pet():
+    _peer["client"].emit("mascot_pet", {})
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/peer/mascot-settings", methods=["POST"])
+def _test_peer_mascot_settings():
+    """The second player (not an admin) tries to change the mascot. Body: the settings."""
+    _peer["client"].emit("mascot_settings", request.get_json(silent=True) or {})
     return jsonify({"ok": True})
 
 
@@ -557,6 +579,25 @@ def _test_growth(minutes):
         )
         conn.commit()
     return jsonify({"ok": True})
+
+
+@app.route("/__test/mascot", methods=["POST"])
+def _test_mascot():
+    """The home space's mascot before the test. Body: {"species", "name", "hidden", "pets_total", "last_pet_hours_ago"}."""
+    body = request.get_json(silent=True) or {}
+    hours = body.get("last_pet_hours_ago")
+    with Explore.db.get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO explore_space_mascot (space_key, species, name, hidden, pets_total, last_pet_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                Explore._space_key(GUILD_HOME), body.get("species", "shiba"), body.get("name"),
+                1 if body.get("hidden") else 0, int(body.get("pets_total", 0)),
+                None if hours is None else time.time() - float(hours) * 3600,
+            ),
+        )
+        conn.commit()
+    return jsonify({"ok": True, "mascot": Explore.get_space_mascot(GUILD_HOME)})
 
 
 @app.route("/__test/growth/tick", methods=["POST"])
