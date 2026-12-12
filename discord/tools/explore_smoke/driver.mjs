@@ -5,8 +5,8 @@
 // A scenario default-exports `async (page) => result`. The driver prints
 // {"result": ..., "errors": [...]} and exits 0 (clean), 2 (page errors) or 1 (scenario failed).
 // Needs Node 22+ and Chrome/Chromium; set CHROME_PATH when it is not in a default location.
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -129,7 +129,17 @@ try {
   console.log(JSON.stringify({ errors, failed: requests.filter((r) => r.status >= 400) }, null, 1));
   exitCode = 1;
 } finally {
-  proc.kill();
+  // Kill the whole Chrome tree (renderers keep the profile open on Windows), then delete the
+  // profile: every run gets a fresh one of about 80 MB, which used to pile up in the temp folder.
+  try {
+    if (process.platform === "win32") execFileSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+    else proc.kill("SIGKILL");
+  } catch (_) {}
   await sleep(300);
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (e) {
+    console.error(`could not delete the Chrome profile ${profile}: ${e.message}`);
+  }
   process.exit(exitCode);
 }

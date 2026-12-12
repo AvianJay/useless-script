@@ -10,6 +10,14 @@ export const PORT = Number(process.env.SMOKE_PORT || 8766);
 export const ORIGIN = `http://127.0.0.1:${PORT}`;
 export const RUN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "explore-smoke-"));
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The run folder (database and backend log) is kept when a scenario fails, to read backend.log;
+// a passing run deletes it on exit unless SMOKE_KEEP=1.
+process.on("exit", (code) => {
+  if (code !== 0 || process.env.SMOKE_KEEP) return;
+  try {
+    fs.rmSync(RUN_DIR, { recursive: true, force: true });
+  } catch (_) {}
+});
 
 const DB_PATH = path.join(RUN_DIR, "explore.db");
 let backend = null;

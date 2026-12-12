@@ -64,6 +64,7 @@ node driver.mjs scenarios/stickers.mjs
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
 - `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move` 與 `stickers` 會把截圖存到這裡
+- `SMOKE_KEEP=1`：通過時也保留暫存資料夾（資料庫與 `backend.log`）；預設只有失敗時保留。headless Chrome 的設定檔每次跑完都會刪掉
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
 ## 運作方式
