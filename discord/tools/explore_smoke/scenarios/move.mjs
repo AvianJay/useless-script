@@ -61,6 +61,7 @@ export default async (page) => {
     out.choose = await page.evaluate(`({ tool: ${SNAP}.tool, text: ${TOOL_TEXT} })`);
     check(out.choose.tool && out.choose.tool.type === "move" && out.choose.tool.objectId === undefined, "the move tool starts by choosing");
     await page.evaluate(tap(8, 8));
+    await page.waitFor(`${SPRITE(sofa.id)}.opacity < 255`, 3000, "carried sofa faded"); // on the sprite's next update
     out.carry = await page.evaluate(`({ tool: ${SNAP}.tool, text: ${TOOL_TEXT}, opacity: ${SPRITE(sofa.id)}.opacity })`);
     check(out.carry.tool.objectId === sofa.id && out.carry.tool.itemId === "sofa", "tapping the sofa picks it up");
     check(out.carry.opacity < 255 && out.carry.text.includes("沙發"), `the carried sofa is faded and named (got ${JSON.stringify(out.carry)})`);
@@ -85,6 +86,7 @@ export default async (page) => {
       return moved.x === 8 && moved.y === 5;
     }, 10000, "sofa stored at its new spot");
     await page.waitFor(`${SNAP}.objects.some((o) => o.item_id === 'sofa' && o.x === 8 && o.y === 5)`, 5000, "the browser moved it");
+    await page.waitFor(`${SPRITE(sofa.id)} && ${SPRITE(sofa.id)}.opacity === 255`, 3000, "drawn normally again");
     out.after = await page.evaluate(`({ tool: ${SNAP}.tool, opacity: ${SPRITE(sofa.id)}.opacity, seat: ExploreRooms.seatAt(9, 5), oldSeat: ExploreRooms.seatAt(8, 8) })`);
     check(out.after.tool.type === "move" && out.after.tool.objectId === undefined && out.after.opacity === 255, "back to choosing, drawn normally");
     check(out.after.seat && !out.after.oldSeat, "its seats moved with it");
