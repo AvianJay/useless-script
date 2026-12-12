@@ -627,6 +627,8 @@ def _default_explore_server_config() -> dict:
         "invite_link": None,
         # 預設只有管理員能佈置空間；管理員可以在遊戲裡開放給成員。
         "member_decor": False,
+        # 語音看板顯示誰在語音頻道（只給看得到那些頻道的成員）；管理員可以在看板的卡片裡關掉。
+        "voice_board": True,
     }
 
 
@@ -638,6 +640,7 @@ def _normalize_explore_server_config(value) -> dict:
     config_value["is_public"] = bool(config_value.get("is_public"))
     config_value["require_join"] = bool(config_value.get("require_join"))
     config_value["member_decor"] = bool(config_value.get("member_decor"))
+    config_value["voice_board"] = bool(config_value.get("voice_board", True))
     invite_link = str(config_value.get("invite_link") or "").strip()
     config_value["invite_link"] = invite_link or None
     return config_value
@@ -1771,6 +1774,7 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             "emoji": bool(entry.get("emoji")),  # 掛畫：擺的時候要選一個伺服器的表情符號
             # 貼圖海報：擺的時候要選一個伺服器的貼圖（和 emoji 同時寫的話算掛畫）
             "sticker": bool(entry.get("sticker")) and not bool(entry.get("emoji")),
+            "voice": bool(entry.get("voice")),  # 語音看板：顯示誰在這個伺服器的語音頻道
         }
     return catalog
 
@@ -1975,6 +1979,7 @@ def _build_space_decor_payload(guild_id, user_id, guild_ids, server: dict) -> di
         "can_manage": is_admin,
         "space_limit": SPACE_OBJECT_LIMIT,
         "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
+        "voice_board": bool(server.get("voice_board", True)),
     }
 
 
@@ -2202,13 +2207,14 @@ async def _growth_loop() -> None:
 
 
 def _ensure_background_tasks() -> None:
-    """第一位玩家連上來時才開始計時（共同成長、自動風琴）；那時伺服器的事件迴圈一定在跑。"""
+    """第一位玩家連上來時才開始計時（共同成長、自動風琴、語音看板）；那時伺服器的事件迴圈一定在跑。"""
     global _background_tasks_started
     if _background_tasks_started:
         return
     _background_tasks_started = True
     sio.start_background_task(_growth_loop)
     sio.start_background_task(_space_music_loop)
+    sio.start_background_task(_space_voice_loop)
 
 
 # --- 最近來過的人（門牌卡片） ---
@@ -2610,21 +2616,33 @@ def _space_music_signature(payload: dict) -> tuple:
     )
 
 
-async def _music_channel_viewer(guild_id, user_id) -> bool:
-    """玩家看得到 bot 正在播放的語音頻道：是伺服器成員，而且有「檢視頻道」權限。"""
+async def _space_viewer_member(guild_id, user_id):
+    """算頻道權限用的 Member；快取裡沒有時向 Discord 查一次（每個程序每人只查一次），查不到回傳 None。"""
     try:
         gid, uid = str(int(guild_id)), str(int(user_id))
     except (TypeError, ValueError):
-        return False
+        return None
     guild = bot.get_guild(int(gid))
-    channel = getattr(getattr(guild, "voice_client", None), "channel", None)
-    if channel is None:
-        return False
+    if guild is None:
+        return None
     member = guild.get_member(int(uid))
     if member is None and (gid, uid) not in _music_member_lookups:
         # bot 開機時不載入全部成員；第一次遇到時向 Discord 查一次（查到會放進快取），之後不再查
         _music_member_lookups.add((gid, uid))
         _is_member, member = await _lookup_guild_member(gid, uid)
+    return member
+
+
+async def _music_channel_viewer(guild_id, user_id) -> bool:
+    """玩家看得到 bot 正在播放的語音頻道：是伺服器成員，而且有「檢視頻道」權限。"""
+    try:
+        guild = bot.get_guild(int(guild_id))
+    except (TypeError, ValueError):
+        return False
+    channel = getattr(getattr(guild, "voice_client", None), "channel", None)
+    if channel is None:
+        return False
+    member = await _space_viewer_member(guild_id, user_id)
     if member is None:
         return False
     try:
@@ -2677,6 +2695,134 @@ async def _space_music_loop() -> None:
             await _sync_space_music()
         except Exception as exc:
             log(f"Explore space music sync failed: {exc}", level=logging.WARNING, module_name="Explore")
+
+
+# --- 語音看板：伺服器空間裡顯示誰在語音頻道 ---
+# 擁有者在 2026-12-12 同意顯示「在語音頻道但沒開 Activity」的人（提案第 9 節第 5 題），預設開或關交給我：
+# - 每個人只看得到自己在 Discord 裡看得到的語音頻道（檢視頻道權限），和 Discord 側欄看到的一樣；
+#   其他伺服器來的訪客看不到名單。bot 不列出。
+# - 要有人在空間裡擺了語音看板才會送；管理員可以關掉（explore_config 的 voice_board，預設開）。
+# - 不記錄任何東西：只在記憶體裡記上次送給每條連線的內容，一樣就不再送。
+SPACE_VOICE_TICK_SECONDS = 30  # 進出語音頻道會馬上送；這是補漏（頻道權限、暱稱改了）的週期
+VOICE_CHANNEL_LIMIT = 8
+VOICE_MEMBER_LIMIT = 12  # 每個頻道最多列幾個名字，其餘只算人數
+VOICE_NAME_MAX = 32
+VOICE_CHANNEL_NAME_MAX = 40
+_space_voice_sent: dict[str, str] = {}  # sid -> 上次送給這條連線的內容
+
+
+def space_has_voice_board(guild_id) -> bool:
+    catalog = _get_furniture_catalog()
+    return any(catalog[o["item_id"]].get("voice") for o in get_space_objects(guild_id))
+
+
+def _guild_voice_channels(guild) -> list:
+    """語音與舞台頻道，大致照 Discord 側欄的順序（沒有分類的在前，再依分類、頻道的位置）。"""
+    channels = list(getattr(guild, "voice_channels", None) or ()) + list(getattr(guild, "stage_channels", None) or ())
+
+    def order(channel):
+        category = getattr(channel, "category", None)
+        return (getattr(category, "position", -1) if category is not None else -1, getattr(channel, "position", 0), int(channel.id))
+
+    return sorted(channels, key=order)
+
+
+def _voice_member_entry(member) -> dict:
+    state = getattr(member, "voice", None)
+    return {
+        "user_id": str(member.id),
+        "name": str(getattr(member, "display_name", None) or getattr(member, "name", None) or "")[:VOICE_NAME_MAX],
+        "muted": bool(getattr(state, "self_mute", False) or getattr(state, "mute", False)),
+        "deafened": bool(getattr(state, "self_deaf", False) or getattr(state, "deaf", False)),
+    }
+
+
+def _space_voice_view(guild, viewer) -> dict:
+    """viewer 看得到的語音頻道裡有誰（不含 bot、沒有人的頻道不列）。"""
+    channels, total = [], 0
+    for channel in _guild_voice_channels(guild):
+        try:
+            if not getattr(channel.permissions_for(viewer), "view_channel", False):
+                continue
+        except Exception:
+            continue
+        people = [m for m in (getattr(channel, "members", None) or ()) if not getattr(m, "bot", False)]
+        if not people:
+            continue
+        total += len(people)
+        people.sort(key=lambda m: (str(getattr(m, "display_name", None) or "").lower(), int(m.id)))
+        channels.append({
+            "id": str(channel.id),
+            "name": str(getattr(channel, "name", None) or "")[:VOICE_CHANNEL_NAME_MAX],
+            "members": [_voice_member_entry(m) for m in people[:VOICE_MEMBER_LIMIT]],
+            "more": max(0, len(people) - VOICE_MEMBER_LIMIT),
+        })
+    return {
+        "channels": channels[:VOICE_CHANNEL_LIMIT],
+        "more_channels": max(0, len(channels) - VOICE_CHANNEL_LIMIT),
+        "total": total,
+    }
+
+
+async def _space_voice_payload(guild_id: str, user_id, guild_ids, token) -> dict:
+    """送給一位玩家的語音看板內容：關掉時只有 enabled: False，不是成員時 visible: False。"""
+    server = get_explore_server(int(guild_id)) or {}
+    if not server.get("voice_board", True):
+        return {"guild_id": guild_id, "enabled": False}
+    hidden = {"guild_id": guild_id, "enabled": True, "visible": False}
+    if not (_auth_token_valid(token) and _is_explore_server_member(guild_id, set(guild_ids or ()))):
+        return hidden
+    guild = bot.get_guild(int(guild_id))
+    member = await _space_viewer_member(guild_id, user_id)
+    if guild is None or member is None:
+        return hidden
+    return {"guild_id": guild_id, "enabled": True, "visible": True, **_space_voice_view(guild, member)}
+
+
+async def _sync_space_voice(guild_id=None, sid=None, force: bool = False) -> None:
+    """
+    讓伺服器空間裡的語音看板和語音頻道一致，內容變了才送 space_voice。空間裡沒有語音看板時什麼都不送。
+    guild_id、sid 都是 None 時檢查所有伺服器空間（大廳不算）。force：不管之前送過什麼都送一次。
+    """
+    with _session_lock:
+        targets = [
+            (target_sid, str(sess.get("guild_id")), sess.get("user_id"), list(sess.get("guild_ids") or []), sess.get("auth_token"))
+            for target_sid, sess in socket_sessions.items()
+            if str(sess.get("guild_id") or "").isdigit()
+            and (guild_id is None or str(sess.get("guild_id")) == str(guild_id))
+            and (sid is None or target_sid == sid)
+        ]
+        live = set(socket_sessions)
+    for gone in [target_sid for target_sid in _space_voice_sent if target_sid not in live]:
+        _space_voice_sent.pop(gone, None)
+
+    boards: dict[str, bool] = {}
+    for target_sid, gid, user_id, guild_ids, token in targets:
+        if gid not in boards:
+            boards[gid] = await asyncio.to_thread(space_has_voice_board, gid)
+        if not boards[gid]:
+            _space_voice_sent.pop(target_sid, None)  # 之後擺了看板要重新送
+            continue
+        payload = await _space_voice_payload(gid, user_id, guild_ids, token)
+        signature = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        if _space_voice_sent.get(target_sid) == signature and not force:
+            continue
+        _space_voice_sent[target_sid] = signature
+        await sio.emit("space_voice", payload, to=target_sid)
+
+
+async def _sync_space_voice_safely(guild_id=None, sid=None, force: bool = False) -> None:
+    try:
+        await _sync_space_voice(guild_id, sid=sid, force=force)
+    except Exception as exc:
+        log(f"Explore voice board sync failed: {exc}", level=logging.WARNING, module_name="Explore")
+
+
+async def _space_voice_loop() -> None:
+    """每 30 秒一次補漏：頻道權限、暱稱改了，或漏掉的語音事件。"""
+    while True:
+        await sio.sleep(SPACE_VOICE_TICK_SECONDS)
+        await _sync_space_voice_safely()
 
 
 def _find_user_music_guild(user_id: int):
@@ -3816,6 +3962,8 @@ async def on_join(sid, data=None):
 
     # 自動風琴：每次進空間都告訴他現在的狀態（大廳不算，_sync_space_music 會略過）
     await _sync_space_music(guild_id, sid=sid, force=True)
+    # 語音看板：有擺看板的空間，進來時告訴他現在誰在語音頻道
+    await _sync_space_voice_safely(guild_id, sid=sid, force=True)
 
     if guild_id != "world":
         # 最近來過的人：成員記名字，其他伺服器的訪客只記有來過（選擇不被列出的人不記）
@@ -4016,6 +4164,9 @@ async def on_object_place(sid, data=None):
         return
     _mark_space_active(guild_id, sess["user_id"])
     await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
+    if item and item.get("voice"):
+        # 剛擺好的語音看板：房間裡每個人馬上拿到內容（之前沒有看板時什麼都沒送）
+        await _sync_space_voice_safely(guild_id, force=True)
 
 
 @sio.on("object_move")
@@ -4188,9 +4339,18 @@ async def on_decor_settings(sid, data=None):
         await _emit_decor_error(sid, guild_id, "forbidden")
         return
     payload = data if isinstance(data, dict) else {}
-    member_decor = bool(payload.get("member_decor"))
-    await asyncio.to_thread(_update_explore_server_config, int(guild_id), member_decor=member_decor)
-    await sio.emit("space_settings", {"guild_id": guild_id, "member_decor": member_decor}, room=guild_id)
+    # 只改有送來的設定（舊版遊戲只送 member_decor；語音看板的卡片只送 voice_board）
+    changes = {key: bool(payload[key]) for key in ("member_decor", "voice_board") if key in payload}
+    if not changes:
+        return
+    saved = await asyncio.to_thread(_update_explore_server_config, int(guild_id), **changes)
+    await sio.emit(
+        "space_settings",
+        {"guild_id": guild_id, "member_decor": bool(saved.get("member_decor")), "voice_board": bool(saved.get("voice_board", True))},
+        room=guild_id,
+    )
+    if "voice_board" in changes:
+        await _sync_space_voice_safely(guild_id, force=True)
 
 
 async def _emit_note_error(sid, guild_id: str, code: str) -> None:
@@ -4942,6 +5102,13 @@ async def explore_command(interaction: discord.Interaction):
 class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-settings", i18n_key="cmd.explore.explore_settings.root.name")):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        """語音看板：有人進出語音頻道、靜音時，空間裡的看板馬上跟著變（沒有人在那個空間就什麼都不做）。"""
+        guild = getattr(member, "guild", None)
+        if guild is not None:
+            await _sync_space_voice_safely(str(guild.id))
 
     @commands.Cog.listener()
     async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent):

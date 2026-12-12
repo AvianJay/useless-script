@@ -681,7 +681,7 @@ class SpaceObjectTests(ExploreBackendTestCase):
         await Explore.on_decor_settings(self.join(self.ADMIN), {"member_decor": True})
         self.assertTrue(Explore.get_explore_server(int(self.GUILD))["member_decor"])
         settings = self.emitted("space_settings")
-        self.assertEqual(settings[0].args[1], {"guild_id": self.GUILD, "member_decor": True})
+        self.assertEqual(settings[0].args[1], {"guild_id": self.GUILD, "member_decor": True, "voice_board": True})
         self.assertEqual(settings[0].kwargs["room"], self.GUILD)
 
     async def test_space_endpoint_returns_objects_and_rights(self):
@@ -716,7 +716,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        plain = {"wall": False, "emoji": False, "sticker": False}
+        plain = {"wall": False, "emoji": False, "sticker": False, "voice": False}
         self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertFalse(catalog["bookshelf"]["seat"])
@@ -724,16 +724,21 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         # 掛畫：掛在牆上、要選表情符號，一開始就能擺
         self.assertEqual(
             catalog["emoji_frame"],
-            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False},
+            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False, "voice": False},
         )
         # 貼圖海報：一樣掛在牆上，要選貼圖
         self.assertEqual(
             catalog["sticker_poster"],
-            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True},
+            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True, "voice": False},
+        )
+        # 語音看板：掛在牆上、兩格寬
+        self.assertEqual(
+            catalog["voice_board"],
+            {"id": "voice_board", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": False, "voice": True},
         )
         self.assertEqual(
-            [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"]],
-            ["emoji_frame", "sticker_poster"],
+            [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"] or item["voice"]],
+            ["emoji_frame", "sticker_poster", "voice_board"],
         )
 
     def test_game_catalog_unlocks(self):
@@ -755,7 +760,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
             self.assertEqual(
                 Explore._load_furniture_catalog(str(path)),
-                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False}},
+                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False, "voice": False}},
             )
             # 同時寫 emoji 和 sticker 的算掛畫，不會兩種都要
             path.write_text('{"items": [{"id": "both", "emoji": true, "sticker": true}]}', encoding="utf-8")
@@ -1998,7 +2003,7 @@ class GrowthTests(ExploreBackendTestCase):
         with patch.object(Explore, "_background_tasks_started", False), patch.object(Explore.sio, "start_background_task", start):
             _real_ensure_background_tasks()
             _real_ensure_background_tasks()
-        self.assertEqual([call.args[0] for call in start.call_args_list], [Explore._growth_loop, Explore._space_music_loop])
+        self.assertEqual([call.args[0] for call in start.call_args_list], [Explore._growth_loop, Explore._space_music_loop, Explore._space_voice_loop])
 
 
 class CurrencyNameTests(ExploreBackendTestCase):
@@ -2508,6 +2513,210 @@ class SpaceMusicTests(ExploreBackendTestCase):
         Explore.socket_sessions.pop("sid-2")
         await Explore._sync_space_music()
         self.assertNotIn("sid-2", Explore._space_music_sent)
+
+
+def fake_voice_member(user_id, name, *, bot=False, self_mute=False, mute=False, self_deaf=False, deaf=False):
+    voice = SimpleNamespace(self_mute=self_mute, mute=mute, self_deaf=self_deaf, deaf=deaf)
+    return SimpleNamespace(id=int(user_id), display_name=name, name=name.lower(), bot=bot, voice=voice)
+
+
+class VoiceBoardTests(ExploreBackendTestCase):
+    """語音看板：空間裡顯示誰在語音頻道；每個人只看得到自己在 Discord 看得到的頻道。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1},
+        "voice_board": {"id": "voice_board", "fw": 2, "fh": 1, "wall": True, "voice": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        Explore._space_voice_sent.clear()
+        Explore._music_member_lookups.clear()
+        self.addCleanup(Explore._space_voice_sent.clear)
+        self.addCleanup(Explore._music_member_lookups.clear)
+        self.bob = fake_voice_member(11, "bob", self_mute=True)
+        self.lounge = SimpleNamespace(
+            id=501, name="Lounge", position=0, category=None,
+            members=[fake_voice_member(12, "Zed"), self.bob, fake_voice_member(13, "alice", deaf=True), fake_voice_member(99, "Yee", bot=True)],
+            permissions_for=lambda member: SimpleNamespace(view_channel=True),
+        )
+        # 只有管理員看得到的頻道
+        self.staff = SimpleNamespace(
+            id=502, name="Staff", position=1, category=None,
+            members=[fake_voice_member(14, "mod")],
+            permissions_for=lambda member: SimpleNamespace(view_channel=member.id == int(self.ADMIN)),
+        )
+        self.empty = SimpleNamespace(id=503, name="Empty", position=2, category=None, members=[],
+                                     permissions_for=lambda member: SimpleNamespace(view_channel=True))
+        self.stage = SimpleNamespace(id=504, name="Stage", position=0, category=SimpleNamespace(position=5),
+                                     members=[fake_voice_member(15, "speaker")],
+                                     permissions_for=lambda member: SimpleNamespace(view_channel=True))
+        self.viewers = {uid: SimpleNamespace(id=uid) for uid in (1, 2)}  # 3 是其他伺服器的訪客
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD), voice_channels=[self.empty, self.staff, self.lounge], stage_channels=[self.stage],
+            get_member=lambda uid: self.viewers.get(int(uid)),
+        )
+        self.lookup = AsyncMock(return_value=(False, None))
+        fake_bot = SimpleNamespace(get_guild=lambda gid: self.guild if int(gid) == int(self.GUILD) else None)
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_furniture_catalog", dict(self.CATALOG)),
+            (Explore, "_space_map_size", (23, 13)),
+            (Explore, "_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+            (Explore, "_lookup_guild_member", self.lookup),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def join(self, user_id, *, member=True):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD, token=f"tok-{user_id}")
+        Explore.socket_sessions[sid]["guild_ids"] = [self.GUILD] if member else []
+        return sid
+
+    def hang_board(self):
+        Explore.place_space_object(self.GUILD, self.ADMIN, "voice_board", 3, 1, is_admin=True)
+
+    def sent(self):
+        return {call.kwargs["to"]: call.args[1] for call in self.emitted("space_voice")}
+
+    def test_view_lists_people_in_the_channels_the_viewer_can_see(self):
+        admin = Explore._space_voice_view(self.guild, self.viewers[1])
+        self.assertEqual([c["name"] for c in admin["channels"]], ["Lounge", "Staff", "Stage"])  # 空的頻道不列
+        self.assertEqual(admin["total"], 5)  # bot 不算
+        self.assertEqual(
+            admin["channels"][0]["members"],
+            [
+                {"user_id": "13", "name": "alice", "muted": False, "deafened": True},
+                {"user_id": "11", "name": "bob", "muted": True, "deafened": False},
+                {"user_id": "12", "name": "Zed", "muted": False, "deafened": False},
+            ],
+        )
+        member = Explore._space_voice_view(self.guild, self.viewers[2])
+        self.assertEqual([c["name"] for c in member["channels"]], ["Lounge", "Stage"])  # 看不到 Staff
+        self.assertEqual(member["total"], 4)
+
+    def test_view_limits_names_and_channels(self):
+        with patch.object(Explore, "VOICE_MEMBER_LIMIT", 2), patch.object(Explore, "VOICE_CHANNEL_LIMIT", 1):
+            view = Explore._space_voice_view(self.guild, self.viewers[1])
+        self.assertEqual(len(view["channels"]), 1)
+        self.assertEqual((len(view["channels"][0]["members"]), view["channels"][0]["more"]), (2, 1))
+        self.assertEqual((view["more_channels"], view["total"]), (2, 5))
+
+    async def test_nothing_is_sent_without_a_voice_board(self):
+        self.join(self.ADMIN)
+        Explore.place_space_object(self.GUILD, self.ADMIN, "chair", 3, 4, is_admin=True)
+        await Explore._sync_space_voice(force=True)
+        self.assertEqual(self.sent(), {})
+
+    async def test_each_player_gets_only_what_they_can_see(self):
+        self.hang_board()
+        self.join(self.ADMIN)
+        self.join("2")
+        self.join("3", member=False)  # 其他伺服器的訪客（公開空間）
+        await Explore._sync_space_voice()
+
+        sent = self.sent()
+        self.assertEqual([c["name"] for c in sent["sid-1"]["channels"]], ["Lounge", "Staff", "Stage"])
+        self.assertEqual([c["name"] for c in sent["sid-2"]["channels"]], ["Lounge", "Stage"])
+        self.assertEqual(sent["sid-3"], {"guild_id": self.GUILD, "enabled": True, "visible": False})
+        self.assertTrue(sent["sid-1"]["visible"] and sent["sid-1"]["enabled"])
+
+    async def test_people_no_longer_in_the_server_see_nothing(self):
+        # bot 的快取裡還有這個人，但他的 Discord 伺服器清單裡已經沒有這個伺服器（例如剛退出）
+        self.hang_board()
+        self.join("2", member=False)
+        await Explore._sync_space_voice()
+        self.assertEqual(self.sent()["sid-2"], {"guild_id": self.GUILD, "enabled": True, "visible": False})
+
+    async def test_members_the_bot_cannot_find_see_nothing(self):
+        self.hang_board()
+        self.join("7")  # 名單上是成員，但 bot 查不到這個人
+        await Explore._sync_space_voice()
+        self.assertEqual(self.sent()["sid-7"]["visible"], False)
+        self.lookup.assert_awaited_once()
+        await Explore._sync_space_voice(force=True)
+        self.lookup.assert_awaited_once()  # 每個程序只查一次
+
+    async def test_expired_logins_see_nothing(self):
+        self.hang_board()
+        sid = self.join(self.ADMIN)
+        Explore.auth_tokens[Explore.socket_sessions[sid]["auth_token"]]["expires_at"] = time.time() - 1
+        await Explore._sync_space_voice()
+        self.assertEqual(self.sent()["sid-1"]["visible"], False)
+
+    async def test_only_changes_are_sent_again(self):
+        self.hang_board()
+        self.join("2")
+        await Explore._sync_space_voice()
+        await Explore._sync_space_voice()
+        self.assertEqual(len(self.emitted("space_voice")), 1)
+
+        self.bob.voice.self_mute = False  # bob 解除靜音
+        await Explore._sync_space_voice()
+        self.assertEqual(len(self.emitted("space_voice")), 2)
+        self.assertFalse(self.emitted("space_voice")[-1].args[1]["channels"][0]["members"][1]["muted"])
+
+        await Explore._sync_space_voice(sid="sid-2", force=True)
+        self.assertEqual(len(self.emitted("space_voice")), 3)
+
+    async def test_placing_a_board_sends_it_to_the_room(self):
+        admin = self.join(self.ADMIN)
+        self.join("2")
+        await Explore.on_object_place(admin, {"item_id": "voice_board", "x": 3, "y": 1})
+        self.assertEqual(sorted(self.sent()), ["sid-1", "sid-2"])
+
+    async def test_admins_can_turn_it_off_and_no_names_are_sent(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        self.hang_board()
+        admin = self.join(self.ADMIN)
+        member = self.join("2")
+
+        await Explore.on_decor_settings(member, {"voice_board": False})
+        self.assertEqual([c.args[1]["code"] for c in self.emitted("decor_error")], ["forbidden"])
+        self.assertTrue(Explore.get_explore_server(int(self.GUILD))["voice_board"])
+
+        await Explore.on_decor_settings(admin, {"voice_board": False})
+        server = Explore.get_explore_server(int(self.GUILD))
+        self.assertEqual((server["voice_board"], server["member_decor"]), (False, True))  # 成員佈置不受影響
+        self.assertEqual(
+            self.emitted("space_settings")[-1].args[1],
+            {"guild_id": self.GUILD, "member_decor": True, "voice_board": False},
+        )
+        self.assertEqual(self.sent(), {sid: {"guild_id": self.GUILD, "enabled": False} for sid in ("sid-1", "sid-2")})
+
+        await Explore.on_decor_settings(admin, {"voice_board": True})
+        self.assertTrue(self.sent()["sid-2"]["visible"])
+
+    async def test_old_clients_settings_leave_the_board_alone(self):
+        admin = self.join(self.ADMIN)
+        Explore._update_explore_server_config(int(self.GUILD), voice_board=False)
+        await Explore.on_decor_settings(admin, {"member_decor": True})
+        self.assertEqual(Explore.get_explore_server(int(self.GUILD))["voice_board"], False)
+        before = len(self.emitted("space_settings"))
+        await Explore.on_decor_settings(admin, {})
+        self.assertEqual(len(self.emitted("space_settings")), before)
+
+    def test_board_is_on_by_default(self):
+        self.assertTrue(Explore._normalize_explore_server_config({})["voice_board"])
+        self.assertTrue(Explore._normalize_explore_server_config({"member_decor": True})["voice_board"])  # 舊的設定
+        self.assertFalse(Explore._normalize_explore_server_config({"voice_board": False})["voice_board"])
+        server = Explore.get_explore_server(int(self.GUILD))
+        self.assertTrue(Explore._build_space_decor_payload(self.GUILD, self.ADMIN, {self.GUILD}, server)["voice_board"])
+
+    async def test_voice_state_updates_resync_that_space(self):
+        with patch.object(Explore, "_sync_space_voice", AsyncMock()) as sync:
+            member = SimpleNamespace(guild=SimpleNamespace(id=int(self.GUILD)))
+            await Explore.ExplorerCommands.on_voice_state_update(SimpleNamespace(), member, None, None)
+        sync.assert_awaited_once_with(self.GUILD, sid=None, force=False)
+
+    async def test_sync_errors_are_logged_not_raised(self):
+        with patch.object(Explore, "_sync_space_voice", AsyncMock(side_effect=RuntimeError("boom"))), \
+                patch.object(Explore, "log") as fake_log:
+            await Explore._sync_space_voice_safely(self.GUILD)
+        fake_log.assert_called_once()
 
 
 class VisitTests(ExploreBackendTestCase):
