@@ -27,7 +27,7 @@ finally:
 import database
 import explore_metrics
 
-_real_ensure_growth_task = Explore._ensure_growth_task
+_real_ensure_background_tasks = Explore._ensure_background_tasks
 
 
 class FakeEconomy:
@@ -127,8 +127,8 @@ class ExploreBackendTestCase(unittest.IsolatedAsyncioTestCase):
             (Explore.sio, "enter_room", AsyncMock()),
             (Explore.sio, "leave_room", AsyncMock()),
             (Explore.sio, "disconnect", AsyncMock()),
-            # 共同成長的計時迴圈要在真的伺服器裡才跑；測試直接呼叫 _growth_tick
-            (Explore, "_ensure_growth_task", lambda: None),
+            # 計時迴圈（共同成長、自動風琴）要在真的伺服器裡才跑；測試直接呼叫 _growth_tick／_sync_space_music
+            (Explore, "_ensure_background_tasks", lambda: None),
         ):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -1413,12 +1413,12 @@ class GrowthTests(ExploreBackendTestCase):
         self.assertEqual(space["growth"], {"minutes": 42})
         self.assertIsNone(lobby["growth"])
 
-    async def test_the_timer_starts_once(self):
+    async def test_the_timers_start_once(self):
         start = MagicMock()
-        with patch.object(Explore, "_growth_task_started", False), patch.object(Explore.sio, "start_background_task", start):
-            _real_ensure_growth_task()
-            _real_ensure_growth_task()
-        start.assert_called_once_with(Explore._growth_loop)
+        with patch.object(Explore, "_background_tasks_started", False), patch.object(Explore.sio, "start_background_task", start):
+            _real_ensure_background_tasks()
+            _real_ensure_background_tasks()
+        self.assertEqual([call.args[0] for call in start.call_args_list], [Explore._growth_loop, Explore._space_music_loop])
 
 
 class CurrencyNameTests(ExploreBackendTestCase):
@@ -1778,6 +1778,156 @@ class BridgePermissionTests(ExploreBackendTestCase):
             self.assertIsNone(Explore._get_chat_bridge_channel(self.GUILD))
             await Explore._forward_chat_to_discord(self.GUILD, "p", "hi", "2")
         other.send.assert_not_awaited()
+
+
+class SpaceMusicTests(ExploreBackendTestCase):
+    """自動風琴：空間裡跟著 Yee 在這個伺服器播放的音樂；只有看得到那個語音頻道的成員收得到曲名。"""
+
+    GUILD = "111"
+    SONG = {
+        "title": "Yee Song", "author": "Dino", "thumbnail": "/api/explore/music/thumbnail/abc",
+        "url": "https://example.com/yee", "current": 42, "is_paused": False, "is_radio": False,
+    }
+
+    def setUp(self):
+        super().setUp()
+        Explore._space_music_sent.clear()
+        Explore._music_member_lookups.clear()
+        self.addCleanup(Explore._space_music_sent.clear)
+        self.addCleanup(Explore._music_member_lookups.clear)
+        self.state = dict(self.SONG)
+        # 2 看得到語音頻道；4 是成員但看不到；5 不是成員
+        self.can_view = {"2": True, "4": False}
+        self.members = {int(uid): SimpleNamespace(id=int(uid)) for uid in self.can_view}
+        channel = SimpleNamespace(
+            id=777, permissions_for=lambda member: SimpleNamespace(view_channel=self.can_view[str(member.id)])
+        )
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD), voice_client=SimpleNamespace(channel=channel),
+            get_member=lambda uid: self.members.get(int(uid)),
+        )
+        self.lookup = AsyncMock(return_value=(False, None))
+        fake_bot = SimpleNamespace(get_guild=lambda gid: self.guild if int(gid) == int(self.GUILD) else None)
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_get_music_state", lambda gid: dict(self.state) if self.state and int(gid) == int(self.GUILD) else None),
+            (Explore, "_lookup_guild_member", self.lookup),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for uid in ("2", "4", "5"):
+            self.add_session(f"sid-{uid}", uid, room=self.GUILD, token=f"tok-{uid}")
+
+    def sent(self):
+        return {call.kwargs["to"]: call.args[1] for call in self.emitted("space_music")}
+
+    async def test_only_members_who_can_see_the_voice_channel_get_the_song(self):
+        await Explore._sync_space_music()
+
+        self.assertEqual(list(self.sent()), ["sid-2"])
+        self.assertEqual(self.sent()["sid-2"], {
+            "guild_id": self.GUILD, "playing": True, "title": "Yee Song", "author": "Dino",
+            "thumbnail": "/api/explore/music/thumbnail/abc", "url": "https://example.com/yee",
+            "is_paused": False, "is_radio": False,
+        })  # 沒有播放進度：每一輪都會變，也用不到
+
+    async def test_nothing_is_sent_again_until_something_changes(self):
+        await Explore._sync_space_music()
+        await Explore._sync_space_music()
+        self.assertEqual(len(self.emitted("space_music")), 1)
+
+        self.state["current"] = 99  # 播放進度不算變化
+        await Explore._sync_space_music()
+        self.assertEqual(len(self.emitted("space_music")), 1)
+
+        self.state["is_paused"] = True
+        await Explore._sync_space_music()
+        self.state = dict(self.SONG, title="Next Song")
+        await Explore._sync_space_music()
+        self.state = None
+        await Explore._sync_space_music()
+        events = [call.args[1] for call in self.emitted("space_music")]
+        self.assertEqual(
+            [(event["playing"], event.get("title"), event.get("is_paused")) for event in events],
+            [(True, "Yee Song", False), (True, "Yee Song", True), (True, "Next Song", False), (False, None, None)],
+        )
+        self.assertTrue(all(call.kwargs["to"] == "sid-2" for call in self.emitted("space_music")))
+
+    async def test_losing_sight_of_the_channel_silences_the_organ(self):
+        await Explore._sync_space_music()
+        self.can_view["2"] = False  # 例如 bot 換到一個看不到的語音頻道
+        await Explore._sync_space_music()
+        self.assertEqual([call.args[1]["playing"] for call in self.emitted("space_music")], [True, False])
+
+    async def test_an_uncached_member_is_looked_up_once(self):
+        Explore.socket_sessions.clear()
+        self.add_session("sid-6", "6", room=self.GUILD, token="tok-6")
+        self.can_view["6"] = True
+        member = SimpleNamespace(id=6)
+
+        async def lookup(guild_id, user_id):
+            self.members[6] = member  # 查到的成員會放進快取
+            return True, member
+
+        self.lookup.side_effect = lookup
+        await Explore._sync_space_music()
+        self.assertEqual(list(self.sent()), ["sid-6"])
+
+        self.members.pop(6)
+        self.state = dict(self.SONG, title="Next Song")
+        await Explore._sync_space_music()
+        self.lookup.assert_awaited_once()  # 查不到也不再查；這一輪就收不到
+
+    async def test_non_members_are_never_told(self):
+        Explore.socket_sessions.clear()
+        self.add_session("sid-5", "5", room=self.GUILD, token="tok-5")
+        await Explore._sync_space_music()
+        await Explore._sync_space_music()
+        self.assertEqual(self.emitted("space_music"), [])
+        self.lookup.assert_awaited_once()
+
+    async def test_the_lobby_and_other_spaces_are_left_alone(self):
+        Explore.socket_sessions.clear()
+        self.add_session("sid-lobby", "2", room="world", token="tok-2")
+        self.add_session("sid-other", "2", room="222", token="tok-2b")
+        await Explore._sync_space_music()
+        self.assertEqual(self.emitted("space_music"), [])
+
+    async def test_an_expired_login_gets_no_song(self):
+        Explore.auth_tokens["tok-2"]["expires_at"] = time.time() - 1
+        await Explore._sync_space_music()
+        self.assertEqual(self.emitted("space_music"), [])
+
+    async def test_joining_the_space_always_hears_the_current_state(self):
+        # 遊戲進空間時會把之前收到的狀態當作過期，所以每次進來都要送，沒在播（或看不到）也送
+        Explore.socket_sessions.clear()
+        server = {"enabled": True, "is_public": False, "require_join": False, "invite_link": None}
+
+        async def join(sid, user_id):
+            self.add_session(sid, user_id, room=None, token=f"tok-{user_id}")
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)), \
+                    patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+                await Explore.on_join(sid, {"guild_id": self.GUILD, "map_id": 2})
+
+        await join("join-2", "2")
+        await join("join-4", "4")
+        self.assertEqual(self.sent()["join-2"]["title"], "Yee Song")
+        self.assertEqual(self.sent()["join-4"], {"guild_id": self.GUILD, "playing": False})
+
+        await join("join-2", "2")  # 同一條連線再進來一次：內容沒變也要送
+        self.assertEqual(len([c for c in self.emitted("space_music") if c.kwargs["to"] == "join-2"]), 2)
+
+    async def test_music_controls_in_the_game_update_the_organ_right_away(self):
+        await Explore._emit_music_update(int(self.GUILD))
+        self.assertEqual(list(self.sent()), ["sid-2"])
+
+    async def test_disconnected_players_are_forgotten(self):
+        await Explore._sync_space_music()
+        Explore.socket_sessions.pop("sid-2")
+        await Explore._sync_space_music()
+        self.assertNotIn("sid-2", Explore._space_music_sent)
 
 
 async def asgi_post(app, path, chunks, content_length=None):

@@ -2001,7 +2001,7 @@ GROWTH_TICK_SECONDS = 60  # 每一輪替每位有在活動的玩家加一分鐘
 GROWTH_IDLE_SECONDS = 30 * 60
 
 _growth_lock = threading.Lock()
-_growth_task_started = False
+_background_tasks_started = False
 
 
 def get_space_growth_minutes(guild_id) -> int:
@@ -2104,13 +2104,14 @@ async def _growth_loop() -> None:
             log(f"Explore access check failed: {exc}", level=logging.WARNING, module_name="Explore")
 
 
-def _ensure_growth_task() -> None:
-    """第一位玩家連上來時才開始計時；那時伺服器的事件迴圈一定在跑。"""
-    global _growth_task_started
-    if _growth_task_started:
+def _ensure_background_tasks() -> None:
+    """第一位玩家連上來時才開始計時（共同成長、自動風琴）；那時伺服器的事件迴圈一定在跑。"""
+    global _background_tasks_started
+    if _background_tasks_started:
         return
-    _growth_task_started = True
+    _background_tasks_started = True
     sio.start_background_task(_growth_loop)
+    sio.start_background_task(_space_music_loop)
 
 
 def get_available_skins(user_id: int | None = None) -> list[dict]:
@@ -2248,6 +2249,114 @@ async def _emit_music_update(guild_id: int) -> None:
         await sio.emit("music_update", {"guild_id": gid_str, "playing": True, "available": available, **state}, room=_music_room_name(gid_str))
     else:
         await sio.emit("music_update", {"guild_id": gid_str, "playing": False, "available": available}, room=_music_room_name(gid_str))
+    # 在遊戲裡按了播放器：空間裡的自動風琴不用等下一輪就跟著變
+    await _sync_space_music(gid_str)
+
+
+# --- 自動風琴：伺服器空間裡跟著 Yee 在這個伺服器播放的音樂演奏 ---
+# 只給看得到 bot 所在語音頻道的成員（和在 Discord 裡看得到的範圍一樣）。不含播放進度，也不記錄任何東西。
+SPACE_MUSIC_TICK_SECONDS = 10  # Discord 那邊換歌、暫停、停止時，最多晚這麼久反映到空間裡
+_SPACE_MUSIC_SILENT = (False,)
+_space_music_sent: dict[str, tuple] = {}  # sid -> 上次送給這條連線的內容；一樣就不再送
+_music_member_lookups: set[tuple[str, str]] = set()  # 查過成員的 (伺服器, 玩家)，每個程序只查一次
+
+
+def _space_music_payload(guild_id) -> dict:
+    """這個伺服器現在播放的音樂；沒在播放時只有 playing: False。"""
+    try:
+        state = _get_music_state(int(guild_id))
+    except (TypeError, ValueError):
+        state = None
+    if not state:
+        return {"guild_id": str(guild_id), "playing": False}
+    return {
+        "guild_id": str(guild_id),
+        "playing": True,
+        "title": state.get("title"),
+        "author": state.get("author"),
+        "thumbnail": state.get("thumbnail"),
+        "url": state.get("url"),
+        "is_paused": bool(state.get("is_paused")),
+        "is_radio": bool(state.get("is_radio")),
+    }
+
+
+def _space_music_signature(payload: dict) -> tuple:
+    if not payload.get("playing"):
+        return (payload.get("guild_id"),) + _SPACE_MUSIC_SILENT
+    return (
+        payload.get("guild_id"), True, payload.get("title"), payload.get("author"),
+        payload.get("url"), payload.get("is_paused"), payload.get("is_radio"),
+    )
+
+
+async def _music_channel_viewer(guild_id, user_id) -> bool:
+    """玩家看得到 bot 正在播放的語音頻道：是伺服器成員，而且有「檢視頻道」權限。"""
+    try:
+        gid, uid = str(int(guild_id)), str(int(user_id))
+    except (TypeError, ValueError):
+        return False
+    guild = bot.get_guild(int(gid))
+    channel = getattr(getattr(guild, "voice_client", None), "channel", None)
+    if channel is None:
+        return False
+    member = guild.get_member(int(uid))
+    if member is None and (gid, uid) not in _music_member_lookups:
+        # bot 開機時不載入全部成員；第一次遇到時向 Discord 查一次（查到會放進快取），之後不再查
+        _music_member_lookups.add((gid, uid))
+        _is_member, member = await _lookup_guild_member(gid, uid)
+    if member is None:
+        return False
+    try:
+        return bool(getattr(channel.permissions_for(member), "view_channel", False))
+    except Exception:
+        return False
+
+
+async def _sync_space_music(guild_id=None, sid=None, force: bool = False) -> None:
+    """
+    讓伺服器空間裡每條連線的自動風琴和現在播放的音樂一致，內容變了才送 space_music。
+    看不到 bot 所在語音頻道的人收不到曲名；原本收得到、後來看不到（或停止播放）的人會收到 playing: False。
+    guild_id、sid 都是 None 時檢查所有伺服器空間（大廳不算）。
+    force：不管之前送過什麼都送一次（剛進空間時，遊戲會把之前收到的狀態當作過期）。
+    """
+    with _session_lock:
+        targets = [
+            (target_sid, str(sess.get("guild_id")), sess.get("user_id"), sess.get("auth_token"))
+            for target_sid, sess in socket_sessions.items()
+            if str(sess.get("guild_id") or "").isdigit()
+            and (guild_id is None or str(sess.get("guild_id")) == str(guild_id))
+            and (sid is None or target_sid == sid)
+        ]
+        live = set(socket_sessions)
+    for gone in [target_sid for target_sid in _space_music_sent if target_sid not in live]:
+        _space_music_sent.pop(gone, None)
+
+    payloads: dict[str, dict] = {}
+    for target_sid, gid, user_id, token in targets:
+        if gid not in payloads:
+            payloads[gid] = _space_music_payload(gid)
+        payload = payloads[gid]
+        if payload["playing"] and not (_auth_token_valid(token) and await _music_channel_viewer(gid, user_id)):
+            payload = {"guild_id": gid, "playing": False}
+        signature = _space_music_signature(payload)
+        previous = _space_music_sent.get(target_sid)
+        if previous == signature and not force:
+            continue
+        _space_music_sent[target_sid] = signature
+        if previous is None and not payload["playing"] and not force:
+            continue  # 還沒送過，現在也沒在播：風琴本來就是安靜的
+        await sio.emit("space_music", payload, to=target_sid)
+
+
+async def _space_music_loop() -> None:
+    """每 10 秒一次：在 Discord 裡點歌、換歌、暫停或停止時，空間裡的自動風琴跟著變。"""
+    while True:
+        await sio.sleep(SPACE_MUSIC_TICK_SECONDS)
+        try:
+            await _sync_space_music()
+        except Exception as exc:
+            log(f"Explore space music sync failed: {exc}", level=logging.WARNING, module_name="Explore")
 
 
 def _find_user_music_guild(user_id: int):
@@ -3126,7 +3235,7 @@ async def connect(sid, environ, auth):
         asyncio.get_running_loop().run_in_executor(None, _metrics_session_start, int(entry["user_id"]), platform)
     except Exception:
         pass
-    _ensure_growth_task()
+    _ensure_background_tasks()
     log(f"User {entry.get('username','Unknown')} ({entry['user_id']}) connected (sid={sid})", module_name="Explore")
 
 
@@ -3277,6 +3386,9 @@ async def on_join(sid, data=None):
     history = _visible_chat_history(guild_id, uid)
     if history:
         await sio.emit("chat_history", {"guild_id": guild_id, "messages": history}, to=sid)
+
+    # 自動風琴：每次進空間都告訴他現在的狀態（大廳不算，_sync_space_music 會略過）
+    await _sync_space_music(guild_id, sid=sid, force=True)
 
 
 @sio.on("leave")
