@@ -146,6 +146,20 @@ export async function pressOk(page) {
   await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
 }
 
+/** Click the middle of map cell (x, y) with a real mouse event (TouchInput sees it like a player's click). */
+export async function clickCell(page, x, y) {
+  const at = await page.evaluate(`(() => {
+    const rect = Graphics._canvas.getBoundingClientRect();
+    const scale = rect.width / Graphics.width;
+    const tw = $gameMap.tileWidth(), th = $gameMap.tileHeight();
+    return { x: rect.left + ($gameMap.adjustX(${x}) * tw + tw / 2) * scale, y: rect.top + ($gameMap.adjustY(${y}) * th + th / 2) * scale };
+  })()`);
+  const mouse = { x: at.x, y: at.y, button: "left", clickCount: 1 };
+  await page.send("Input.dispatchMouseEvent", { type: "mousePressed", ...mouse });
+  await sleep(80);
+  await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...mouse });
+}
+
 /** Keep confirming messages and default choices until `expression` becomes true. */
 export async function advanceUntil(page, expression, timeoutMs, label) {
   const start = Date.now();
