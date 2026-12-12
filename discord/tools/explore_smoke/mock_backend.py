@@ -102,6 +102,7 @@ def _fake_guild(guild_id, name, members=(), plain_members=()):
         default_role=SimpleNamespace(id=guild_id, name="@everyone"),  # the status message checks what @everyone sees
         preferred_locale=None,
         get_channel=lambda channel_id: _status_channel if int(channel_id) == STATUS_CHANNEL_ID else None,
+        emojis=(),  # the home server gets some below (emoji paintings)
     )
 
 
@@ -261,13 +262,44 @@ def _solid_png(size, rgb):
 
 HOME_ICON_PNG = _solid_png(32, (88, 101, 242))
 GUILDS[GUILD_HOME].icon = SimpleNamespace(key="smoke-icon", url="https://cdn.invalid/icon.png")
+icon_state = {"broken": False}  # /__test/icon-broken/1: the icon URL answers 404 (Discord CDN hiccup)
 
 
 def _fake_guild_icon(guild_id):
     # The real route fetches Discord's CDN; here the home server has a solid blue icon.
-    if int(guild_id) != GUILD_HOME:
+    if int(guild_id) != GUILD_HOME or icon_state["broken"]:
         return jsonify({"error": "Guild has no icon"}), 404
     return HOME_ICON_PNG, 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=60"}
+
+
+# The home server's custom emojis (emoji paintings). Only the first three can be hung: the real
+# rules leave out integration-managed and role-limited emojis.
+def _smoke_emoji(emoji_id, name, rgb, **extra):
+    return SimpleNamespace(id=emoji_id, name=name, animated=False, managed=False, roles=[], available=True, smoke_rgb=rgb, **extra)
+
+
+GUILDS[GUILD_HOME].emojis = (
+    _smoke_emoji(6001, "smoke_red", (220, 40, 40)),
+    _smoke_emoji(6002, "smoke_green", (40, 180, 60)),
+    _smoke_emoji(6003, "smoke_gold", (230, 190, 30)),
+    _smoke_emoji(6004, "smoke_twitch", (140, 70, 220), managed=True),
+    _smoke_emoji(6005, "smoke_mods", (0, 0, 0), roles=["mods"]),
+)
+emoji_fetches = []  # CDN URLs the emoji route would have fetched
+
+
+def _fake_proxy_image(cache_key, url):
+    # The real helper fetches Discord's CDN. The routes in front of it (which emoji may be served)
+    # are the real ones; here each emoji is a solid square of its own colour.
+    emoji_fetches.append(url)
+    emoji_id = int(cache_key.split(":", 1)[1]) if cache_key.startswith("emoji:") else None
+    emoji = next((e for e in GUILDS[GUILD_HOME].emojis if e.id == emoji_id), None)
+    if emoji is None:
+        return jsonify({"error": "Upstream error"}), 502
+    return _solid_png(64, emoji.smoke_rgb), 200, {"Content-Type": "image/png", "Cache-Control": "public, max-age=60"}
+
+
+Explore._proxy_image = _fake_proxy_image
 
 
 app = Explore.app
@@ -321,6 +353,7 @@ def _test_state():
         "visits_hidden": Explore.is_visits_hidden(SMOKE_USER_ID),
         "status_log": status_log,
         "status_message": Explore.get_server_config(GUILD_HOME, Explore.STATUS_MESSAGE_CONFIG_KEY, None),
+        "emoji_fetches": emoji_fetches,
     })
 
 
@@ -399,9 +432,24 @@ def _test_peer_stop():
 
 @app.route("/__test/place-object/<item_id>/<int:x>/<int:y>", methods=["POST"])
 def _test_place_object(item_id, x, y):
-    """Another member's furniture in the home server."""
-    placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True)
+    """Another member's furniture in the home server. ?emoji=<id> for a painting."""
+    emoji = Explore.find_painting_emoji(GUILD_HOME, request.args["emoji"]) if request.args.get("emoji") else None
+    placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True, emoji=emoji)
     return jsonify(placed)
+
+
+@app.route("/__test/emoji/delete/<int:emoji_id>", methods=["POST"])
+def _test_delete_emoji(emoji_id):
+    """Someone deletes a custom emoji in Discord (paintings that show it keep their frame)."""
+    guild = GUILDS[GUILD_HOME]
+    guild.emojis = tuple(e for e in guild.emojis if e.id != emoji_id)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/icon-broken/<int:value>", methods=["POST"])
+def _test_icon_broken(value):
+    icon_state["broken"] = bool(value)
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/add-note/<int:user_id>/<text>", methods=["POST"])

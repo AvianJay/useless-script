@@ -30,6 +30,7 @@ node driver.mjs scenarios/jukebox.mjs
 node driver.mjs scenarios/visitors.mjs
 node driver.mjs scenarios/idle.mjs
 node driver.mjs scenarios/status.mjs
+node driver.mjs scenarios/paintings.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -49,6 +50,7 @@ node driver.mjs scenarios/status.mjs
 | `visitors` | 門牌與最近來過的人（兩個玩家）：先放幾筆之前的到訪（兩位成員、一位其他伺服器的訪客、一筆超過一週）；以成員進入時提示列帶出最近來過的成員；門口右邊的門牌畫出伺服器名稱與圖示；確定鍵打開卡片，成員由新到舊、不含自己、沒有超過一週的、其他伺服器的訪客只算人數；另一位玩家進來後標「在這裡」；勾選不要列出時刪掉自己的紀錄、再進來也不記，取消後又會記；在自己不是成員的公開空間看不到名單，到訪紀錄不存名字（需要有門牌的前端版本） |
 | `idle` | 待機顯示（手機平台）：直接數 PIXI `render()` 的呼叫次數與邏輯幀數，各量 3 秒。站著時每個邏輯幀都重繪；坐下約 2 秒後降到每秒 30 次重繪、邏輯仍是每秒約 60 次；坐著按一下鍵立刻恢復、2 秒後再降；起身立刻恢復；子母畫面站著也降到 30；熱狀態 SERIOUS 時站著 30、坐著 20；降溫後回到坐著的 30，起身後不再限制；最後暫停 ticker、用半幀的 tick 手動推 120 次模擬 120Hz 螢幕，沒跑邏輯的 tick 不重繪（需要有待機顯示的前端版本） |
 | `status` | 狀態文字與 bot 的狀態訊息（兩個玩家）：空間沒人時貼出狀態訊息；進入後下一輪列出玩家、內容沒變時不編輯；在聊天面板選狀態，伺服器確認後畫在頭上；自訂文字經過聊天禁字過濾、顯示過濾後的版本；伺服器斷線重連後自動補送狀態；另一位玩家（一般成員）進來時 `room_state` 帶著狀態、不帶成員身分，坐下並選自己的狀態，本機畫在名字上面；狀態訊息坐著的人排前面、自訂文字跳脫 Markdown、顯示 @everyone 看得到的語音頻道正在播的歌；選擇不被列出的人只算人數；清除狀態後頭上的字消失；@everyone 看不到的語音頻道不顯示曲名；在 Discord 刪掉訊息後下一輪就關掉、不再編輯（假的頻道記錄傳送、編輯與刪除，計時改用 `/__test/status-message/tick` 手動推進；需要有狀態文字的前端版本） |
+| `paintings` | 表情符號掛畫（兩個玩家）：牆面判斷（內牆可以、有裝飾的牆、地板與外牆不行）；佈置面板點掛畫先打開表情符號選擇，只列出所有人都能用的自訂表情符號、依名字排序；選好後面板縮圖換成那個表情符號；點地板或有裝飾的牆在送出前就被拒絕；掛上牆後存了表情符號、畫在角色下面一層、畫框中間是那個表情符號的顏色，另一位玩家收到的物件帶著表情符號；整合服務管理、限定身分組與不存在的表情符號被伺服器拒絕，圖片網址也不代理；點掛畫時提示列顯示名字；在 Discord 刪掉的表情符號重開後畫框還在、畫問號、名字還記得，選擇清單少一個；表情符號載入失敗加上伺服器圖示載入失敗時，開選單再回到地圖都不會出現「載入失敗」畫面；用收回工具拿下來（表情符號的圖由假的 CDN 產生單色方塊；需要有掛畫的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
@@ -57,7 +59,7 @@ node driver.mjs scenarios/status.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors` 與 `status` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status` 與 `paintings` 會把截圖存到這裡
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
 ## 運作方式
@@ -72,9 +74,12 @@ node driver.mjs scenarios/status.mjs
   共同成長的每分鐘計時不會自己跑：`/__test/growth/<分鐘>` 設定累積時間，`/__test/growth/tick` 推進一輪。
   狀態訊息貼在假的頻道（`/__test/status-message/post`），每 20 秒的檢查改用 `/__test/status-message/tick`，
   傳送、編輯與刪除記在 `/__test/state` 的 `status_log`；`/__test/status-message/delete-in-discord` 模擬有人在 Discord 刪掉訊息。
+  家有五個假的自訂表情符號（三個能掛、一個整合服務管理、一個限定身分組）；表情符號圖片的路由本身是真的（伺服器圖示仍是假的路由），
+  只把抓 Discord CDN 的那一步換成單色 PNG（抓過的網址記在 `emoji_fetches`）。`/__test/emoji/delete/<id>` 模擬在 Discord 刪掉表情符號，
+  `/__test/icon-broken/1` 讓伺服器圖示回 404。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle` 與 `status` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status` 與 `paintings` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。
@@ -94,4 +99,5 @@ node driver.mjs scenarios/status.mjs
 - 音樂播放器與聊天橋接（需要語音頻道與真的 Discord 頻道；`board` 的橋接頻道是假的，只確認後端有呼叫傳送與刪除；`jukebox` 的音樂狀態與語音頻道權限是假的，真的 Music 模組與 Discord 的權限計算沒有跑到）
 - 手機上在留言簿輸入框打字（螢幕鍵盤、輸入法）
 - 狀態訊息在真的 Discord 頻道裡的樣子：嵌入訊息的排版、按鈕能不能從頻道開啟 Activity、Discord 對編輯的速率限制、`on_ready` 之後的計時迴圈；`status` 只檢查送給假頻道的內容
+- 掛畫真的從 Discord CDN 抓表情符號（大小參數、動畫表情符號取第一格、CDN 的錯誤）；`paintings` 的圖是假的單色方塊
 - 共同成長的真實計時迴圈（每分鐘一次、閒置 30 分鐘後不算）跑一段時間的結果；閒置規則只有單元測試
