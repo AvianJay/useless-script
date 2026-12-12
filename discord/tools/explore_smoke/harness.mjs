@@ -87,8 +87,9 @@ const subs = (window.__sdkSubs = window.__sdkSubs || {});
 export const Common = {
   OrientationLockStateTypeObject: { UNHANDLED: -1, UNLOCKED: 1, PORTRAIT: 2, LANDSCAPE: 3 },
   LayoutModeTypeObject: { UNHANDLED: -1, FOCUSED: 0, PIP: 1, GRID: 2 },
+  ThermalStateTypeObject: { UNHANDLED: -1, NOMINAL: 0, FAIR: 1, SERIOUS: 2, CRITICAL: 3 },
 };
-export const Events = { ACTIVITY_LAYOUT_MODE_UPDATE: "ACTIVITY_LAYOUT_MODE_UPDATE" };
+export const Events = { ACTIVITY_LAYOUT_MODE_UPDATE: "ACTIVITY_LAYOUT_MODE_UPDATE", THERMAL_STATE_UPDATE: "THERMAL_STATE_UPDATE" };
 export class DiscordSDK {
   constructor(clientId) {
     const params = new URLSearchParams(window.location.search);
