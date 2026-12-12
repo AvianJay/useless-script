@@ -57,12 +57,21 @@ export default async (page) => {
     // 1) Which cells are wall faces: the inner wall, also above the map's own cabinets (x 3-7 and
     //    15-19 of row 2), but not where the map draws something on the wall, the floor or the outer
     //    wall (outside the map below it).
+    //    A wall face with more wall below it (a wall two tiles high, painted with the tile editor) is
+    //    not one either: Map002 has none, so (9, 2) briefly becomes a wall top here.
     out.walls = await page.evaluate(`({
       inner: ExploreRooms.wallAt(9, 1), aboveCabinet: ExploreRooms.wallAt(5, 1), right: ExploreRooms.wallAt(15, 1),
       decorated: ExploreRooms.wallAt(13, 1), floor: ExploreRooms.wallAt(3, 5), outer: ExploreRooms.wallAt(3, 12),
+      stacked: (() => {
+        const index = 2 * $dataMap.width + 9; // layer 0, (9, 2)
+        const keep = $dataMap.data[index];
+        $dataMap.data[index] = $gameMap.tileId(9, 0, 0);
+        try { return ExploreRooms.wallAt(9, 1); } finally { $dataMap.data[index] = keep; }
+      })(),
     })`);
-    check(out.walls.inner && out.walls.aboveCabinet && out.walls.right && !out.walls.decorated && !out.walls.floor && !out.walls.outer,
+    check(out.walls.inner && out.walls.aboveCabinet && out.walls.right && !out.walls.decorated && !out.walls.floor && !out.walls.outer && !out.walls.stacked,
       `wall faces (got ${JSON.stringify(out.walls)})`);
+    check(await page.evaluate("ExploreRooms.wallAt(9, 1)"), "the map is back as it was");
 
     // 2) The picker lists the emojis everyone can use, sorted by name.
     check(await page.evaluate(click("#ed-launcher")), "opened the decorate panel");
