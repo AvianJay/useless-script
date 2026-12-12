@@ -369,7 +369,7 @@ PEER_USER_ID = 5151
 _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
-    "user_seated", "user_stood", "seat_error", "object_placed", "object_removed", "error",
+    "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status",
 )
 
