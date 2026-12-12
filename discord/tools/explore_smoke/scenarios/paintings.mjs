@@ -28,7 +28,7 @@ const PAINTING = (x, y) => `(() => {
   const sprites = (SceneManager._scene._spriteset && SceneManager._scene._spriteset._exploreFurnitureSprites) || [];
   const sprite = sprites.find((s) => s._object && s._object.x === ${x} && s._object.y === ${y});
   if (!sprite || !sprite.bitmap) return null;
-  const image = sprite._emojiImage;
+  const image = sprite._artImage;
   return {
     z: sprite.z,
     ready: !!(image && image.isReady()),
@@ -77,20 +77,20 @@ export default async (page) => {
     check(await page.evaluate(click("#ed-launcher")), "opened the decorate panel");
     check(await page.evaluate(click("#ed-tabs button:nth-child(2)")), "decor tab");
     check(await page.evaluate(click('#ed-grid [data-item="emoji_frame"]')), "picked the painting");
-    await page.waitFor(`${SNAP}.emojiPicker.count !== null && !${SNAP}.emojiPicker.loading`, 10000, "emoji list loaded");
+    await page.waitFor(`${SNAP}.artPicker.count !== null && !${SNAP}.artPicker.loading`, 10000, "emoji list loaded");
     out.picker = await page.evaluate(`({
-      snap: ${SNAP}.emojiPicker,
+      snap: ${SNAP}.artPicker,
       tool: ${SNAP}.tool,
       ids: [...document.querySelectorAll('#ed-grid [data-emoji]')].map((b) => b.dataset.emoji),
     })`);
-    check(out.picker.snap.open && out.picker.tool === null, "the picker opens before anything can be placed");
+    check(out.picker.snap.open && out.picker.snap.kind === "emoji" && out.picker.tool === null, "the picker opens before anything can be placed");
     check(out.picker.ids.join(",") === "6003,6002,6001", `only usable emojis, by name (got ${out.picker.ids})`);
     await page.waitFor("[...document.querySelectorAll('#ed-grid [data-emoji] img')].every((img) => img.complete && img.naturalWidth === 64)", 10000, "emoji images shown");
 
     check(await page.evaluate(click('#ed-grid [data-emoji="6002"]')), "picked smoke_green");
-    out.tool = await page.evaluate(`({ tool: ${SNAP}.tool, picker: ${SNAP}.emojiPicker.open,
+    out.tool = await page.evaluate(`({ tool: ${SNAP}.tool, picker: ${SNAP}.artPicker.open,
       thumb: (document.querySelector('#ed-grid [data-item="emoji_frame"] img') || {}).src || '' })`);
-    check(out.tool.tool && out.tool.tool.emoji && out.tool.tool.emoji.id === "6002" && !out.tool.picker, "the painting tool carries the emoji");
+    check(out.tool.tool && out.tool.tool.art && out.tool.tool.art.id === "6002" && !out.tool.picker, "the painting tool carries the emoji");
     check(out.tool.thumb.endsWith("/api/explore/icon/emoji/" + HOME + "/6002"), "the panel thumbnail shows the chosen emoji");
 
     // 3) Refused before anything is sent: the floor and the decorated part of the wall.
@@ -147,7 +147,7 @@ export default async (page) => {
     await page.evaluate(click("#ed-launcher"));
     await page.evaluate(click("#ed-tabs button:nth-child(2)"));
     await page.evaluate(click('#ed-grid [data-item="emoji_frame"]'));
-    await page.waitFor(`${SNAP}.emojiPicker.count === 2`, 10000, "the deleted emoji left the picker");
+    await page.waitFor(`${SNAP}.artPicker.count === 2`, 10000, "the deleted emoji left the picker");
     await page.evaluate("ExploreRooms.closePanel(); 0");
 
     if (process.env.SMOKE_SHOTS) {

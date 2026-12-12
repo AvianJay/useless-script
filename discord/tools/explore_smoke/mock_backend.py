@@ -7,6 +7,7 @@ handlers against a throwaway database. Nothing leaves this machine: the OAuth ex
 the Discord user/guild lookups are stubbed, and every other outbound request raises.
 """
 import asyncio
+import io
 import os
 import sqlite3
 import struct
@@ -103,6 +104,7 @@ def _fake_guild(guild_id, name, members=(), plain_members=()):
         preferred_locale=None,
         get_channel=lambda channel_id: _status_channel if int(channel_id) == STATUS_CHANNEL_ID else None,
         emojis=(),  # the home server gets some below (emoji paintings)
+        stickers=(),  # and stickers (sticker posters)
     )
 
 
@@ -290,17 +292,59 @@ GUILDS[GUILD_HOME].emojis = (
 emoji_fetches = []  # CDN URLs the emoji route would have fetched
 
 
-def _fake_proxy_image(cache_key, url):
-    # The real helper fetches Discord's CDN. The routes in front of it (which emoji may be served)
-    # are the real ones; here each emoji is a solid square of its own colour.
+# The home server's stickers (sticker posters). Only the first three can be put up: the real rules
+# leave out Lottie stickers (the game can't draw them) and ones that are unavailable.
+def _smoke_sticker(sticker_id, name, fmt, rgb, available=True):
+    return SimpleNamespace(
+        id=sticker_id, name=name, format=getattr(discord.StickerFormatType, fmt), available=available, smoke_rgb=rgb,
+    )
+
+
+GUILDS[GUILD_HOME].stickers = (
+    _smoke_sticker(7001, "smoke_cat", "png", (255, 140, 0)),
+    _smoke_sticker(7002, "smoke_dance", "apng", (0, 150, 230)),
+    _smoke_sticker(7003, "smoke_party", "gif", (200, 0, 160)),
+    _smoke_sticker(7004, "smoke_vector", "lottie", (0, 0, 0)),
+    _smoke_sticker(7005, "smoke_lost", "png", (0, 0, 0), available=False),
+)
+sticker_fetches = []  # CDN URLs the sticker route would have fetched
+
+
+def _smoke_sticker_file(sticker):
+    """A 320x320 sticker file like Discord's: animated ones have a black second frame."""
+    from PIL import Image
+
+    frames = [Image.new("RGBA", (320, 320), sticker.smoke_rgb + (255,)), Image.new("RGBA", (320, 320), (0, 0, 0, 255))]
+    out = io.BytesIO()
+    fmt = sticker.format.name
+    if fmt == "png":
+        frames[0].save(out, format="PNG")
+    else:
+        frames[0].save(out, format="GIF" if fmt == "gif" else "PNG", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return out.getvalue()
+
+
+def _fake_proxy_image(cache_key, url, *, shrink_to=None):
+    # The real helper fetches Discord's CDN. The routes in front of it (which emoji or sticker may be
+    # served) are the real ones; here each emoji is a solid square of its own colour, and each
+    # sticker a full-size file of its own colour that goes through the real shrinking.
+    # no-store: the picker shows every emoji first, and `paintings` then deletes one; a cached copy
+    # would hide the 404 (the real route lets browsers keep the image for an hour)
+    headers = {"Content-Type": "image/png", "Cache-Control": "no-store"}
+    kind, _, raw_id = cache_key.partition(":")
+    if kind == "sticker":
+        sticker_fetches.append(url)
+        sticker = next((s for s in GUILDS[GUILD_HOME].stickers if s.id == int(raw_id)), None)
+        body = Explore._shrink_image(_smoke_sticker_file(sticker), shrink_to) if sticker and shrink_to else None
+        if body is None:
+            return jsonify({"error": "Upstream error"}), 502
+        return body, 200, headers
     emoji_fetches.append(url)
-    emoji_id = int(cache_key.split(":", 1)[1]) if cache_key.startswith("emoji:") else None
+    emoji_id = int(raw_id) if kind == "emoji" else None
     emoji = next((e for e in GUILDS[GUILD_HOME].emojis if e.id == emoji_id), None)
     if emoji is None:
         return jsonify({"error": "Upstream error"}), 502
-    # no-store: the picker shows every emoji first, and `paintings` then deletes one; a cached copy
-    # would hide the 404 (the real route lets browsers keep the image for an hour)
-    return _solid_png(64, emoji.smoke_rgb), 200, {"Content-Type": "image/png", "Cache-Control": "no-store"}
+    return _solid_png(64, emoji.smoke_rgb), 200, headers
 
 
 Explore._proxy_image = _fake_proxy_image
@@ -358,6 +402,7 @@ def _test_state():
         "status_log": status_log,
         "status_message": Explore.get_server_config(GUILD_HOME, Explore.STATUS_MESSAGE_CONFIG_KEY, None),
         "emoji_fetches": emoji_fetches,
+        "sticker_fetches": sticker_fetches,
     })
 
 
@@ -436,9 +481,12 @@ def _test_peer_stop():
 
 @app.route("/__test/place-object/<item_id>/<int:x>/<int:y>", methods=["POST"])
 def _test_place_object(item_id, x, y):
-    """Another member's furniture in the home server. ?emoji=<id> for a painting."""
+    """Another member's furniture in the home server. ?emoji=<id> for a painting, ?sticker=<id> for a poster."""
     emoji = Explore.find_painting_emoji(GUILD_HOME, request.args["emoji"]) if request.args.get("emoji") else None
-    placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True, emoji=emoji)
+    sticker = Explore.find_painting_sticker(GUILD_HOME, request.args["sticker"]) if request.args.get("sticker") else None
+    if sticker:
+        sticker = {"id": sticker["id"], "name": sticker["name"]}
+    placed = Explore.place_space_object(GUILD_HOME, 777, item_id, x, y, is_admin=True, emoji=emoji, sticker=sticker)
     return jsonify(placed)
 
 
@@ -447,6 +495,14 @@ def _test_delete_emoji(emoji_id):
     """Someone deletes a custom emoji in Discord (paintings that show it keep their frame)."""
     guild = GUILDS[GUILD_HOME]
     guild.emojis = tuple(e for e in guild.emojis if e.id != emoji_id)
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/sticker/delete/<int:sticker_id>", methods=["POST"])
+def _test_delete_sticker(sticker_id):
+    """Someone deletes a sticker in Discord (posters that show it stay on the wall)."""
+    guild = GUILDS[GUILD_HOME]
+    guild.stickers = tuple(s for s in guild.stickers if s.id != sticker_id)
     return jsonify({"ok": True})
 
 
