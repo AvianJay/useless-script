@@ -275,7 +275,8 @@ def _fake_guild_icon(guild_id):
 # The home server's custom emojis (emoji paintings). Only the first three can be hung: the real
 # rules leave out integration-managed and role-limited emojis.
 def _smoke_emoji(emoji_id, name, rgb, **extra):
-    return SimpleNamespace(id=emoji_id, name=name, animated=False, managed=False, roles=[], available=True, smoke_rgb=rgb, **extra)
+    fields = {"animated": False, "managed": False, "roles": [], "available": True, **extra}
+    return SimpleNamespace(id=emoji_id, name=name, smoke_rgb=rgb, **fields)
 
 
 GUILDS[GUILD_HOME].emojis = (
