@@ -600,6 +600,14 @@ def _test_mascot():
     return jsonify({"ok": True, "mascot": Explore.get_space_mascot(GUILD_HOME)})
 
 
+@app.route("/__test/server-config/<int:guild_id>", methods=["POST"])
+def _test_server_config(guild_id):
+    """Change a fake server's Explore settings. Body: any of {"enabled", "is_public", "require_join"}."""
+    body = request.get_json(silent=True) or {}
+    changes = {key: bool(body[key]) for key in ("enabled", "is_public", "require_join") if key in body}
+    return jsonify({"ok": True, "server": Explore._update_explore_server_config(guild_id, **changes)})
+
+
 @app.route("/__test/growth/tick", methods=["POST"])
 def _test_growth_tick():
     """One minute of the growth timer, run on the server's event loop."""

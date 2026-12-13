@@ -24,6 +24,7 @@ from logger import log
 import logging
 import re
 import math
+import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from casino_service import CasinoError, default_casino_service, init_casino_tables
@@ -3319,6 +3320,84 @@ def explore_get_server_info(guild_id: str):
     return jsonify(_build_explore_server_payload(guild, server, guild_ids, int(g.explore_user["user_id"])))
 
 
+# --- 街：公開空間目錄（大廳的看板）與隨機拜訪 ---
+# 只列「任何人都進得去」的空間：開啟、公開、而且不用先加入伺服器。伺服器清單本來就對所有人列出這些，
+# 這裡沒有多露出別的伺服器。每一列只有大家都看得到的東西：名稱、圖示、現在在裡面的人數、
+# 共同成長的小時、最近 7 天來過幾位（只有人數）、吉祥物（藏起來時不列）。
+# 隨機拜訪從目錄裡挑一間別人的空間（不含現在所在的、自己是成員的）：現在有人的、最近有人來的比較容易被挑到。
+
+DIRECTORY_LIMIT = 30
+
+
+def _directory_entry(guild, server, guild_ids) -> dict:
+    gid = str(guild.id)
+    with _presence_lock:
+        inside = len(space_presence.get(gid, set()))
+    mascot = get_space_mascot(gid)
+    return {
+        "id": gid,
+        "name": str(guild.name or ""),
+        "icon_url": "/api/explore/icon/guild/" + gid if guild.icon else None,
+        "is_member": _is_explore_server_member(gid, guild_ids),
+        "inside": inside,
+        "hours": get_space_growth_minutes(gid) // 60,
+        "recent": count_recent_space_visitors(gid),
+        "mascot": None if mascot["hidden"] else {key: mascot[key] for key in ("species", "name", "level")},
+    }
+
+
+def get_space_directory(guild_ids) -> list[dict]:
+    """公開空間目錄：現在有人的排前面，再看最近的到訪、共同成長。"""
+    entries = []
+    for gid in get_all_server_config_key("explore_config") or {}:
+        try:
+            server = get_explore_server(int(gid))
+        except (TypeError, ValueError):
+            continue
+        if not server or not server.get("enabled") or not server.get("is_public") or server.get("require_join"):
+            continue
+        guild = bot.get_guild(int(gid))
+        if not guild:
+            continue
+        entries.append(_directory_entry(guild, server, guild_ids))
+    entries.sort(key=lambda e: (-e["inside"], -e["recent"], -e["hours"], e["name"].lower(), e["id"]))
+    return entries[:DIRECTORY_LIMIT]
+
+
+def directory_weight(entry: dict) -> float:
+    """隨機拜訪的權重：每間都有機會，現在有人、最近有人來、待得久的比較容易被挑到。"""
+    return 1.0 + 3.0 * min(int(entry["inside"]), 5) + min(int(entry["recent"]), 10) + min(int(entry["hours"]), 24) / 6
+
+
+def pick_random_space(entries: list[dict], exclude=None, rng=None) -> dict | None:
+    rng = rng or random
+    candidates = [e for e in entries if not e["is_member"] and e["id"] != str(exclude or "")]
+    if not candidates:
+        return None
+    return rng.choices(candidates, weights=[directory_weight(e) for e in candidates], k=1)[0]
+
+
+@app.route('/api/explore/directory', methods=['GET'])
+@_require_explore_auth
+def explore_get_directory():
+    guild_ids = _get_request_explore_guild_ids(refresh=False)
+    entries = get_space_directory(guild_ids)
+    explore_metrics.record_street(_metrics, "directory")
+    return jsonify({"spaces": entries})
+
+
+@app.route('/api/explore/directory/random', methods=['GET'])
+@_require_explore_auth
+def explore_pick_random_space():
+    """隨機拜訪：回傳挑到的空間；沒有別人的公開空間時 id 是 null。from=現在所在的空間（不會挑到）。"""
+    guild_ids = _get_request_explore_guild_ids(refresh=False)
+    picked = pick_random_space(get_space_directory(guild_ids), exclude=request.args.get("from"))
+    explore_metrics.record_street(_metrics, "random" if picked else "random_empty")
+    if not picked:
+        return jsonify({"id": None})
+    return jsonify({"id": picked["id"], "name": picked["name"]})
+
+
 @app.route('/api/explore/space/<guild_id>', methods=['GET'])
 @_require_explore_auth
 def explore_get_space_data(guild_id: str):
@@ -4195,6 +4274,9 @@ async def on_join(sid, data=None):
             await asyncio.to_thread(record_space_visit, guild_id, uid, username, str(guild_id) in allowed)
         except Exception as exc:
             log(f"Explore visit record failed: {exc}", level=logging.WARNING, module_name="Explore")
+        # 跨伺服器拜訪的次數（匿名的每日計數；重連回同一個空間不算）
+        if str(guild_id) not in allowed and previous_guild_id != guild_id:
+            explore_metrics.record_street(_metrics, "visit_other")
 
 
 @sio.on("leave")

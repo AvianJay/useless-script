@@ -3594,3 +3594,118 @@ class MascotTests(ExploreBackendTestCase):
         self.assertEqual(visitor.status_code, 200)
         body = visitor.get_json()
         self.assertEqual((body["can_see"], body["petters"], body["others"], body["today"]), (False, [], 0, 1))
+
+
+class DirectoryTests(ExploreBackendTestCase):
+    """大廳的公開空間目錄與隨機拜訪：只列任何人都進得去的空間，只露出大家都看得到的東西。"""
+
+    OPEN, PRIVATE, JOIN, OFF, GONE, MINE = "201", "202", "203", "204", "205", "206"
+
+    def setUp(self):
+        super().setUp()
+        guilds = {
+            gid: SimpleNamespace(id=int(gid), name=name, icon=SimpleNamespace(key="k") if gid == self.OPEN else None,
+                                 member_count=5, get_member=lambda uid: None, voice_client=None,
+                                 voice_channels=[], stage_channels=[])
+            for gid, name in (
+                (self.OPEN, "Open Cafe"), (self.PRIVATE, "Secret Club"), (self.JOIN, "Join First"),
+                (self.OFF, "Closed"), (self.MINE, "My Home"),
+            )
+        }
+        fake_bot = SimpleNamespace(guilds=list(guilds.values()), get_guild=lambda gid: guilds.get(str(gid)))
+        patcher = patch.object(Explore, "bot", fake_bot)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for gid, changes in (
+            (self.OPEN, {"is_public": True}),
+            (self.PRIVATE, {"is_public": False}),
+            (self.JOIN, {"is_public": True, "require_join": True}),
+            (self.OFF, {"is_public": True, "enabled": False}),
+            (self.GONE, {"is_public": True}),  # bot 已經不在這個伺服器
+            (self.MINE, {"is_public": True}),
+        ):
+            Explore._update_explore_server_config(int(gid), **changes)
+        self.viewer_guilds = {self.MINE}
+
+    def listed(self):
+        return Explore.get_space_directory(self.viewer_guilds)
+
+    def test_only_spaces_anyone_can_enter(self):
+        entries = self.listed()
+        self.assertEqual(sorted(e["id"] for e in entries), [self.OPEN, self.MINE])
+        cafe = next(e for e in entries if e["id"] == self.OPEN)
+        self.assertEqual(cafe, {
+            "id": self.OPEN, "name": "Open Cafe", "icon_url": f"/api/explore/icon/guild/{self.OPEN}",
+            "is_member": False, "inside": 0, "hours": 0, "recent": 0,
+            "mascot": {"species": "shiba", "name": None, "level": 1},
+        })
+        self.assertTrue(next(e for e in entries if e["id"] == self.MINE)["is_member"])
+
+    def test_busy_spaces_come_first(self):
+        Explore.add_space_growth({self.MINE: 10 * 60})
+        self.assertEqual([e["id"] for e in self.listed()], [self.MINE, self.OPEN])  # 待得久的在前
+        Explore.record_space_visit(self.OPEN, "7", "Ann", False)
+        self.assertEqual([e["id"] for e in self.listed()], [self.OPEN, self.MINE])  # 最近有人來的更前面
+        Explore.space_presence[self.MINE] = {"1", "2"}
+        entries = self.listed()
+        self.assertEqual([(e["id"], e["inside"]) for e in entries], [(self.MINE, 2), (self.OPEN, 0)])  # 現在有人的最前面
+        self.assertEqual(entries[1]["recent"], 1)
+
+    def test_a_hidden_mascot_is_not_listed(self):
+        Explore.update_space_mascot(self.OPEN, species="cat", name="Soot")
+        self.assertEqual(next(e for e in self.listed() if e["id"] == self.OPEN)["mascot"]["name"], "Soot")
+        Explore.update_space_mascot(self.OPEN, hidden=True)
+        self.assertIsNone(next(e for e in self.listed() if e["id"] == self.OPEN)["mascot"])
+
+    def test_the_list_is_capped(self):
+        with patch.object(Explore, "DIRECTORY_LIMIT", 1):
+            self.assertEqual(len(self.listed()), 1)
+
+    def test_random_visits_someone_elses_space(self):
+        entries = self.listed()
+        for _ in range(20):
+            self.assertEqual(Explore.pick_random_space(entries)["id"], self.OPEN)  # 不會挑到自己是成員的
+        self.assertIsNone(Explore.pick_random_space(entries, exclude=self.OPEN))  # 也不會挑到現在所在的
+
+    def test_random_prefers_lively_spaces(self):
+        quiet = {"id": "1", "is_member": False, "inside": 0, "recent": 0, "hours": 0}
+        busy = {"id": "2", "is_member": False, "inside": 2, "recent": 4, "hours": 12}
+        self.assertEqual(Explore.directory_weight(quiet), 1.0)
+        self.assertEqual(Explore.directory_weight(busy), 1.0 + 6 + 4 + 2)
+        self.assertEqual(Explore.directory_weight({**busy, "inside": 99, "recent": 99, "hours": 999}), 1.0 + 15 + 10 + 4)  # 有上限
+        rng = SimpleNamespace(choices=MagicMock(return_value=[busy]))
+        self.assertIs(Explore.pick_random_space([quiet, busy], rng=rng), busy)
+        self.assertEqual(rng.choices.call_args.kwargs["weights"], [1.0, 13.0])
+
+    def get(self, path):
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(9, "tester", set(self.viewer_guilds))
+        return client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+    async def test_routes_and_anonymous_counts(self):
+        body = self.get("/api/explore/directory").get_json()
+        self.assertEqual(sorted(e["id"] for e in body["spaces"]), [self.OPEN, self.MINE])
+        self.assertEqual(self.get("/api/explore/directory/random").get_json(), {"id": self.OPEN, "name": "Open Cafe"})
+        self.assertEqual(self.get(f"/api/explore/directory/random?from={self.OPEN}").get_json(), {"id": None})
+        self.assertEqual(Explore.app.test_client().get("/api/explore/directory").status_code, 401)
+        rows = self.metric_rows()
+        self.assertEqual(
+            {key: count for key, count in rows.items() if key[0] == "street"},
+            {("street", "directory", "all"): 1, ("street", "random", "all"): 1, ("street", "random_empty", "all"): 1},
+        )
+
+    async def test_visiting_another_servers_space_is_counted_once(self):
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+
+        async def join(guild_id, member):
+            with patch.object(Explore, "get_explore_server", return_value=server), \
+                    patch.object(Explore, "_refresh_socket_membership", return_value=({guild_id} if member else set(), True)), \
+                    patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+                await Explore.on_join("sid-9", {"guild_id": guild_id, "map_id": 2})
+
+        self.add_session("sid-9", "9", room=None, token="tok-9")
+        await join(self.OPEN, member=False)
+        await join(self.OPEN, member=False)  # 重連回同一個空間不算
+        await join(self.MINE, member=True)  # 自己的伺服器不算
+        rows = self.metric_rows()
+        self.assertEqual(rows.get(("street", "visit_other", "all")), 1)
