@@ -1409,6 +1409,38 @@ class MusicIntegrationTests(PresenceBase):
         await self.presence.wait_idle()
         self.assertEqual(self.channel.sent, [], "no public prompt for someone who already saw it privately")
 
+    async def test_single_track_card_separates_emoji_title_from_source_url(self):
+        title = "Teto the 31st 🎵 ［歌］ [Live] 🧑‍🎤"
+        track = make_track("emoji")
+        track.title = title
+        track.uri = "https://www.youtube.com/watch?v=uWMr160_Aso"
+        for position in (0, 1):
+            for thumbnail in (None, "https://i.ytimg.com/vi/uWMr160_Aso/hqdefault.jpg"):
+                with self.subTest(position=position, thumbnail=thumbnail):
+                    track.thumbnail = thumbnail
+                    with music.i18n.use_locale("en"):
+                        view = self.cog._build_added_view(self.owner, [track], position=position)
+                    children = view.to_components()[0]["components"]
+                    card = children[0]
+                    texts = [part["content"] for part in card.get("components", [card])]
+                    self.assertIn("### Teto the 31st 🎵 ［歌］", "\n".join(texts))
+                    self.assertIn("🧑‍🎤", "\n".join(texts))
+                    self.assertNotIn(track.uri, "\n".join(texts))
+                    button, = children[1]["components"]
+                    self.assertEqual(button["style"], discord.ButtonStyle.link.value)
+                    self.assertEqual(button["label"], "Open track source")
+                    self.assertEqual(button["url"], track.uri)
+
+    async def test_single_track_card_omits_missing_or_invalid_source(self):
+        track = make_track("song")
+        for uri in (None, "https://[invalid", "file:///track.mp3", "https://example.com/" + "x" * 512):
+            with self.subTest(uri=uri):
+                track.uri = uri
+                with music.i18n.use_locale("en"):
+                    view = self.cog._build_added_view(self.owner, [track], position=0)
+                children = view.to_components()[0]["components"]
+                self.assertEqual(len(children), 1)
+
     async def test_prefix_command_playback_offers_the_intro_in_the_music_channel(self):
         track = make_track("song")
         self.cog._load_tracks = AsyncMock(return_value=([track], None))
