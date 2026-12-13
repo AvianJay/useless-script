@@ -3081,10 +3081,28 @@ class StatusMessageTests(ExploreBackendTestCase):
             "🚶 **Alice（暱稱）** · 💭 寫\\*報告\\*",
             "還有 1 位",
         ])
-        self.assertEqual([field.name for field in embed.fields], ["🎵 正在播放", "🌱 大家一起待了", "👣 最近 7 天"])
+        self.assertEqual([field.name for field in embed.fields], ["🎵 正在播放", "🌱 大家一起待了", "👣 最近 7 天", "🐾 吉祥物"])
         with Explore.i18n.use_locale("en"):
             english = Explore._status_message_embed(snap)
         self.assertEqual(english.description.split("\n")[0], "3 people are here now")
+
+    def test_the_mascot_is_shown_unless_hidden(self):
+        def mascot_field(locale="zh-TW"):
+            with Explore.i18n.use_locale(locale):
+                embed = Explore._status_message_embed(self.snapshot())
+            return next((field.value for field in embed.fields if "🐾" in field.name), None)
+
+        self.assertEqual(mascot_field(), "🐕 **小柴** · Lv.1\n剛搬來，等大家來摸摸")
+        self.assertEqual(mascot_field("en"), "🐕 **Mochi** · Lv.1\nJust moved in, waiting for a pet")
+        Explore.add_space_growth({self.GUILD: 3 * 60})
+        Explore.pet_space_mascot(self.GUILD, "1", "alice", True)
+        Explore.update_space_mascot(self.GUILD, species="cat", name="小*黑*")
+        self.assertEqual(mascot_field(), "🐈 **小\\*黑\\*** · Lv.3\n心情很好\n今天有 1 人摸過牠")
+        self.assertEqual(mascot_field("en").split("\n")[-1], "Petted by 1 person today")
+        self.assertNotIn("pets_total", json_dump(self.snapshot()["mascot"]))  # 每摸一下不用編輯
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        self.assertIsNone(self.snapshot()["mascot"])
+        self.assertIsNone(mascot_field())
 
     def test_embed_when_empty_or_closed(self):
         with Explore.i18n.use_locale("zh-TW"):
@@ -3336,3 +3354,243 @@ class LoginEntryLimitTests(ExploreBackendTestCase):
         # Discord：同一個 IP 10 分鐘內 10,000 個 401／403／429 會被暫時封鎖；一次登入最多兩個
         worst_case = (Explore.LOGIN_RATE_PER_SECOND * 600 + Explore.LOGIN_RATE_BURST) * 2
         self.assertLess(worst_case, 5000)
+
+
+class MascotTests(ExploreBackendTestCase):
+    """吉祥物：大家摸牠，每個人隔 20 小時算一次；名單規則和門牌一樣；管理員可以改名、換動物、藏起來。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    HOUR = 3600
+
+    def setUp(self):
+        super().setUp()
+        self.NOW = float(int(time.time()))  # 讀名單的地方用現在的時間，測試資料要貼近現在
+        Explore._xp_cooldowns.clear()
+        self.addCleanup(Explore._xp_cooldowns.clear)
+        guild = SimpleNamespace(
+            id=int(self.GUILD), name="Yee Home", icon=SimpleNamespace(key="abc"),
+            voice_client=None, get_member=lambda uid: None,
+        )
+        fake_bot = SimpleNamespace(guilds=[guild], get_guild=lambda gid: guild if str(gid) == self.GUILD else None)
+        for target, name, value in (
+            (Explore, "bot", fake_bot),
+            (Explore, "_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pet(self, user_id, name="tester", member=True, hours_ago=0.0):
+        return Explore.pet_space_mascot(self.GUILD, user_id, name, member, now=self.NOW - hours_ago * self.HOUR)
+
+    def rows(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            return conn.execute(
+                "SELECT user_id, name, is_member FROM explore_mascot_pets ORDER BY user_id"
+            ).fetchall()
+
+    def enter(self, user_id, name="tester", member=True):
+        sid = self.add_session(sid=f"sid-{user_id}", user_id=user_id, room=self.GUILD, token=f"tok-{user_id}")
+        Explore.space_players.setdefault(self.GUILD, {})[user_id] = {
+            "user_id": user_id, "name": name, "member": member, "seat": None, "status": None,
+        }
+        return sid
+
+    def test_level_follows_the_shared_growth_hours(self):
+        level = Explore.mascot_level
+        self.assertEqual([level(0), level(29), level(30), level(179), level(180)], [1, 1, 2, 2, 3])
+        self.assertEqual([level(239 * 60), level(240 * 60)], [9, 10])
+        self.assertEqual(level(10 ** 9), 10)
+        self.assertEqual(level(None), 1)
+        Explore.add_space_growth({self.GUILD: 6 * 60})
+        self.assertEqual(Explore.get_space_mascot(self.GUILD)["level"], 4)
+
+    def test_mood(self):
+        mood = Explore.mascot_mood
+        self.assertEqual(mood(None, self.NOW), "new")
+        self.assertEqual(mood(self.NOW - 2 * self.HOUR, self.NOW), "happy")
+        self.assertEqual(mood(self.NOW - 48 * self.HOUR, self.NOW), "ok")
+        self.assertEqual(mood(self.NOW - 4 * 24 * self.HOUR, self.NOW), "lonely")
+
+    def test_a_new_space_has_a_shiba_nobody_has_petted(self):
+        self.assertEqual(
+            Explore.get_space_mascot(self.GUILD, self.NOW),
+            {"species": "shiba", "name": None, "hidden": False, "level": 1, "mood": "new", "pets_total": 0, "today": 0},
+        )
+        self.assertEqual(self.rows(), [])  # 讀取不會寫入
+
+    def test_each_person_counts_once_every_20_hours(self):
+        self.assertEqual(self.pet("2", hours_ago=30), {"counted": True})
+        self.assertEqual(self.pet("2", hours_ago=29), {"counted": False})  # 一小時後再摸：開心但不算
+        self.assertEqual(self.pet("2", hours_ago=9), {"counted": True})  # 離上次算的超過 20 小時
+        self.assertEqual(self.pet("3"), {"counted": True})
+        mascot = Explore.get_space_mascot(self.GUILD, self.NOW)
+        self.assertEqual((mascot["pets_total"], mascot["today"], mascot["mood"]), (3, 2, "happy"))
+
+    def test_uncounted_pets_do_not_reset_the_20_hours(self):
+        self.pet("2", hours_ago=21)
+        self.pet("2", hours_ago=10)  # 不算：還不到 20 小時
+        self.assertEqual(self.pet("2"), {"counted": True})  # 從上一次「算進去」的時候開始算
+
+    def test_only_members_who_allow_listing_are_named(self):
+        Explore.set_visits_hidden("4", True)
+        self.pet("2", "Alice")
+        self.pet("4", "Shy")
+        self.pet("8", "Stranger", member=False)
+        self.assertEqual(self.rows(), [("2", "Alice", 1), ("4", None, 1), ("8", None, 0)])
+        petters = Explore.get_mascot_petters(self.GUILD, "1", self.NOW)
+        self.assertEqual([p["name"] for p in petters["petters"]], ["Alice"])
+        self.assertEqual((petters["more"], petters["others"], petters["petted_by_me"]), (0, 2, False))
+
+    def test_the_viewer_is_not_listed_but_knows_they_petted(self):
+        self.pet("1", "Me")
+        self.pet("2", "Alice", hours_ago=1)
+        petters = Explore.get_mascot_petters(self.GUILD, "1", self.NOW)
+        self.assertEqual([p["user_id"] for p in petters["petters"]], ["2"])
+        self.assertTrue(petters["petted_by_me"])
+
+    def test_the_list_is_today_only_capped_and_old_rows_are_deleted(self):
+        for index in range(Explore.MASCOT_LIST_LIMIT + 2):
+            self.pet(str(100 + index), f"p{index}", hours_ago=index / 10)
+        self.pet("9", "Yesterday", hours_ago=25)
+        petters = Explore.get_mascot_petters(self.GUILD, "1", self.NOW)
+        self.assertEqual(len(petters["petters"]), Explore.MASCOT_LIST_LIMIT)
+        self.assertEqual((petters["petters"][0]["name"], petters["more"]), ("p0", 2))
+        self.assertNotIn("Yesterday", [p["name"] for p in petters["petters"]])
+
+        self.pet("7", "Old", hours_ago=15 * 24)
+        self.pet("3", "Now")  # 下一次寫入時刪掉兩週前的
+        self.assertNotIn("7", [row[0] for row in self.rows()])
+
+    def test_hiding_visits_forgets_the_name(self):
+        self.pet("2", "Alice")
+        Explore.set_visits_hidden("2", True)
+        self.assertEqual(self.rows(), [("2", None, 1)])
+        self.assertEqual(Explore.get_space_mascot(self.GUILD, self.NOW)["today"], 1)  # 次數還在
+
+    def test_settings_change_only_what_is_given(self):
+        Explore.update_space_mascot(self.GUILD, species="cat", name="煤炭")
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        mascot = Explore.get_space_mascot(self.GUILD)
+        self.assertEqual((mascot["species"], mascot["name"], mascot["hidden"]), ("cat", "煤炭", True))
+        Explore.update_space_mascot(self.GUILD, name=None, hidden=False)
+        mascot = Explore.get_space_mascot(self.GUILD)
+        self.assertEqual((mascot["species"], mascot["name"], mascot["hidden"]), ("cat", None, False))
+        with self.assertRaises(Explore.SpaceObjectError) as raised:
+            Explore.update_space_mascot(self.GUILD, species="dragon")
+        self.assertEqual(raised.exception.code, "bad_species")
+
+    def test_settings_keep_the_pet_count(self):
+        self.pet("2")
+        Explore.update_space_mascot(self.GUILD, species="pig")
+        self.assertEqual(Explore.get_space_mascot(self.GUILD)["pets_total"], 1)
+
+    def test_a_hidden_mascot_cannot_be_petted(self):
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        with self.assertRaises(Explore.SpaceObjectError) as raised:
+            self.pet("2")
+        self.assertEqual(raised.exception.code, "mascot_hidden")
+        self.assertEqual(self.rows(), [])
+
+    def test_names_are_trimmed_and_filtered(self):
+        normalize = Explore.normalize_mascot_name
+        Explore.set_server_config(int(self.GUILD), Explore.CHAT_BLOCKLIST_CONFIG_KEY, ["壞話"])
+        self.assertEqual(normalize("  小\n 黑  ", self.GUILD), "小 黑")
+        self.assertEqual(normalize("壞話狗", self.GUILD), "**狗")
+        self.assertEqual(len(normalize("長" * 40, self.GUILD)), Explore.MASCOT_NAME_MAX)
+        self.assertIsNone(normalize("   ", self.GUILD))
+        self.assertIsNone(normalize(5, self.GUILD))
+
+    def test_only_what_the_card_needs_is_stored(self):
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_mascot_pets)")]
+        self.assertEqual(columns, ["space_key", "user_id", "name", "is_member", "last_counted", "last_at"])
+
+    async def test_petting_shows_hearts_to_the_whole_room(self):
+        sid = self.enter("2", "Alice")
+        await Explore.on_mascot_pet(sid, {})
+        [call] = self.emitted("mascot_petted")
+        self.assertEqual(call.kwargs, {"room": self.GUILD})
+        body = call.args[1]
+        self.assertEqual((body["guild_id"], body["user_id"], body["counted"]), (self.GUILD, "2", True))
+        self.assertEqual((body["mascot"]["pets_total"], body["mascot"]["today"]), (1, 1))
+        self.assertNotIn("petted_by_me", body["mascot"])  # 廣播的內容每個人都一樣
+        self.assertEqual(self.rows(), [("2", "Alice", 1)])  # 名字用伺服器記的，不用送來的
+
+    async def test_petting_is_rate_limited_and_needs_to_be_in_the_room(self):
+        sid = self.enter("2")
+        await Explore.on_mascot_pet(sid, {})
+        await Explore.on_mascot_pet(sid, {})  # 1.5 秒內：丟掉
+        self.assertEqual(len(self.emitted("mascot_petted")), 1)
+
+        outsider = self.add_session("sid-5", "5", room=self.GUILD, token="tok-5")  # 還沒進到 space_players
+        await Explore.on_mascot_pet(outsider, {})
+        lobby = self.add_session("sid-6", "6", room="world", token="tok-6")
+        await Explore.on_mascot_pet(lobby, {})
+        self.assertEqual(len(self.emitted("mascot_petted")), 1)
+
+    async def test_visitors_can_pet_without_leaving_a_name(self):
+        sid = self.enter("8", "Stranger", member=False)
+        await Explore.on_mascot_pet(sid, {})
+        self.assertTrue(self.emitted("mascot_petted")[0].args[1]["counted"])
+        self.assertEqual(self.rows(), [("8", None, 0)])
+
+    async def test_petting_a_hidden_mascot_tells_only_that_player(self):
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        sid = self.enter("2")
+        await Explore.on_mascot_pet(sid, {})
+        self.assertEqual(self.emitted("mascot_petted"), [])
+        [error] = self.emitted("mascot_error")
+        self.assertEqual((error.args[1], error.kwargs), ({"guild_id": self.GUILD, "code": "mascot_hidden"}, {"to": sid}))
+
+    async def test_only_admins_change_the_settings(self):
+        member = self.enter("2")
+        await Explore.on_mascot_settings(member, {"name": "Rex"})
+        self.assertEqual([c.args[1]["code"] for c in self.emitted("mascot_error")], ["forbidden"])
+        self.assertIsNone(Explore.get_space_mascot(self.GUILD)["name"])
+
+        Explore.set_server_config(int(self.GUILD), Explore.CHAT_BLOCKLIST_CONFIG_KEY, ["壞話"])
+        admin = self.enter(self.ADMIN)
+        await Explore.on_mascot_settings(admin, {"name": " 壞話王 ", "species": "dog", "hidden": True})
+        [state] = self.emitted("mascot_state")
+        self.assertEqual(state.kwargs, {"room": self.GUILD})
+        mascot = state.args[1]["mascot"]
+        self.assertEqual((mascot["name"], mascot["species"], mascot["hidden"]), ("**王", "dog", True))
+
+        await Explore.on_mascot_settings(admin, {"name": ""})  # 空字串：改回預設名字，其他不變
+        mascot = self.emitted("mascot_state")[-1].args[1]["mascot"]
+        self.assertEqual((mascot["name"], mascot["species"], mascot["hidden"]), (None, "dog", True))
+
+        await Explore.on_mascot_settings(admin, {"species": "dragon"})
+        self.assertEqual(self.emitted("mascot_error")[-1].args[1]["code"], "bad_species")
+        await Explore.on_mascot_settings(admin, "nonsense")
+        self.assertEqual(len(self.emitted("mascot_state")), 2)
+
+    def get(self, path, user_id=1, guild_ids=None):
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(user_id, "tester", guild_ids if guild_ids is not None else {self.GUILD})
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            return client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+    async def test_space_data_has_the_mascot(self):
+        self.pet("1", "Me")
+        admin = self.get(f"/api/explore/space/{self.GUILD}").get_json()["mascot"]
+        self.assertEqual((admin["species"], admin["petted_by_me"], admin["can_manage"]), ("shiba", True, True))
+        self.assertNotIn("petters", admin)  # 名單等打開卡片再讀
+        member = self.get(f"/api/explore/space/{self.GUILD}", user_id=2).get_json()["mascot"]
+        self.assertEqual((member["petted_by_me"], member["can_manage"]), (False, False))
+        self.assertIsNone(self.get("/api/explore/space/world").get_json()["mascot"])
+
+    async def test_mascot_endpoint_follows_the_space_rules(self):
+        self.pet("2", "Alice")
+        self.assertEqual(self.get(f"/api/explore/space/{self.GUILD}/mascot", guild_ids=set()).status_code, 403)  # 私人空間
+        self.assertEqual(self.get("/api/explore/space/abc/mascot").status_code, 404)
+        member = self.get(f"/api/explore/space/{self.GUILD}/mascot").get_json()
+        self.assertEqual((member["can_see"], [p["name"] for p in member["petters"]]), (True, ["Alice"]))
+
+        Explore._update_explore_server_config(int(self.GUILD), is_public=True)
+        visitor = self.get(f"/api/explore/space/{self.GUILD}/mascot", user_id=9, guild_ids=set())
+        self.assertEqual(visitor.status_code, 200)
+        body = visitor.get_json()
+        self.assertEqual((body["can_see"], body["petters"], body["others"], body["today"]), (False, [], 0, 1))

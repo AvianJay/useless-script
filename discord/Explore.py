@@ -147,6 +147,30 @@ def init_db():
                 PRIMARY KEY (space_key, user_id)
             )
         ''')
+        # 吉祥物：每個空間一隻。沒有這一列時用預設值（柴犬、預設名字、沒被摸過）。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_space_mascot (
+                space_key TEXT PRIMARY KEY,
+                species TEXT NOT NULL,
+                name TEXT,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                pets_total INTEGER NOT NULL DEFAULT 0,
+                last_pet_at REAL
+            )
+        ''')
+        # 誰摸過吉祥物：每人每個空間一筆，留 14 天。名字的規則和最近來過的人一樣：
+        # 其他伺服器的訪客、選擇不被列出的人不存名字。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_mascot_pets (
+                space_key TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                name TEXT,
+                is_member INTEGER NOT NULL,
+                last_counted REAL NOT NULL,
+                last_at REAL NOT NULL,
+                PRIMARY KEY (space_key, user_id)
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -2243,6 +2267,8 @@ def set_visits_hidden(user_id, hidden: bool) -> bool:
     if hidden:
         with db.get_connection() as conn:
             conn.execute("DELETE FROM explore_space_visits WHERE user_id = ?", (str(uid),))
+            # 摸過吉祥物的紀錄留著（次數照算），只是不再有名字
+            conn.execute("UPDATE explore_mascot_pets SET name = NULL WHERE user_id = ?", (str(uid),))
             conn.commit()
     return bool(hidden)
 
@@ -2331,6 +2357,187 @@ def _build_space_server_payload(guild_id, server: dict) -> dict:
         "icon_url": f"/api/explore/icon/guild/{guild_id}" if guild is not None and getattr(guild, "icon", None) else None,
         "is_public": bool(server.get("is_public")),
     }
+
+
+# --- 吉祥物 ---
+# 每個伺服器空間都有一隻，在房間裡走來走去（位置由遊戲端用伺服器 id 與時間算，所有人看到的一樣）。
+# 摸牠：每人隔 20 小時才再算一次「被摸了幾次」，不同的人來摸比同一個人一直摸更有意義。
+# 心情看最後一次被摸的時間；等級跟著共同成長的時數，只是外觀，不發幣。
+# 「今天誰摸過」的名單規則和最近來過的人一樣：只給成員看，其他伺服器的訪客與選擇不被列出的人只算人數。
+# 管理員可以改名字、換動物、藏起來（藏起來時只有管理員看得到半透明的牠，用來再叫出來）。
+
+MASCOT_SPECIES = ("shiba", "cat", "dog", "pig")
+MASCOT_DEFAULT_SPECIES = "shiba"
+MASCOT_EMOJI = {"shiba": "🐕", "cat": "🐈", "dog": "🐶", "pig": "🐷"}  # 和遊戲的卡片一樣
+MASCOT_NAME_MAX = 16
+# Lv.1～Lv.10 需要的共同成長時數。和家具解鎖的時數（1、2、4、8…小時）錯開，兩個通知才不會同時跳出來
+MASCOT_LEVEL_HOURS = (0, 0.5, 3, 6, 10, 20, 36, 72, 120, 240)
+MASCOT_COUNT_SECONDS = 20 * 3600  # 同一個人隔多久再摸才再算一次
+MASCOT_TODAY_SECONDS = 24 * 3600
+MASCOT_LONELY_SECONDS = 3 * 24 * 3600
+MASCOT_KEEP_SECONDS = 14 * 24 * 3600
+MASCOT_LIST_LIMIT = 12
+MASCOT_PET_RATE_SECONDS = 1.5  # 連點只會擋掉，不算錯誤
+_MASCOT_UNSET = object()
+
+
+def mascot_level(minutes) -> int:
+    hours = max(0, int(minutes or 0)) / 60
+    return sum(1 for threshold in MASCOT_LEVEL_HOURS if hours >= threshold)
+
+
+def mascot_mood(last_pet_at, now: float) -> str:
+    """new：還沒被摸過；happy：一天內；ok：三天內；lonely：三天以上沒人摸。"""
+    if not last_pet_at:
+        return "new"
+    age = now - float(last_pet_at)
+    if age <= MASCOT_TODAY_SECONDS:
+        return "happy"
+    if age <= MASCOT_LONELY_SECONDS:
+        return "ok"
+    return "lonely"
+
+
+def normalize_mascot_name(raw, guild_id) -> str | None:
+    """合併空白、最多 16 字、用聊天禁字過濾；空字串代表用預設名字。"""
+    if not isinstance(raw, str):
+        return None
+    text = " ".join(raw.split())[:MASCOT_NAME_MAX]
+    if not text:
+        return None
+    filtered, _ = filter_chat_text(text, str(guild_id))
+    return filtered
+
+
+def _mascot_row(conn, key: str):
+    return conn.execute(
+        "SELECT species, name, hidden, pets_total, last_pet_at FROM explore_space_mascot WHERE space_key = ?",
+        (key,),
+    ).fetchone()
+
+
+def get_space_mascot(guild_id, now: float | None = None) -> dict:
+    """所有人都一樣的部分（廣播用）：種類、名字、等級、心情、次數。"""
+    now = time.time() if now is None else float(now)
+    key = _space_key(guild_id)
+    with db.get_connection() as conn:
+        row = _mascot_row(conn, key)
+        today = conn.execute(
+            "SELECT COUNT(*) FROM explore_mascot_pets WHERE space_key = ? AND last_at >= ?",
+            (key, now - MASCOT_TODAY_SECONDS),
+        ).fetchone()[0]
+    species, name, hidden, total, last_pet_at = row or (MASCOT_DEFAULT_SPECIES, None, 0, 0, None)
+    return {
+        "species": species if species in MASCOT_SPECIES else MASCOT_DEFAULT_SPECIES,
+        "name": name or None,
+        "hidden": bool(hidden),
+        "level": mascot_level(get_space_growth_minutes(guild_id)),
+        "mood": mascot_mood(last_pet_at, now),
+        "pets_total": int(total or 0),
+        "today": int(today or 0),
+    }
+
+
+def pet_space_mascot(guild_id, user_id, name, is_member: bool, now: float | None = None) -> dict:
+    """摸一下。回傳 {"counted": 這次有沒有算進次數}。藏起來的吉祥物不能摸。"""
+    now = time.time() if now is None else float(now)
+    key = _space_key(guild_id)
+    uid = str(int(user_id))
+    listed = bool(is_member) and not is_visits_hidden(user_id)
+    stored_name = str(name or "")[:VISIT_NAME_MAX] if listed else None
+    with db.get_connection() as conn:
+        row = _mascot_row(conn, key)
+        if row is not None and row[2]:
+            raise SpaceObjectError("mascot_hidden")
+        previous = conn.execute(
+            "SELECT last_counted FROM explore_mascot_pets WHERE space_key = ? AND user_id = ?", (key, uid)
+        ).fetchone()
+        counted = previous is None or now - float(previous[0] or 0) >= MASCOT_COUNT_SECONDS
+        conn.execute(
+            "INSERT OR REPLACE INTO explore_mascot_pets (space_key, user_id, name, is_member, last_counted, last_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (key, uid, stored_name, 1 if is_member else 0, now if counted else float(previous[0]), now),
+        )
+        if row is None:
+            conn.execute(
+                "INSERT INTO explore_space_mascot (space_key, species, name, hidden, pets_total, last_pet_at)"
+                " VALUES (?, ?, NULL, 0, ?, ?)",
+                (key, MASCOT_DEFAULT_SPECIES, 1 if counted else 0, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE explore_space_mascot SET pets_total = pets_total + ?, last_pet_at = ? WHERE space_key = ?",
+                (1 if counted else 0, now, key),
+            )
+        conn.execute(
+            "DELETE FROM explore_mascot_pets WHERE space_key = ? AND last_at < ?", (key, now - MASCOT_KEEP_SECONDS)
+        )
+        conn.commit()
+    return {"counted": counted}
+
+
+def update_space_mascot(guild_id, *, species=None, name=_MASCOT_UNSET, hidden=None) -> None:
+    """管理員的設定。name=None 代表改回預設名字；沒給的欄位不變。"""
+    if species is not None and species not in MASCOT_SPECIES:
+        raise SpaceObjectError("bad_species")
+    key = _space_key(guild_id)
+    with db.get_connection() as conn:
+        row = _mascot_row(conn, key)
+        current_species, current_name, current_hidden = (row[0], row[1], row[2]) if row else (MASCOT_DEFAULT_SPECIES, None, 0)
+        new_species = species if species is not None else current_species
+        new_name = current_name if name is _MASCOT_UNSET else name
+        new_hidden = int(bool(hidden)) if hidden is not None else int(current_hidden or 0)
+        if row is None:
+            conn.execute(
+                "INSERT INTO explore_space_mascot (space_key, species, name, hidden, pets_total, last_pet_at)"
+                " VALUES (?, ?, ?, ?, 0, NULL)",
+                (key, new_species, new_name, new_hidden),
+            )
+        else:
+            conn.execute(
+                "UPDATE explore_space_mascot SET species = ?, name = ?, hidden = ? WHERE space_key = ?",
+                (new_species, new_name, new_hidden, key),
+            )
+        conn.commit()
+
+
+def get_mascot_petters(guild_id, viewer_id=None, now: float | None = None) -> dict:
+    """一天內摸過的人：有名字的成員（新的在前，不含看的人自己）與沒列出名字的人數；以及看的人自己摸過沒。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT user_id, name, last_at FROM explore_mascot_pets"
+            " WHERE space_key = ? AND last_at >= ? ORDER BY last_at DESC",
+            (_space_key(guild_id), now - MASCOT_TODAY_SECONDS),
+        ).fetchall()
+    viewer = str(viewer_id) if viewer_id is not None else None
+    named = [
+        {"user_id": str(uid), "name": name, "ts": int(ts)}
+        for uid, name, ts in rows
+        if name and str(uid) != viewer
+    ]
+    return {
+        "petters": named[:MASCOT_LIST_LIMIT],
+        "more": max(0, len(named) - MASCOT_LIST_LIMIT),
+        "others": sum(1 for uid, name, _ts in rows if not name and str(uid) != viewer),
+        "petted_by_me": any(str(uid) == viewer for uid, _name, _ts in rows),
+    }
+
+
+def _build_space_mascot_payload(guild_id, user_id, guild_ids, *, with_petters: bool = False) -> dict:
+    """空間資料裡的吉祥物；卡片打開時（with_petters）再加上今天摸過的人，只有成員拿得到名單。"""
+    now = time.time()
+    payload = get_space_mascot(guild_id, now)
+    petters = get_mascot_petters(guild_id, user_id, now)
+    payload["petted_by_me"] = petters["petted_by_me"]
+    payload["can_manage"] = _is_explore_guild_admin(guild_id, user_id)
+    if with_petters:
+        can_see = _is_explore_server_member(guild_id, guild_ids)
+        payload["can_see"] = can_see
+        payload["petters"] = petters["petters"] if can_see else []
+        payload["more"] = petters["more"] if can_see else 0
+        payload["others"] = petters["others"] if can_see else 0
+    return payload
 
 
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
@@ -3130,7 +3337,7 @@ def explore_get_space_data(guild_id: str):
     if gid == 'world':
         return jsonify({
             'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
-            'server': None, 'visits': None,
+            'server': None, 'visits': None, 'mascot': None,
         })
     return jsonify({
         'tiles': tiles,
@@ -3141,7 +3348,24 @@ def explore_get_space_data(guild_id: str):
         'growth': _build_space_growth_payload(gid),
         'server': _build_space_server_payload(gid, server),
         'visits': _build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids),
+        'mascot': _build_space_mascot_payload(gid, g.explore_user["user_id"], guild_ids),
     })
+
+
+@app.route('/api/explore/space/<guild_id>/mascot', methods=['GET'])
+@_require_explore_auth
+def explore_get_space_mascot(guild_id: str):
+    """吉祥物卡片：打開時重讀，含今天摸過牠的人（只有成員拿得到名單）。"""
+    if not str(guild_id).isdigit():
+        return jsonify({'error': 'Not found'}), 404
+    gid = str(guild_id)
+    server = get_explore_server(int(gid))
+    if not server or not server.get('enabled'):
+        return jsonify({'error': 'Server not enabled'}), 404
+    guild_ids = _get_request_explore_guild_ids(refresh=False)
+    if not _can_access_explore_server(server, gid, guild_ids):
+        return jsonify({'error': 'Forbidden'}), 403
+    return jsonify(_build_space_mascot_payload(gid, g.explore_user["user_id"], guild_ids, with_petters=True))
 
 
 @app.route('/api/explore/space/<guild_id>/visits', methods=['GET'])
@@ -4582,6 +4806,68 @@ async def on_status_set(sid, data=None):
     await sio.emit("user_status", {"guild_id": guild_id, "user_id": uid, "status": status}, room=guild_id)
 
 
+@sio.on("mascot_pet")
+async def on_mascot_pet(sid, data=None):
+    """摸吉祥物。房間裡的人都看得到愛心；訪客也可以摸，只是不留名字。"""
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    uid = str(sess["user_id"])
+    now = time.time()
+    with _xp_lock:
+        per_user = _xp_cooldowns.setdefault(uid, {})
+        if now - per_user.get("mascot_rate", 0.0) < MASCOT_PET_RATE_SECONDS:
+            return
+        per_user["mascot_rate"] = now
+    with _presence_lock:
+        me = (space_players.get(guild_id) or {}).get(uid)
+        if me is None:
+            return
+        name, is_member = me.get("name"), bool(me.get("member"))
+    try:
+        result = await asyncio.to_thread(pet_space_mascot, guild_id, uid, name, is_member, now)
+    except SpaceObjectError as exc:
+        await sio.emit("mascot_error", {"guild_id": guild_id, "code": exc.code}, to=sid)
+        return
+    _mark_space_active(guild_id, uid, now)
+    mascot = await asyncio.to_thread(get_space_mascot, guild_id, now)
+    await sio.emit(
+        "mascot_petted",
+        {"guild_id": guild_id, "user_id": uid, "counted": result["counted"], "mascot": mascot},
+        room=guild_id,
+    )
+
+
+@sio.on("mascot_settings")
+async def on_mascot_settings(sid, data=None):
+    """管理員改名字、換動物、藏起來。只改有送來的欄位；name 是空字串時改回預設名字。"""
+    ctx = await _decor_context(sid)
+    if not ctx:
+        return
+    sess, guild_id, _server = ctx
+    if not _is_explore_guild_admin(guild_id, sess["user_id"]):
+        await sio.emit("mascot_error", {"guild_id": guild_id, "code": "forbidden"}, to=sid)
+        return
+    payload = data if isinstance(data, dict) else {}
+    changes = {}
+    if "species" in payload:
+        changes["species"] = str(payload.get("species") or "")
+    if "name" in payload:
+        changes["name"] = normalize_mascot_name(payload.get("name"), guild_id)
+    if "hidden" in payload:
+        changes["hidden"] = bool(payload.get("hidden"))
+    if not changes:
+        return
+    try:
+        await asyncio.to_thread(update_space_mascot, guild_id, **changes)
+    except SpaceObjectError as exc:
+        await sio.emit("mascot_error", {"guild_id": guild_id, "code": exc.code}, to=sid)
+        return
+    mascot = await asyncio.to_thread(get_space_mascot, guild_id)
+    await sio.emit("mascot_state", {"guild_id": guild_id, "mascot": mascot}, room=guild_id)
+
+
 @sio.on("chat_send")
 async def on_chat_send(sid, data=None):
     """伺服內聊天:過濾禁字後廣播,並橋接到 Discord 頻道。"""
@@ -4774,7 +5060,7 @@ async def on_music_action(sid, data=None):
 
 
 # --- 狀態訊息：bot 在管理員指定的頻道維護一則訊息，不開 Activity 的人也看得到空間裡現在的樣子 ---
-# 內容：誰在裡面（坐著或走動、狀態文字）、自動風琴在播什麼、共同成長、最近 7 天來過幾位，加一個進入按鈕。
+# 內容：誰在裡面（坐著或走動、狀態文字）、自動風琴在播什麼、共同成長、最近 7 天來過幾位、吉祥物，加一個進入按鈕。
 # 隱私和門牌卡片一樣：只列伺服器成員的名字；其他伺服器的訪客、選擇不被列出的人只算人數。
 # 曲名只在 bot 所在的語音頻道 @everyone 看得到時才顯示（頻道裡的人不一定看得到那個語音頻道）。
 # 每 20 秒檢查一次，內容變了才編輯；摘要存在設定裡，bot 重啟後不會把每則訊息都重新編輯一次。
@@ -4822,6 +5108,7 @@ def _status_message_stored(guild_id, user_ids, preferred_locale=None) -> dict:
         "minutes": get_space_growth_minutes(gid),
         "recent": count_recent_space_visitors(gid),
         "hidden": {str(uid) for uid in user_ids if is_visits_hidden(uid)},
+        "mascot": get_space_mascot(gid),
     }
 
 
@@ -4875,6 +5162,7 @@ def _status_message_snapshot(guild, players: list[dict], stored: dict) -> dict:
         int(item["unlock"]) * 60 for item in _get_furniture_catalog().values() if item.get("unlock")
     )
     next_unlock = next((value for value in thresholds if value > minutes), None)
+    mascot = stored.get("mascot")
     return {
         "locale": stored["locale"],
         "name": str(getattr(guild, "name", "") or ""),
@@ -4885,6 +5173,10 @@ def _status_message_snapshot(guild, players: list[dict], stored: dict) -> dict:
         "next_unlock_hours": None if next_unlock is None else -(-(next_unlock - minutes) // 60),
         "recent": int(stored["recent"]),
         "music": _status_message_music(guild),
+        # 藏起來的吉祥物不出現；被摸的總次數不放，不然每摸一下就要編輯一次
+        "mascot": None if not mascot or mascot.get("hidden") else {
+            key: mascot.get(key) for key in ("species", "name", "level", "mood", "today")
+        },
     }
 
 
@@ -4940,6 +5232,15 @@ def _status_message_embed(snapshot: dict) -> discord.Embed:
         growth += "\n" + t("explore.status.next_unlock", count=snapshot["next_unlock_hours"])
     embed.add_field(name=t("explore.status.growth"), value=growth, inline=True)
     embed.add_field(name=t("explore.status.recent"), value=t("explore.status.recent_value", count=snapshot["recent"]), inline=True)
+    mascot = snapshot.get("mascot")
+    if snapshot["enabled"] and mascot:
+        species = mascot["species"] if mascot.get("species") in MASCOT_SPECIES else MASCOT_DEFAULT_SPECIES
+        name = discord.utils.escape_markdown(mascot.get("name") or t(f"explore.status.mascot_name.{species}"))
+        value = f"{MASCOT_EMOJI[species]} **{name}** · Lv.{int(mascot.get('level') or 1)}"
+        value += "\n" + t(f"explore.status.mascot_mood.{mascot.get('mood') or 'new'}")
+        if mascot.get("today"):
+            value += "\n" + t("explore.status.mascot_today", count=int(mascot["today"]))
+        embed.add_field(name=t("explore.status.mascot"), value=value, inline=True)
     embed.set_footer(text=t("explore.status.footer"))
     embed.timestamp = discord.utils.utcnow()
     return embed

@@ -122,6 +122,23 @@
             "one": "{count} person is here now",
             "other": "{count} people are here now"
         },
+        "mascot": "🐾 Mascot",
+        "mascot_mood": {
+            "happy": "In a great mood",
+            "lonely": "Nobody has petted it for days. A bit lonely.",
+            "new": "Just moved in, waiting for a pet",
+            "ok": "Misses everyone a little"
+        },
+        "mascot_name": {
+            "cat": "Soot",
+            "dog": "Lucky",
+            "pig": "Oinky",
+            "shiba": "Mochi"
+        },
+        "mascot_today": {
+            "one": "Petted by {count} person today",
+            "other": "Petted by {count} people today"
+        },
         "music": "🎵 Now playing",
         "next_unlock": {
             "one": "Next furniture unlocks in {count} hour",
