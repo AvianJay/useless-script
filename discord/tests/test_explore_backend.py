@@ -6,7 +6,8 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2719,6 +2720,113 @@ class VoiceBoardTests(ExploreBackendTestCase):
         fake_log.assert_called_once()
 
 
+class VisitorSnapshotTests(ExploreBackendTestCase):
+    MIDNIGHT = datetime(2026, 12, 12, 16, tzinfo=timezone.utc).timestamp()  # 台灣 12/13 零時
+
+    def rows(self):
+        with closing(database.db.get_connection()) as conn:
+            return conn.execute(
+                "SELECT day, build, metric, dim, bucket, count FROM explore_metrics_daily "
+                "WHERE metric = ? ORDER BY day, bucket", (explore_metrics.VISITOR_SNAPSHOT,),
+            ).fetchall()
+
+    def test_counts_distinct_visitors_per_space_including_members_and_guests(self):
+        now = self.MIDNIGHT
+        for size in (1, 2, 3, 4):
+            for uid in range(1, size + 1):
+                Explore.record_space_visit(size, uid, "Name", uid == 1, now=now)
+        Explore.record_space_visit(2, 1, "Again", True, now=now)
+        Explore.record_space_visit(2, 99, "Hidden", True, now=now)
+        Explore.set_visits_hidden(99, True)
+        Explore._snapshot_space_visitors(now)
+        self.assertEqual([(bucket, n) for *_, bucket, n in self.rows()], [("1", 1), ("2", 1), ("3+", 2)])
+
+    def test_inclusive_seven_day_boundary_excludes_stale_future_and_non_guild_rows(self):
+        now = self.MIDNIGHT
+        cutoff = now - Explore.VISIT_KEEP_SECONDS
+        with closing(database.db.get_connection()) as conn:
+            conn.executemany(
+                "INSERT INTO explore_space_visits VALUES (?, ?, NULL, 0, ?)",
+                [("guild:1", "1", cutoff - 0.1), ("guild:1", "2", cutoff), ("guild:1", "3", now),
+                 ("guild:1", "4", now + 0.1), ("world", "5", now), ("user:9", "6", now)],
+            )
+            conn.commit()
+        Explore._snapshot_space_visitors(now)
+        self.assertEqual([(bucket, n) for *_, bucket, n in self.rows()], [("1", 0), ("2", 1), ("3+", 0)])
+
+    def test_empty_day_restart_new_build_and_taiwan_midnight(self):
+        now = self.MIDNIGHT
+        self.metrics.incr("street", "directory", "all")
+        Explore._snapshot_space_visitors(now - 60)
+        for uid in range(3):
+            Explore.record_space_visit(7, uid + 1, None, False, now=now - 30)
+        Explore._snapshot_space_visitors(now - 10)
+        restarted = explore_metrics.MetricsBuffer(lambda: database.db.db_path, "nextbuild")
+        with patch.object(Explore, "_metrics", restarted):
+            Explore._snapshot_space_visitors(now - 1)
+            Explore._snapshot_space_visitors(now)
+        rows = self.rows()
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([(day, build, count) for day, build, _, _, bucket, count in rows if bucket == "3+"],
+                         [("2026-12-12", "testbuild", 0), ("2026-12-13", "nextbuild", 1)])
+        self.assertEqual(self.metrics.flush(), 1)  # 快照沒有取走事件計數
+        report = explore_metrics.format_summary(rows)
+        self.assertIn("2026-12-12  3 位以上：0 間", report)
+        self.assertIn("2026-12-13  3 位以上：1 間", report)
+
+    async def test_concurrent_builds_only_commit_one_snapshot(self):
+        def snapshot(build):
+            buffer = explore_metrics.MetricsBuffer(lambda: database.db.db_path, build)
+            with closing(database.db.get_connection()) as conn:
+                explore_metrics.record_visitor_snapshot(buffer, conn, self.MIDNIGHT, Explore.VISIT_KEEP_SECONDS)
+
+        await asyncio.gather(*(asyncio.to_thread(snapshot, build) for build in ("first", "second")))
+        rows = self.rows()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len({row[1] for row in rows}), 1)
+
+    def test_interrupted_snapshot_rolls_back_and_can_retry(self):
+        incr = self.metrics.incr
+
+        def fail_second(metric, dim, bucket, *args, **kwargs):
+            if bucket == "2":
+                raise sqlite3.OperationalError("interrupted")
+            return incr(metric, dim, bucket, *args, **kwargs)
+
+        with patch.object(self.metrics, "incr", fail_second), self.assertRaises(sqlite3.OperationalError):
+            Explore._snapshot_space_visitors(self.MIDNIGHT)
+        self.assertEqual(self.rows(), [])
+        Explore._snapshot_space_visitors(self.MIDNIGHT)
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_cli_and_stored_values_are_anonymous_and_explain_opt_out(self):
+        now = time.time()
+        for uid in (812345670, 812345671, 812345672):
+            Explore.record_space_visit(923456789, uid, "PrivateName", True, now=now)
+        Explore._snapshot_space_visitors(now)
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["explore_metrics.py", "--db", database.db.db_path, "--days", "7"]), \
+                redirect_stdout(output):
+            explore_metrics._main()
+        report = output.getvalue()
+        self.assertIn("3 位以上：1 間", report)
+        self.assertIn("偏低", report)
+        for private in ("923456789", "81234567", "PrivateName", "guild:"):
+            self.assertNotIn(private, report + str(self.rows()))
+
+    async def test_ready_loop_retries_failures_and_skips_successful_day_without_players(self):
+        self.assertIn(Explore._visitor_snapshot_loop, Explore.on_ready_tasks)
+        today, tomorrow = "2026-12-12", "2026-12-13"
+        with patch.object(explore_metrics, "today_key", side_effect=[today, today, today, tomorrow]), \
+                patch.object(Explore, "_snapshot_space_visitors",
+                             side_effect=[sqlite3.OperationalError("locked"), today, tomorrow]) as snapshot, \
+                patch.object(asyncio, "sleep", AsyncMock(side_effect=[None, None, None, asyncio.CancelledError()])), \
+                patch.object(Explore, "log") as log, self.assertRaises(asyncio.CancelledError):
+            await Explore._visitor_snapshot_loop()
+        self.assertEqual(snapshot.call_count, 3)
+        log.assert_called_once()
+
+
 class VisitTests(ExploreBackendTestCase):
     """門牌卡片的「最近來過的人」：成員看得到成員的名字，其他伺服器的訪客只算人數，可以選擇不被列出。"""
 
@@ -3660,6 +3768,60 @@ class DirectoryTests(ExploreBackendTestCase):
     def test_the_list_is_capped(self):
         with patch.object(Explore, "DIRECTORY_LIMIT", 1):
             self.assertEqual(len(self.listed()), 1)
+
+    def test_directory_sql_is_batched_and_limit_is_global(self):
+        guilds = {gid: SimpleNamespace(id=gid, name="Cafe", icon=None) for gid in range(1000, 1200)}
+        with closing(database.db.get_connection()) as conn:
+            conn.executemany(
+                "INSERT INTO server_configs VALUES (?, 'explore_config', ?)",
+                [(gid, '{"is_public": true}') for gid in guilds],
+            )
+            conn.commit()
+        # 最後一批也要參加排序；其餘同名同分的空間用 id 決勝。
+        Explore.space_presence["1199"] = {"1"}
+        connect = sqlite3.connect
+        queries = []
+
+        def traced(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(queries.append)
+            return conn
+
+        for batch_size, expected_queries in ((500, 2), (99, 4)):
+            queries.clear()
+            with patch.object(Explore.bot, "get_guild", guilds.get), \
+                    patch.object(Explore, "_DIRECTORY_BATCH_SIZE", batch_size), \
+                    patch.object(sqlite3, "connect", traced):
+                entries = self.listed()
+            self.assertEqual(len(queries), expected_queries)
+            self.assertEqual([e["id"] for e in entries], ["1199"] + [str(i) for i in range(1000, 1029)])
+
+    def test_directory_uses_exact_visit_cutoff_and_unrounded_mascot_minutes(self):
+        now = 1_900_000_000
+        cutoff = now - Explore.VISIT_KEEP_SECONDS
+        Explore.record_space_visit(self.OPEN, "7", "Ann", True, now=cutoff - 0.1)
+        Explore.record_space_visit(self.OPEN, "8", None, False, now=cutoff)
+        Explore.add_space_growth({self.OPEN: 30})
+        with patch.object(Explore.time, "time", return_value=now):
+            cafe = next(e for e in self.listed() if e["id"] == self.OPEN)
+        self.assertEqual((cafe["recent"], cafe["hours"], cafe["mascot"]["level"]), (1, 0, 2))
+
+    def test_directory_rechecks_viewer_presence_and_access_each_request(self):
+        def cafe():
+            entries = self.get("/api/explore/directory").get_json()["spaces"]
+            return next((e for e in entries if e["id"] == self.OPEN), None)
+
+        self.assertFalse(cafe()["is_member"])
+        self.viewer_guilds = {self.OPEN}
+        Explore.space_presence[self.OPEN] = {"1", "2"}
+        entry = cafe()
+        self.assertTrue(entry["is_member"])
+        self.assertEqual(entry["inside"], 2)
+        for changes in ({"is_public": False}, {"enabled": False}, {"require_join": True}):
+            Explore._save_explore_server_config(int(self.OPEN), {"is_public": True, **changes})
+            self.assertIsNone(cafe())
+            Explore._save_explore_server_config(int(self.OPEN), {"is_public": True})
+            self.assertIsNotNone(cafe())
 
     def test_random_visits_someone_elses_space(self):
         entries = self.listed()

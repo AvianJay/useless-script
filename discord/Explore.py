@@ -27,6 +27,7 @@ import math
 import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from casino_service import CasinoError, default_casino_service, init_casino_tables
 import atexit
 import explore_metrics
@@ -2254,6 +2255,24 @@ VISIT_NAME_MAX = 64
 VISIT_HIDE_KEY = "explore_hide_visits"
 
 
+def _snapshot_space_visitors(now: float | None = None) -> str:
+    now = time.time() if now is None else float(now)
+    with closing(db.get_connection()) as conn:
+        return explore_metrics.record_visitor_snapshot(_metrics, conn, now, VISIT_KEEP_SECONDS)
+
+
+async def _visitor_snapshot_loop() -> None:
+    """bot 就緒即取快照，不必等玩家上線。跨日或寫入失敗時，下一分鐘再試。"""
+    recorded_day = None
+    while True:
+        try:
+            if recorded_day != explore_metrics.today_key():
+                recorded_day = await asyncio.to_thread(_snapshot_space_visitors)
+        except Exception as exc:
+            log(f"Explore visitor snapshot failed: {type(exc).__name__}", level=logging.WARNING, module_name="Explore")
+        await asyncio.sleep(60)
+
+
 def is_visits_hidden(user_id) -> bool:
     try:
         return bool(get_user_data(0, int(user_id), VISIT_HIDE_KEY, False))
@@ -2417,6 +2436,15 @@ def _mascot_row(conn, key: str):
     ).fetchone()
 
 
+def _mascot_summary(species, name, minutes) -> dict:
+    """目錄與完整卡片共用的外觀；等級依分鐘計算，不能先捨去不足一小時的部分。"""
+    return {
+        "species": species if species in MASCOT_SPECIES else MASCOT_DEFAULT_SPECIES,
+        "name": name or None,
+        "level": mascot_level(minutes),
+    }
+
+
 def get_space_mascot(guild_id, now: float | None = None) -> dict:
     """所有人都一樣的部分（廣播用）：種類、名字、等級、心情、次數。"""
     now = time.time() if now is None else float(now)
@@ -2429,10 +2457,8 @@ def get_space_mascot(guild_id, now: float | None = None) -> dict:
         ).fetchone()[0]
     species, name, hidden, total, last_pet_at = row or (MASCOT_DEFAULT_SPECIES, None, 0, 0, None)
     return {
-        "species": species if species in MASCOT_SPECIES else MASCOT_DEFAULT_SPECIES,
-        "name": name or None,
+        **_mascot_summary(species, name, get_space_growth_minutes(guild_id)),
         "hidden": bool(hidden),
-        "level": mascot_level(get_space_growth_minutes(guild_id)),
         "mood": mascot_mood(last_pet_at, now),
         "pets_total": int(total or 0),
         "today": int(today or 0),
@@ -3327,39 +3353,67 @@ def explore_get_server_info(guild_id: str):
 # 隨機拜訪從目錄裡挑一間別人的空間（不含現在所在的、自己是成員的）：現在有人的、最近有人來的比較容易被挑到。
 
 DIRECTORY_LIMIT = 30
+_DIRECTORY_BATCH_SIZE = 500  # 加上時間參數也不超過舊版 SQLite 的 999 個參數上限
 
 
-def _directory_entry(guild, server, guild_ids) -> dict:
-    gid = str(guild.id)
-    with _presence_lock:
-        inside = len(space_presence.get(gid, set()))
-    mascot = get_space_mascot(gid)
-    return {
-        "id": gid,
-        "name": str(guild.name or ""),
-        "icon_url": "/api/explore/icon/guild/" + gid if guild.icon else None,
-        "is_member": _is_explore_server_member(gid, guild_ids),
-        "inside": inside,
-        "hours": get_space_growth_minutes(gid) // 60,
-        "recent": count_recent_space_visitors(gid),
-        "mascot": None if mascot["hidden"] else {key: mascot[key] for key in ("species", "name", "level")},
-    }
+def _directory_details(keys: list[str]) -> dict:
+    """只查公開空間。以候選清單為主表，沒有成長、到訪或吉祥物紀錄的新家也會列出。"""
+    details = {}
+    cutoff = time.time() - VISIT_KEEP_SECONDS
+    with closing(db.get_connection()) as conn:
+        for start in range(0, len(keys), _DIRECTORY_BATCH_SIZE):
+            batch = keys[start:start + _DIRECTORY_BATCH_SIZE]
+            values = ",".join(["(?)"] * len(batch))
+            rows = conn.execute(f"""
+                WITH spaces(space_key) AS (VALUES {values})
+                SELECT s.space_key, COALESCE(g.minutes, 0),
+                       (SELECT COUNT(*) FROM explore_space_visits v
+                        WHERE v.space_key = s.space_key AND v.last_visit >= ?),
+                       m.species, m.name, m.hidden
+                FROM spaces s
+                LEFT JOIN explore_space_growth g ON g.space_key = s.space_key
+                LEFT JOIN explore_space_mascot m ON m.space_key = s.space_key
+            """, (*batch, cutoff))
+            for key, minutes, recent, species, name, hidden in rows:
+                details[key] = {
+                    "hours": int(minutes) // 60,
+                    "recent": recent,
+                    "mascot": None if hidden else _mascot_summary(species, name, minutes),
+                }
+    return details
 
 
 def get_space_directory(guild_ids) -> list[dict]:
     """公開空間目錄：現在有人的排前面，再看最近的到訪、共同成長。"""
-    entries = []
-    for gid in get_all_server_config_key("explore_config") or {}:
+    guilds = {}
+    for gid, raw in (get_all_server_config_key("explore_config") or {}).items():
+        server = _normalize_explore_server_config(raw)
+        if not server["enabled"] or not server["is_public"] or server["require_join"]:
+            continue
         try:
-            server = get_explore_server(int(gid))
+            guild = bot.get_guild(int(gid))
         except (TypeError, ValueError):
             continue
-        if not server or not server.get("enabled") or not server.get("is_public") or server.get("require_join"):
-            continue
-        guild = bot.get_guild(int(gid))
-        if not guild:
-            continue
-        entries.append(_directory_entry(guild, server, guild_ids))
+        if guild:
+            guilds[_space_key(guild.id)] = guild
+    if not guilds:
+        return []
+
+    details = _directory_details(list(guilds))
+    member_ids = {str(gid) for gid in guild_ids or ()}
+    entries = []
+    for key, guild in guilds.items():
+        gid = str(guild.id)
+        with _presence_lock:
+            inside = len(space_presence.get(gid, ()))
+        entries.append({
+            "id": gid,
+            "name": str(guild.name or ""),
+            "icon_url": "/api/explore/icon/guild/" + gid if guild.icon else None,
+            "is_member": gid in member_ids,
+            "inside": inside,
+            **details[key],
+        })
     entries.sort(key=lambda e: (-e["inside"], -e["recent"], -e["hours"], e["name"].lower(), e["id"]))
     return entries[:DIRECTORY_LIMIT]
 
@@ -5465,6 +5519,7 @@ class PlayView(i18n.I18nView):
 bot.add_view(PlayView())
 bot.add_view(StatusMessageView())
 on_ready_tasks.append(_status_message_loop)
+on_ready_tasks.append(_visitor_snapshot_loop)
 
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)

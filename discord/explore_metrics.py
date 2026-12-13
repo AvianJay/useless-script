@@ -7,7 +7,8 @@
 - 為了算出回訪分布，本功能唯一新增的個人資料是「最後活躍日期」
   （user_data 的 ``explore_last_seen_day``，只有日期字串）。
 - 數值在寫入前就分桶，原始時間長度不落地。
-- 計數先累積在記憶體，定期批次寫入；程序異常結束時最多遺失一個批次。
+- 事件計數先累積在記憶體，定期批次寫入；程序異常結束時最多遺失一個批次。
+  到訪快照則一次寫入當天所有級距，不累加不同日期或版本的快照。
 
 本模組不匯入 globalenv，可單獨執行以查看報表：
 
@@ -190,8 +191,14 @@ def init_metrics_table(conn: sqlite3.Connection) -> None:
     )
 
 
+_INSERT_DAILY = """
+    INSERT INTO explore_metrics_daily (day, build, metric, dim, bucket, count)
+    VALUES (?, ?, ?, ?, ?, ?)
+"""
+
+
 class MetricsBuffer:
-    """執行緒安全的計數緩衝；incr 不做 I/O，flush 才寫資料庫。"""
+    """執行緒安全的計數緩衝；一般事件等 flush 才寫，快照使用呼叫端的交易。"""
 
     def __init__(self, db_path_getter, build: str, *, flush_interval: float = 30.0):
         self._db_path_getter = db_path_getter
@@ -202,8 +209,14 @@ class MetricsBuffer:
         self._last_flush = time.monotonic()
         self._flushing = False
 
-    def incr(self, metric: str, dim: str = "", bucket: str = "", amount: int = 1) -> None:
+    def incr(self, metric: str, dim: str = "", bucket: str = "", amount: int = 1, *,
+             snapshot: tuple[sqlite3.Connection, str] | None = None) -> None:
         amount = int(amount)
+        if snapshot is not None:
+            # 快照的 0 也有意義：有量到但沒有符合的空間，和當天沒有執行不同。
+            conn, day = snapshot
+            conn.execute(_INSERT_DAILY, (day, self._build, metric, dim, bucket, amount))
+            return
         if amount <= 0:
             return
         key = (today_key(), str(metric), str(dim), str(bucket))
@@ -238,9 +251,7 @@ class MetricsBuffer:
             with closing(sqlite3.connect(self._db_path_getter(), timeout=10)) as conn:
                 init_metrics_table(conn)
                 conn.executemany(
-                    """
-                    INSERT INTO explore_metrics_daily (day, build, metric, dim, bucket, count)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    _INSERT_DAILY + """
                     ON CONFLICT(day, build, metric, dim, bucket)
                     DO UPDATE SET count = count + excluded.count
                     """,
@@ -314,6 +325,37 @@ def record_street(buffer: MetricsBuffer, action: str) -> None:
         buffer.incr("street", action, "all")
 
 
+VISITOR_SNAPSHOT = "space_visitors_7d"
+
+
+def record_visitor_snapshot(buffer: MetricsBuffer, conn: sqlite3.Connection, now: float, keep_seconds: int) -> str:
+    """每個台灣日只取第一次成功的快照，回傳已寫入的日期。僅取人數，不讀出任何識別資料。"""
+    day = today_key(datetime.fromtimestamp(now, _DAY_TZ))
+    counts = {"1": 0, "2": 0, "3+": 0}
+    # 主鍵 (space_key, user_id) 已保證每人每空間一筆；成員與外來訪客都算。
+    # 先完成彙總再取得寫鎖，避免掃描到訪表時阻擋其他寫入。
+    for (visitors,) in conn.execute(
+        """
+        SELECT COUNT(*) FROM explore_space_visits
+        WHERE space_key GLOB 'guild:[0-9]*' AND last_visit BETWEEN ? AND ?
+        GROUP BY space_key
+        """,
+        (now - keep_seconds, now),
+    ):
+        counts["3+" if visitors >= 3 else str(visitors)] += 1
+
+    with conn:
+        # 判重不含 build：同日更新遊戲或兩個程序同時啟動，也只能留下一份完整快照。
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(
+            "SELECT 1 FROM explore_metrics_daily WHERE day = ? AND metric = ? LIMIT 1",
+            (day, VISITOR_SNAPSHOT),
+        ).fetchone():
+            for bucket, amount in counts.items():
+                buffer.incr(VISITOR_SNAPSHOT, "spaces", bucket, amount, snapshot=(conn, day))
+    return day
+
+
 def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str, str, int]]:
     since = (datetime.now(_DAY_TZ) - timedelta(days=max(1, int(days)) - 1)).strftime("%Y-%m-%d")
     with closing(sqlite3.connect(db_path, timeout=10)) as conn:
@@ -331,11 +373,15 @@ def load_summary(db_path: str, days: int = 14) -> list[tuple[str, str, str, str,
 
 
 def format_summary(rows: list[tuple[str, str, str, str, str, int]]) -> str:
-    """把彙總列整理成 metric / dim / build 分組的純文字報表（各桶為期間加總）。"""
+    """事件依 metric / dim / build 加總；重疊的七日快照按日列出，不跨日加總。"""
     if not rows:
         return "(沒有資料)"  # i18n: skip (owner-facing CLI)
     grouped: dict[tuple[str, str, str], dict[str, int]] = {}
-    for _day, build, metric, dim, bucket, count in rows:
+    snapshots: dict[str, dict[str, int]] = {}
+    for day, build, metric, dim, bucket, count in rows:
+        if metric == VISITOR_SNAPSHOT:
+            snapshots.setdefault(day, {})[bucket] = count
+            continue
         buckets = grouped.setdefault((metric, dim, build), {})
         buckets[bucket] = buckets.get(bucket, 0) + count
     lines = []
@@ -343,6 +389,13 @@ def format_summary(rows: list[tuple[str, str, str, str, str, int]]) -> str:
         total = sum(buckets.values())
         parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
         lines.append(f"{metric} [{dim}] build={build} total={total}: {parts}")
+    if snapshots:
+        # i18n: skip-start (owner-facing CLI)
+        lines.append("每日快照（UTC+8）：過去 7 天各空間的不同訪客數，含成員，不跨日加總。")
+        lines.append("選擇不列入最近訪客的玩家沒有紀錄，因此數字可能偏低。")
+        for day, counts in sorted(snapshots.items()):
+            lines.append(f"{day}  3 位以上：{counts['3+']} 間，2 位：{counts['2']} 間，1 位：{counts['1']} 間")
+        # i18n: skip-end
     return "\n".join(lines)
 
 
