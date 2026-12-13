@@ -18,6 +18,7 @@
     "btn": {
         "clear": "クリア",
         "lyrics": "歌詞",
+        "open_track_source": "曲の配信元を開く",
         "play_next": "次に再生",
         "play_now": "今すぐ再生",
         "queue": "キュー",
