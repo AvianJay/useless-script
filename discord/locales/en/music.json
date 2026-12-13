@@ -21,6 +21,7 @@
     "btn": {
         "clear": "Clear",
         "lyrics": "Lyrics",
+        "open_track_source": "Open track source",
         "play_next": "Play next",
         "play_now": "Play now",
         "queue": "Queue",
