@@ -18,6 +18,7 @@
     "btn": {
         "clear": "清空",
         "lyrics": "歌詞",
+        "open_track_source": "開啟歌曲來源",
         "play_next": "下一首播放",
         "play_now": "立即播放",
         "queue": "隊列",
