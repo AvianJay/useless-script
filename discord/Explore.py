@@ -2255,6 +2255,24 @@ VISIT_NAME_MAX = 64
 VISIT_HIDE_KEY = "explore_hide_visits"
 
 
+def _snapshot_space_visitors(now: float | None = None) -> str:
+    now = time.time() if now is None else float(now)
+    with closing(db.get_connection()) as conn:
+        return explore_metrics.record_visitor_snapshot(_metrics, conn, now, VISIT_KEEP_SECONDS)
+
+
+async def _visitor_snapshot_loop() -> None:
+    """bot 就緒即取快照，不必等玩家上線。跨日或寫入失敗時，下一分鐘再試。"""
+    recorded_day = None
+    while True:
+        try:
+            if recorded_day != explore_metrics.today_key():
+                recorded_day = await asyncio.to_thread(_snapshot_space_visitors)
+        except Exception as exc:
+            log(f"Explore visitor snapshot failed: {type(exc).__name__}", level=logging.WARNING, module_name="Explore")
+        await asyncio.sleep(60)
+
+
 def is_visits_hidden(user_id) -> bool:
     try:
         return bool(get_user_data(0, int(user_id), VISIT_HIDE_KEY, False))
@@ -5501,6 +5519,7 @@ class PlayView(i18n.I18nView):
 bot.add_view(PlayView())
 bot.add_view(StatusMessageView())
 on_ready_tasks.append(_status_message_loop)
+on_ready_tasks.append(_visitor_snapshot_loop)
 
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
