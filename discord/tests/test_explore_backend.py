@@ -3661,6 +3661,60 @@ class DirectoryTests(ExploreBackendTestCase):
         with patch.object(Explore, "DIRECTORY_LIMIT", 1):
             self.assertEqual(len(self.listed()), 1)
 
+    def test_directory_sql_is_batched_and_limit_is_global(self):
+        guilds = {gid: SimpleNamespace(id=gid, name="Cafe", icon=None) for gid in range(1000, 1200)}
+        with closing(database.db.get_connection()) as conn:
+            conn.executemany(
+                "INSERT INTO server_configs VALUES (?, 'explore_config', ?)",
+                [(gid, '{"is_public": true}') for gid in guilds],
+            )
+            conn.commit()
+        # 最後一批也要參加排序；其餘同名同分的空間用 id 決勝。
+        Explore.space_presence["1199"] = {"1"}
+        connect = sqlite3.connect
+        queries = []
+
+        def traced(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(queries.append)
+            return conn
+
+        for batch_size, expected_queries in ((500, 2), (99, 4)):
+            queries.clear()
+            with patch.object(Explore.bot, "get_guild", guilds.get), \
+                    patch.object(Explore, "_DIRECTORY_BATCH_SIZE", batch_size), \
+                    patch.object(sqlite3, "connect", traced):
+                entries = self.listed()
+            self.assertEqual(len(queries), expected_queries)
+            self.assertEqual([e["id"] for e in entries], ["1199"] + [str(i) for i in range(1000, 1029)])
+
+    def test_directory_uses_exact_visit_cutoff_and_unrounded_mascot_minutes(self):
+        now = 1_900_000_000
+        cutoff = now - Explore.VISIT_KEEP_SECONDS
+        Explore.record_space_visit(self.OPEN, "7", "Ann", True, now=cutoff - 0.1)
+        Explore.record_space_visit(self.OPEN, "8", None, False, now=cutoff)
+        Explore.add_space_growth({self.OPEN: 30})
+        with patch.object(Explore.time, "time", return_value=now):
+            cafe = next(e for e in self.listed() if e["id"] == self.OPEN)
+        self.assertEqual((cafe["recent"], cafe["hours"], cafe["mascot"]["level"]), (1, 0, 2))
+
+    def test_directory_rechecks_viewer_presence_and_access_each_request(self):
+        def cafe():
+            entries = self.get("/api/explore/directory").get_json()["spaces"]
+            return next((e for e in entries if e["id"] == self.OPEN), None)
+
+        self.assertFalse(cafe()["is_member"])
+        self.viewer_guilds = {self.OPEN}
+        Explore.space_presence[self.OPEN] = {"1", "2"}
+        entry = cafe()
+        self.assertTrue(entry["is_member"])
+        self.assertEqual(entry["inside"], 2)
+        for changes in ({"is_public": False}, {"enabled": False}, {"require_join": True}):
+            Explore._save_explore_server_config(int(self.OPEN), {"is_public": True, **changes})
+            self.assertIsNone(cafe())
+            Explore._save_explore_server_config(int(self.OPEN), {"is_public": True})
+            self.assertIsNotNone(cafe())
+
     def test_random_visits_someone_elses_space(self):
         entries = self.listed()
         for _ in range(20):
