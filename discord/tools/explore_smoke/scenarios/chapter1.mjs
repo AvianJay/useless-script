@@ -76,7 +76,9 @@ async function talk(page, spot, answers = [], asked = []) {
       await page.evaluate(`SceneManager._scene._choiceListWindow.select(${pick}); 0`);
       await pressOk(page);
       await page.waitFor("!SceneManager._scene._choiceListWindow.active", 5000, `answer to event ${spot.id} taken`);
-    } else if (await page.evaluate("$gameMessage.isBusy()")) {
+    } else if (await page.evaluate("$gameMessage.isBusy() && !$gameMessage.isChoice()")) {
+      // a message followed by choices opens its choice window by itself: Enter pressed while the window
+      // opens would pick the default answer, so only confirm messages without choices
       await pressOk(page);
     }
     await page.sleep(250);
