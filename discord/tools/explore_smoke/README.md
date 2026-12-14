@@ -39,6 +39,7 @@ node driver.mjs scenarios/street.mjs
 node driver.mjs scenarios/souvenir.mjs
 node driver.mjs scenarios/season.mjs
 node driver.mjs scenarios/chapter1.mjs
+node driver.mjs scenarios/home.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -68,6 +69,7 @@ node driver.mjs scenarios/chapter1.mjs
 | `season` | 季節活動：把伺服器的活動時鐘撥到冬季活動（`/__test/season-time/<秒>`），大廳下雪、提示列說一次活動內容與最後一天（故事地圖不下雪）；伺服器空間也下雪、不再提示；另一位玩家進來，一輪共同成長裡兩個人都有在活動，兩人都拿到雪人；時鐘撥到活動之後，不重開遊戲、再問一次就停雪，重開後也沒有雪，雪人還在（需要有季節活動的前端版本） |
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `chapter1` | 第一章（管子世界的村莊）用真的按鍵玩到結局：每個任務角色、線索、告示牌都從村口走得到；村長派你找木桶裡的老鼠，停頓時「繼續等」會重來、鼓掌才答應；快遞員給信後重開遊戲，進度從伺服器回來；攤子的紙條指到河邊的老王，送信再回報；菜農的三個線索（同一個找兩次不重算），猜錯不算破案、說是她本人才破案；三件做完大魔王出現，答錯重來那一回合，打完拿到金屬管（上方跳卡片、伺服器記下、四個任務都完成）；切成英文後新台詞跟著翻譯（需要有第一章的前端版本） |
+| `home` | 個人房間（兩個玩家）：在私訊裡開啟（沒有 `guild_id`，Discord 列出兩個人都在這個 Activity）落在自己的房間，門牌是「smoke 的房間」、Discord 狀態是「在 smoke 的房間」，沒有吉祥物、成長卡片與圖塊編輯器；佈置面板叫「佈置房間」，沒有開放成員佈置的開關，不列跟伺服器綁在一起的家具（掛畫、海報、語音看板、自動風琴、共同成長解鎖的），有說明；擺沙發和留言簿；同一個 Activity 的朋友進來，擺家具被拒絕、留言送到、不轉到 Discord，離開後畫面上消失；另一個 Activity 的人被擋在門外；確定鍵打開門牌卡片，說明誰能來、沒有到訪名單；走出門口到大廳，按房間門列出自己的房間和朋友的房間（沒人在裡面）；去朋友的房間只能逛、沒有佈置按鈕；從房間門回自己的房間，家具還在；Discord 沒列出自己的 Activity 只能回自己的房間；英文的門牌；匿名計數（需要有個人房間的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
 環境變數：
@@ -75,7 +77,7 @@ node driver.mjs scenarios/chapter1.mjs
 - `SMOKE_PLATFORM=desktop|mobile`：`integration` 中假 SDK 回報的平台（預設 `desktop`）
 - `SMOKE_CLICK=1`：測試仍有「點擊開始」的舊版前端時使用
 - `SMOKE_LEGACY_LOGIN=1`：後端對合併登入端點回 404，用來測新前端配舊後端時的相容路徑
-- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot` 與 `street` 會把截圖存到這裡
+- `SMOKE_SHOTS=<資料夾>`：`boot`、`i18n`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot`、`street` 與 `home` 會把截圖存到這裡
 - `SMOKE_KEEP=1`：通過時也保留暫存資料夾（資料庫與 `backend.log`）；預設只有失敗時保留。headless Chrome 的設定檔每次跑完都會刪掉
 - `SMOKE_PORT`：後端使用的連接埠（預設 8766）
 
@@ -101,9 +103,15 @@ node driver.mjs scenarios/chapter1.mjs
   `/__test/voice/leave/<user id>` 讓人進出語音，並呼叫真的 `on_voice_state_update`；`/__test/voice/tick` 推進一輪 30 秒的補漏計時。
   `/__test/server-config/<guild id>` 改假伺服器的 Explore 設定（`enabled`、`is_public`、`require_join`）。
   `/__test/mascot` 設定家的吉祥物（種類、名字、藏起來、次數、最後被摸是幾小時前），`/__test/peer/mascot-pet` 與 `/__test/peer/mascot-settings` 讓另一位玩家摸牠或試著改設定。
+  `/__test/peer/stop` 也會在伺服器端結束那條連線（測試用的用戶端停下來時不會通知伺服器），房間裡的人會看到他離開。
+- 個人房間：Discord 的 Activity instance 查詢換成 `/__test/activity/<instance_id>` 登記的名單（`{"users": [...], "guild_id": 選填}`）；
+  沒登記的 instance 查不到，等於 Discord 沒確認，所以從伺服器開啟的情境照舊進那個伺服器的空間。
+  沒有 `guild_id` 的啟動代表在私訊裡開啟，會先落在自己的個人房間；要從大廳開始的情境（`i18n`、`story`、`season`、`street`）
+  用 `harness.mjs` 的 `walkToLobby()` 從門口走出去。`/__test/peer/start/<x>/<y>?room=u<id>&instance=<id>` 讓另一位玩家
+  從某個 Activity 登入、進某個人的房間，`/__test/peer/place/<item>/<x>/<y>` 讓他試著擺家具；`/__test/state` 的 `homes` 是兩個人房間裡的家具與留言。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot` 與 `street` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot`、`street` 與 `home` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。

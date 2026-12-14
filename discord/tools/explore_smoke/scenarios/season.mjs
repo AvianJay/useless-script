@@ -6,7 +6,7 @@
 import path from "node:path";
 import {
   startBackend, stopBackend, state, post, until, sleep, gameUrl, check,
-  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN,
+  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN, walkToLobby,
 } from "../harness.mjs";
 
 const HOME = GUILDS.home;
@@ -44,6 +44,7 @@ export default async (page) => {
       const extra = guild ? `&guild_id=${guild}` : "";
       await page.navigate(gameUrl(boot.build, `instance_id=smoke&frame_id=smoke&platform=desktop${extra}`, ACTIVITY_ORIGIN));
       await page.waitFor(IN_WORLD, 90000, "left the wait room");
+      if (!guild) await walkToLobby(page); // 沒有伺服器的啟動（私訊）先落在自己的房間
       await until(async () => session(await state(), guild || "world"), 20000, "joined the room");
     };
 

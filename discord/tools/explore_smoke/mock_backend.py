@@ -285,6 +285,25 @@ Explore._verify_discord_user_token = _fake_verify
 Explore._fetch_discord_user_guild_ids = lambda token: set(USER_GUILD_IDS)
 Explore._fetch_discord_user_guild_ids_result = lambda token: (True, set(USER_GUILD_IDS))
 
+# Discord Activity instances (personal rooms): instance_id -> {"users": [...], "guild_id": ...}.
+# Empty by default, so a launch's instance is not confirmed: launches with a guild_id land in that
+# server's space as before, and launches without one land in the player's own room.
+# A scenario registers an instance with /__test/activity/<instance_id> to have it confirmed.
+ACTIVITY_INSTANCES = {}
+
+
+def _fake_activity_instance(instance_id):
+    entry = ACTIVITY_INSTANCES.get(instance_id)
+    if entry is None:
+        return None
+    location = {"kind": "gc" if entry.get("guild_id") else "pc", "channel_id": "1"}
+    if entry.get("guild_id"):
+        location["guild_id"] = str(entry["guild_id"])
+    return {"application_id": "123456789012345678", "instance_id": instance_id, "location": location, "users": list(entry["users"])}
+
+
+Explore._fetch_activity_instance = _fake_activity_instance
+
 def _solid_png(size, rgb):
     """A tiny solid-colour PNG (the home server's fake icon), built without extra libraries."""
     def chunk(kind, data):
@@ -444,7 +463,20 @@ def _test_state():
         "mascot": Explore.get_space_mascot(GUILD_HOME),
         "mascot_pets": mascot_pets,
         "souvenirs": Explore.get_user_souvenirs(SMOKE_USER_ID),
+        # 個人房間：smoke 玩家和第二位玩家的房間
+        "homes": {
+            room: {"objects": Explore.get_space_objects(room), "notes": Explore.get_space_notes(room)}
+            for room in (Explore.home_room_id(SMOKE_USER_ID), Explore.home_room_id(PEER_USER_ID))
+        },
     })
+
+
+@app.route("/__test/activity/<instance_id>", methods=["POST"])
+def _test_activity(instance_id):
+    """Who Discord says is in an Activity instance. Body: {"users": [...], "guild_id": optional}."""
+    body = request.get_json(silent=True) or {}
+    ACTIVITY_INSTANCES[instance_id] = {"users": [str(u) for u in body.get("users", [])], "guild_id": body.get("guild_id")}
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/set-admin/<int:value>", methods=["POST"])
@@ -459,7 +491,7 @@ PEER_USER_ID = 5151
 _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
-    "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
+    "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error", "decor_error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
     "mascot_petted", "mascot_state", "mascot_error", "souvenir_got",
 )
@@ -467,15 +499,24 @@ _PEER_EVENTS = (
 
 @app.route("/__test/peer/start/<int:x>/<int:y>", methods=["POST"])
 def _test_peer_start(x, y):
+    """
+    The second player joins the home server's room, or ?room=<room> (a personal room "u<id>").
+    ?instance=<id>: they logged in from that Activity instance and Discord listed them in it.
+    """
     _test_peer_stop()
     events = []
     client = socketio_client.Client()
     for name in _PEER_EVENTS:
         client.on(name, (lambda event: lambda data=None: events.append([event, data]))(name))
+    room = request.args.get("room") or str(GUILD_HOME)
+    instance_id = request.args.get("instance")
+    if instance_id:
+        Explore.record_activity_member(instance_id, PEER_USER_ID, "peer")
     token = Explore._issue_explore_auth_token(
         PEER_USER_ID, "peer", {str(GUILD_HOME)},
         # Like a real login: join() re-checks membership with this token (the fake Discord answers).
         discord_token="smoke-peer",
+        instance_id=instance_id,
     )
     client.connect(
         f"http://127.0.0.1:{port}",
@@ -483,9 +524,15 @@ def _test_peer_start(x, y):
         transports=["polling"],
         socketio_path="explore/socket.io",
     )
-    client.emit("join", {"guild_id": str(GUILD_HOME), "map_id": 2, "x": x, "y": y, "direction": 8})
+    client.emit("join", {"guild_id": room, "map_id": 2, "x": x, "y": y, "direction": 8})
     _peer.update(client=client, events=events)
     return jsonify({"ok": True, "user_id": str(PEER_USER_ID)})
+
+
+@app.route("/__test/peer/place/<item_id>/<int:x>/<int:y>", methods=["POST"])
+def _test_peer_place(item_id, x, y):
+    _peer["client"].emit("object_place", {"item_id": item_id, "x": x, "y": y})
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/peer/sit/<int:x>/<int:y>", methods=["POST"])
@@ -531,6 +578,12 @@ def _test_peer_stop():
     _peer["client"] = None
     if client is not None:
         client.disconnect()
+        # The test client stops polling without telling the server, which would only notice at the ping
+        # timeout; end the server side the way a closed Activity does, so the room sees them leave.
+        with Explore._session_lock:
+            sids = [sid for sid, sess in Explore.socket_sessions.items() if str(sess.get("user_id")) == str(PEER_USER_ID)]
+        for sid in sids:
+            asyncio.run_coroutine_threadsafe(Explore.sio.disconnect(sid), _server_loop).result(10)
     return jsonify({"ok": True})
 
 

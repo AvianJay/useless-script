@@ -184,6 +184,18 @@ def init_db():
                 PRIMARY KEY (user_id, item_id)
             )
         ''')
+        # 個人房間：誰在同一個 Discord Activity（instance）裡登入過。登入時向 Discord 確認過本人在裡面才記；
+        # joined_at 最早的是房東（在私訊開啟時大家落在他的房間）。留 2 天。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_activity_members (
+                instance_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                name TEXT,
+                joined_at REAL NOT NULL,
+                seen_at REAL NOT NULL,
+                PRIMARY KEY (instance_id, user_id)
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -557,7 +569,9 @@ def _resolve_explore_locale(user_id: int) -> str:
         return i18n.DEFAULT_LOCALE
 
 
-def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], discord_token: str | None = None) -> str:
+def _issue_explore_auth_token(
+    user_id: int, username: str, guild_ids: set[str], discord_token: str | None = None, instance_id: str | None = None,
+) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     with _auth_lock:
@@ -568,6 +582,8 @@ def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], 
             'locale': _resolve_explore_locale(user_id),
             'guild_ids': set(guild_ids),
             'discord_token': str(discord_token).strip() if discord_token else None,
+            # 登入時向 Discord 確認過本人在裡面的 Activity instance（個人房間的訪客權限看這個）；沒確認到是 None
+            'instance_id': instance_id,
             'issued_at': now,
             'expires_at': now + AUTH_TOKEN_TTL_SECONDS,
         }
@@ -990,6 +1006,11 @@ def _socket_access_problem(sess: dict, servers: dict | None = None) -> dict | No
     gid = _socket_room(sess)
     if not gid or gid == "world":
         return None
+    owner = home_owner_id(gid)
+    if owner is not None:
+        if can_enter_home(owner, sess.get("user_id"), sess.get("instance_id")):
+            return None
+        return {"message": "Forbidden", "guild_id": gid}
     servers = {} if servers is None else servers
     if gid not in servers:
         try:
@@ -1814,6 +1835,7 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             # 貼圖海報：擺的時候要選一個伺服器的貼圖（和 emoji 同時寫的話算掛畫）
             "sticker": bool(entry.get("sticker")) and not bool(entry.get("emoji")),
             "voice": bool(entry.get("voice")),  # 語音看板：顯示誰在這個伺服器的語音頻道
+            "music": bool(entry.get("music")),  # 自動風琴：顯示 Yee 在這個伺服器播的歌
             # 紀念品：要先持有（explore_inventory）才能擺，每人在同一個空間只能擺一件；不看共同成長的解鎖
             "souvenir": bool(entry.get("souvenir")),
         }
@@ -1842,7 +1864,210 @@ def _get_space_map_size() -> tuple[int, int]:
     return _space_map_size
 
 
+# --- 個人房間 ---
+# 每個人一間，格局和伺服器空間一樣（Map002）。房間編號是 "u<使用者 id>"：伺服器空間是純數字的伺服器 id、
+# 大廳是 "world"，三種不會撞在一起。資料表沿用 space_key（伺服器空間 guild:<id>，個人房間 user:<id>）。
+#
+# 誰能進：房間主人，以及和主人在同一個 Discord Activity（同一個 instance）裡的人。
+# 「在同一個 Activity」不信用戶端自己報的 instance_id：登入時用 bot token 向 Discord 查這個 instance 現在有誰，
+# 本人在名單裡才記進 explore_activity_members。之後進房間只查這張表，不再打 Discord。
+# 在私訊、群組私訊或沒有 Explore 的伺服器開啟時，大家落在這個 Activity 第一個登入的人（房東）的房間。
+#
+# 只有主人能佈置：一開始就有的家具和自己的紀念品。跟伺服器綁在一起的東西不進個人房間：
+# 共同成長解鎖的家具、掛畫與海報（伺服器的表情符號與貼圖）、語音看板、自動風琴；
+# 也沒有吉祥物、共同成長、最近來過的人、狀態訊息、公開目錄，聊天與留言不轉到 Discord。
+# 留言簿可以擺：進得來的人都能留言，主人可以收掉任何一則。
+
+HOME_ROOM_PREFIX = "u"
+HOME_EXCLUDED_FLAGS = ("emoji", "sticker", "voice", "music")  # 跟伺服器綁在一起的家具
+ACTIVITY_MEMBER_KEEP_SECONDS = 2 * 24 * 3600
+ACTIVITY_HOME_LIST_LIMIT = 25
+# 剛開啟時 Discord 的名單可能還沒有自己：不在名單上時隔一下再查一次
+ACTIVITY_VERIFY_RETRY_SECONDS = 1.0
+_ACTIVITY_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_activity_lock = threading.Lock()
+_NOT_FETCHED = object()
+
+
+def home_room_id(user_id) -> str:
+    return f"{HOME_ROOM_PREFIX}{int(user_id)}"
+
+
+def home_owner_id(room) -> str | None:
+    """個人房間的主人（使用者 id 字串）；不是個人房間時回傳 None。"""
+    text = str(room or "")
+    digits = text[len(HOME_ROOM_PREFIX):]
+    if text.startswith(HOME_ROOM_PREFIX) and digits.isascii() and digits.isdigit():
+        return str(int(digits))
+    return None
+
+
+def is_home_room(room) -> bool:
+    return home_owner_id(room) is not None
+
+
+def home_allows_item(item: dict) -> bool:
+    """個人房間能擺的家具：不用等共同成長解鎖、也不跟伺服器綁在一起（紀念品另外看有沒有拿到）。"""
+    if item.get("souvenir"):
+        return True
+    return not item.get("unlock") and not any(item.get(flag) for flag in HOME_EXCLUDED_FLAGS)
+
+
+def valid_activity_instance_id(instance_id) -> bool:
+    return isinstance(instance_id, str) and bool(_ACTIVITY_INSTANCE_ID_RE.fullmatch(instance_id))
+
+
+def _fetch_activity_instance(instance_id: str) -> dict | None:
+    """向 Discord 查這個 Activity instance（bot token）。不存在、查不到或格式不對時回傳 None。"""
+    app_id = getattr(bot, "application_id", None)
+    if not app_id or not valid_activity_instance_id(instance_id):
+        return None
+    try:
+        response = requests.get(
+            f"https://discord.com/api/v10/applications/{int(app_id)}/activity-instances/{instance_id}",
+            headers={"Authorization": f"Bot {config('TOKEN')}"},
+            timeout=5,
+        )
+    except requests.RequestException as exc:
+        log(f"Activity instance lookup failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _activity_from_instance(data, instance_id: str, user_id) -> dict | None:
+    """Discord 回傳的 instance 裡有這個人時，回傳 {"instance_id", "kind", "guild_id"}。"""
+    if not isinstance(data, dict):
+        return None
+    users = {str(u.get("id") if isinstance(u, dict) else u) for u in (data.get("users") or [])}
+    if str(user_id) not in users:
+        return None
+    location = data.get("location") if isinstance(data.get("location"), dict) else {}
+    kind = location.get("kind") if location.get("kind") in ("gc", "pc") else None
+    guild_id = str(location.get("guild_id") or "")
+    return {"instance_id": instance_id, "kind": kind, "guild_id": guild_id if guild_id.isdigit() else None}
+
+
+def verify_activity_instance(instance_id, user_id, prefetched=_NOT_FETCHED) -> dict | None:
+    """
+    登入的人現在真的在這個 Activity 裡時回傳 {"instance_id", "kind", "guild_id"}，否則 None。
+    prefetched：登入時和其他 Discord 查詢同時查好的結果（那時還不知道是誰，只能先查）。
+    """
+    if not valid_activity_instance_id(instance_id):
+        return None
+    data = _fetch_activity_instance(instance_id) if prefetched is _NOT_FETCHED else prefetched
+    activity = _activity_from_instance(data, instance_id, user_id)
+    if activity is None and data is not None:
+        time.sleep(ACTIVITY_VERIFY_RETRY_SECONDS)
+        activity = _activity_from_instance(_fetch_activity_instance(instance_id), instance_id, user_id)
+    return activity
+
+
+def record_activity_member(instance_id: str, user_id, name, now: float | None = None) -> None:
+    """記下這個人在這個 Activity 裡登入過；第一次記的時間不變（房東看這個）。順便清掉過期的紀錄。"""
+    now = time.time() if now is None else now
+    with _activity_lock, db.get_connection() as conn:
+        conn.execute("DELETE FROM explore_activity_members WHERE seen_at < ?", (now - ACTIVITY_MEMBER_KEEP_SECONDS,))
+        conn.execute(
+            "INSERT OR IGNORE INTO explore_activity_members (instance_id, user_id, name, joined_at, seen_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (str(instance_id), int(user_id), name, now, now),
+        )
+        conn.execute(
+            "UPDATE explore_activity_members SET name = ?, seen_at = ? WHERE instance_id = ? AND user_id = ?",
+            (name, now, str(instance_id), int(user_id)),
+        )
+        conn.commit()
+
+
+def get_activity_members(instance_id, now: float | None = None) -> list[dict]:
+    """這個 Activity 裡登入過的人 [{"user_id", "name"}]，先來的在前面（第一個是房東）。"""
+    if not instance_id:
+        return []
+    now = time.time() if now is None else now
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT user_id, name FROM explore_activity_members WHERE instance_id = ? AND seen_at >= ?"
+            " ORDER BY joined_at, user_id",
+            (str(instance_id), now - ACTIVITY_MEMBER_KEEP_SECONDS),
+        ).fetchall()
+    return [{"user_id": str(row[0]), "name": row[1] or ""} for row in rows]
+
+
+def can_enter_home(owner_id, user_id, instance_id, now: float | None = None) -> bool:
+    """主人自己；或兩個人都在同一個 Activity 裡登入過（instance_id 是這個人登入時驗證過的那個）。"""
+    if str(owner_id) == str(user_id):
+        return True
+    if not instance_id:
+        return False
+    members = {member["user_id"] for member in get_activity_members(instance_id, now)}
+    return str(owner_id) in members and str(user_id) in members
+
+
+def home_owner_name(owner_id) -> str | None:
+    """門牌上的名字：還有效的登入或 Activity 紀錄裡的名字；都沒有時用 bot 看得到的名字。"""
+    uid = str(owner_id)
+    with _auth_lock:
+        for entry in auth_tokens.values():
+            if str(entry.get("user_id")) == uid and entry.get("username"):
+                return str(entry["username"])
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT name FROM explore_activity_members WHERE user_id = ? AND name IS NOT NULL ORDER BY seen_at DESC LIMIT 1",
+            (int(uid),),
+        ).fetchone()
+    if row and row[0]:
+        return str(row[0])
+    user = bot.get_user(int(uid))
+    return getattr(user, "name", None) if user is not None else None
+
+
+def _launch_guild_ready(guild_id) -> bool:
+    """從這個伺服器開啟時能不能直接落在它的空間：bot 在裡面，而且開著 Explore。"""
+    gid = str(guild_id or "")
+    if not gid.isdigit():
+        return False
+    try:
+        server = get_explore_server(int(gid))
+    except Exception:
+        return False
+    return bool(server and server.get("enabled")) and bot.get_guild(int(gid)) is not None
+
+
+def decide_landing(user_id, username, launch_guild_id, activity) -> dict:
+    """
+    開啟 Activity 後先去哪裡。從有 Explore 的伺服器開啟：那個伺服器的空間（和以前一樣）。
+    其他地方（私訊、群組私訊、沒有 Explore 的伺服器）：這個 Activity 房東的房間；確認不了 Activity 時是自己的房間。
+    """
+    guild_id = activity["guild_id"] if activity else launch_guild_id
+    if guild_id and _launch_guild_ready(guild_id):
+        return {"kind": "guild", "room": str(guild_id)}
+    members = get_activity_members(activity["instance_id"]) if activity else []
+    host = members[0] if members else {"user_id": str(int(user_id)), "name": username}
+    return {
+        "kind": "home",
+        "room": home_room_id(host["user_id"]),
+        "owner": {"id": host["user_id"], "name": host["name"] or None},
+    }
+
+
+def _space_is_admin(space_id, user_id) -> bool:
+    """能收掉空間裡任何東西（家具、留言）的人：伺服器空間是管理員，個人房間是主人。"""
+    owner = home_owner_id(space_id)
+    if owner is not None:
+        return str(user_id) == owner
+    return _is_explore_guild_admin(space_id, user_id)
+
+
 def _space_key(guild_id) -> str:
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        return f"user:{owner}"
     return f"guild:{int(guild_id)}"
 
 
@@ -1921,6 +2146,8 @@ def place_space_object(
     item = catalog.get(str(item_id))
     if not item:
         raise SpaceObjectError("unknown_item")
+    if is_home_room(guild_id) and not home_allows_item(item):
+        raise SpaceObjectError("guild_only")
     data = None
     if item.get("emoji"):
         if not emoji or not str(emoji.get("id") or "").isdigit():
@@ -2013,7 +2240,10 @@ def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) ->
 
 
 def _space_decor_access(guild_id, user_id, guild_ids, server: dict) -> tuple[bool, bool]:
-    """回傳 (能不能佈置, 是不是管理員)。成員要在管理員開放後才能佈置。"""
+    """回傳 (能不能佈置, 是不是管理員)。成員要在管理員開放後才能佈置；個人房間只有主人能佈置。"""
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        return str(user_id) == owner, str(user_id) == owner
     if _is_explore_guild_admin(guild_id, user_id):
         return True, True
     allowed = bool(server.get("member_decor")) and _is_explore_server_member(guild_id, guild_ids)
@@ -2076,7 +2306,7 @@ def post_space_note(guild_id, user_id, name: str, text: str, *, now: float | Non
         raise SpaceObjectError("empty")
     if not space_has_board(guild_id):
         raise SpaceObjectError("no_board")
-    text, _was_filtered = filter_chat_text(text, str(int(guild_id)))
+    text, _was_filtered = filter_chat_text(text, "world" if is_home_room(guild_id) else str(int(guild_id)))
     uid = str(int(user_id))
     name = str(name or "")[:64]
     now = time.time() if now is None else float(now)
@@ -2131,15 +2361,17 @@ def _set_note_discord_copy(note_id: int, channel_id: int, message_id: int) -> bo
 
 
 def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
-    is_admin = _is_explore_guild_admin(guild_id, user_id)
+    home = is_home_room(guild_id)
+    is_admin = _space_is_admin(guild_id, user_id)
     return {
-        "can_post": is_admin or _is_explore_server_member(guild_id, guild_ids),
+        # 個人房間：進得來的人都能留言（進房間時已經檢查過）
+        "can_post": home or is_admin or _is_explore_server_member(guild_id, guild_ids),
         "can_manage": is_admin,
         "per_user": NOTE_PER_USER,
         "max_length": NOTE_MAX_LENGTH,
         "cooldown": int(NOTE_COOLDOWN_SECONDS),
         # 讓遊戲告訴玩家：新留言也會貼到 Discord（只有能在橋接頻道發言的人的留言會貼過去）
-        "bridged": _note_bridge_allowed(str(guild_id), user_id),
+        "bridged": not home and _note_bridge_allowed(str(guild_id), user_id),
     }
 
 
@@ -3505,6 +3737,11 @@ def explore_auth_session():
     data = request.get_json(silent=True) or {}
     code = data.get('code')
     discord_token = data.get('discord_token')
+    # 從 Discord 開啟時遊戲網址上的 instance_id 與 guild_id：只用來決定落點與個人房間的訪客權限，
+    # instance 一定要向 Discord 確認過本人在裡面才算數
+    instance_id = data.get('instance_id') if valid_activity_instance_id(data.get('instance_id')) else None
+    launch_guild_id = str(data.get('guild_id') or '')
+    launch_guild_id = launch_guild_id if launch_guild_id.isdigit() else None
     exchanged = False
     if code:
         discord_token, upstream_status = _exchange_discord_code(str(code))
@@ -3517,11 +3754,14 @@ def explore_auth_session():
         return jsonify({'error': 'Missing code or discord_token'}), 400
     discord_token = str(discord_token)
 
-    # The identity check and the guild list are independent Discord calls: run them side by side.
+    # The identity check, the guild list and the Activity instance are independent Discord calls: run them side by side.
     guilds_future = _login_executor.submit(_fetch_discord_user_guild_ids, discord_token)
+    instance_future = _login_executor.submit(_fetch_activity_instance, instance_id) if instance_id else None
     d_user = _verify_discord_user_token(discord_token)
     if not d_user:
         guilds_future.cancel()
+        if instance_future is not None:
+            instance_future.cancel()
         return jsonify({'error': 'Invalid Discord token'}), 401
     try:
         guild_ids = guilds_future.result(timeout=15)
@@ -3530,11 +3770,21 @@ def explore_auth_session():
 
     user_id = int(d_user['id'])
     username = d_user.get('username') or d_user.get('global_name') or str(user_id)
+    activity = None
+    if instance_future is not None:
+        try:
+            activity = verify_activity_instance(instance_id, user_id, instance_future.result(timeout=10))
+            if activity:
+                record_activity_member(activity["instance_id"], user_id, username)
+        except Exception as exc:
+            log(f"Explore activity check failed: {exc}", level=logging.WARNING, module_name="Explore")
+            activity = None
     auth_token = _issue_explore_auth_token(
         user_id=user_id,
         username=username,
         guild_ids=guild_ids,
         discord_token=discord_token,
+        instance_id=activity["instance_id"] if activity else None,
     )
     has_save, save_data = get_explore_save_data(user_id)
     locale = auth_tokens[auth_token]['locale']
@@ -3553,6 +3803,11 @@ def explore_auth_session():
         'save': {'has_save': has_save, **save_data},
         'quests': quests,
     }
+    if instance_id:
+        # 從 Discord 開啟：先去哪裡（私訊裡開啟時是房東的個人房間）
+        payload['landing'] = decide_landing(user_id, username, launch_guild_id, activity)
+        if payload['landing']['kind'] == 'home':
+            explore_metrics.record_home(_metrics, "landed")
     if exchanged:
         # The client hands this to the Discord SDK; a token it sent us is not echoed back.
         payload['discord_token'] = discord_token
@@ -3587,6 +3842,8 @@ def explore_get_accessible_servers():
 def explore_get_server_info(guild_id: str):
     """Return server info: icon url + name + member count + in-space count."""
     gid = str(guild_id)
+    if not gid.isdigit():
+        return jsonify({'error': 'Not found'}), 404
     server = get_explore_server(int(gid))
     if not server or not server.get('enabled'):
         return jsonify({'error': 'Server not enabled'}), 404
@@ -3720,6 +3977,12 @@ def explore_get_season():
 def explore_get_space_data(guild_id: str):
     """Return the space: tiles list[{x,y,z,tile_id}], placed objects and decoration rights."""
     gid = str(guild_id)
+    owner = home_owner_id(gid)
+    if owner is not None:
+        user = g.explore_user
+        if not can_enter_home(owner, user["user_id"], user.get("instance_id")):
+            return jsonify({'error': 'Forbidden'}), 403
+        return jsonify(_build_home_space_payload(owner, user["user_id"]))
     if gid != 'world':
         server = get_explore_server(int(gid))
         if not server or not server.get('enabled'):
@@ -3732,10 +3995,11 @@ def explore_get_space_data(guild_id: str):
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
     if gid == 'world':
         return jsonify({
-            'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
+            'kind': 'world', 'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
             'server': None, 'visits': None, 'mascot': None,
         })
     return jsonify({
+        'kind': 'guild',
         'tiles': tiles,
         'objects': get_space_objects(gid),
         'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
@@ -3746,6 +4010,53 @@ def explore_get_space_data(guild_id: str):
         'visits': _build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids),
         'mascot': _build_space_mascot_payload(gid, g.explore_user["user_id"], guild_ids),
     })
+
+
+def _build_home_space_payload(owner_id: str, user_id) -> dict:
+    """個人房間的空間資料：和伺服器空間同樣的欄位，伺服器才有的部分是 None。"""
+    room = home_room_id(owner_id)
+    is_owner = str(owner_id) == str(user_id)
+    return {
+        'kind': 'home',
+        'tiles': [],
+        'objects': get_space_objects(room),
+        'decor': {
+            "member_decor": False,
+            "is_member": is_owner,
+            "can_decorate": is_owner,
+            "can_manage": is_owner,
+            "space_limit": SPACE_OBJECT_LIMIT,
+            "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
+            "voice_board": False,
+            "souvenirs": get_user_souvenirs(user_id),
+        },
+        'notes': get_space_notes(room),
+        'board': _build_space_board_payload(room, user_id, set()),
+        'growth': None,
+        # 門牌：主人的名字（遊戲顯示成「某某的房間」）
+        'server': {"name": home_owner_name(owner_id), "icon_url": None, "is_public": False},
+        'visits': None,
+        'mascot': None,
+        'home': {"owner_id": str(owner_id), "is_owner": is_owner},
+    }
+
+
+@app.route('/api/explore/homes', methods=['GET'])
+@_require_explore_auth
+def explore_get_homes():
+    """大廳的房間門：自己的房間，加上同一個 Activity 裡其他人的房間（先來的在前面）。"""
+    user = g.explore_user
+    uid = str(user["user_id"])
+    rooms = [{"room": home_room_id(uid), "owner_id": uid, "name": str(user.get("username") or ""), "mine": True}]
+    members = get_activity_members(user.get("instance_id"))
+    for member in [m for m in members if m["user_id"] != uid][:ACTIVITY_HOME_LIST_LIMIT]:
+        rooms.append({"room": home_room_id(member["user_id"]), "owner_id": member["user_id"], "name": member["name"], "mine": False})
+    with _presence_lock:
+        for entry in rooms:
+            entry["inside"] = len(space_presence.get(entry["room"]) or ())
+    explore_metrics.record_home(_metrics, "list")
+    # shared：這次登入有確認到 Activity（沒有的話只能回自己的房間）
+    return jsonify({"rooms": rooms, "shared": bool(user.get("instance_id"))})
 
 
 @app.route('/api/explore/space/<guild_id>/mascot', methods=['GET'])
@@ -4419,6 +4730,7 @@ async def connect(sid, environ, auth):
             "music_guild_id": None,
             "auth_token": token,
             "guild_ids": [str(x) for x in (entry.get("guild_ids") or [])],
+            "instance_id": entry.get("instance_id"),
             "platform": platform,
             "connected_at": time.time(),
         }
@@ -4467,7 +4779,14 @@ async def on_join(sid, data=None):
     move_speed = payload.get("moveSpeed")
     move_frequency = payload.get("moveFrequency")
 
-    if guild_id != "world":
+    home_owner = home_owner_id(guild_id)
+    allowed: set = set()
+    if home_owner is not None:
+        # 個人房間：主人，或和主人在同一個 Activity 裡的人（登入時向 Discord 確認過）
+        if not await asyncio.to_thread(can_enter_home, home_owner, sess["user_id"], sess.get("instance_id")):
+            await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
+            return
+    elif guild_id != "world":
         try:
             server = get_explore_server(int(guild_id))
         except Exception:
@@ -4592,7 +4911,11 @@ async def on_join(sid, data=None):
     # 語音看板：有擺看板的空間，進來時告訴他現在誰在語音頻道
     await _sync_space_voice_safely(guild_id, sid=sid, force=True)
 
-    if guild_id != "world":
+    if home_owner is not None:
+        # 個人房間：只記匿名的次數（自己的、別人的），不記誰來過
+        if previous_guild_id != guild_id:
+            explore_metrics.record_home(_metrics, "enter_own" if str(uid) == home_owner else "enter_other")
+    elif guild_id != "world":
         # 最近來過的人：成員記名字，其他伺服器的訪客只記有來過（選擇不被列出的人不記）
         try:
             await asyncio.to_thread(record_space_visit, guild_id, uid, username, str(guild_id) in allowed)
@@ -4741,6 +5064,10 @@ async def _decor_context(sid):
     guild_id = _socket_room(sess)
     if not guild_id or guild_id == "world":
         return None
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        # 個人房間：進房間時已經檢查過能不能進；誰能佈置由 _space_decor_access 判斷
+        return sess, guild_id, {"enabled": True, "home_owner": owner}
     try:
         server = get_explore_server(int(guild_id))
     except Exception:
@@ -4774,6 +5101,9 @@ async def on_object_place(sid, data=None):
         return
     emoji = sticker = None
     item = _get_furniture_catalog().get(item_id)
+    if item and is_home_room(guild_id) and not home_allows_item(item):
+        await _emit_decor_error(sid, guild_id, "guild_only")
+        return
     if item and item.get("emoji"):
         # 掛畫：一定要是這個伺服器所有人都能用的表情符號
         emoji = find_painting_emoji(guild_id, payload.get("emoji_id"))
@@ -4847,7 +5177,7 @@ async def on_object_remove(sid, data=None):
         return
 
     # 自己放的東西即使之後被關掉成員佈置，也還是可以收回
-    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    is_admin = _space_is_admin(guild_id, sess["user_id"])
     try:
         removed = await asyncio.to_thread(remove_space_object, guild_id, sess["user_id"], object_id, is_admin=is_admin)
     except SpaceObjectError as exc:
@@ -5042,7 +5372,8 @@ async def on_note_post(sid, data=None):
         return
     uid = sess["user_id"]
     guild_ids = set(sess.get("guild_ids") or [])
-    if not (_is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
+    home = is_home_room(guild_id)  # 個人房間：進得來的人都能留言
+    if not (home or _is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
         await _emit_note_error(sid, guild_id, "forbidden")
         return
     try:
@@ -5052,7 +5383,8 @@ async def on_note_post(sid, data=None):
         return
     _mark_space_active(guild_id, uid)
     await sio.emit("note_posted", {"guild_id": guild_id, "note": note}, room=guild_id)
-    await _forward_note_to_discord(guild_id, note)
+    if not home:
+        await _forward_note_to_discord(guild_id, note)
 
 
 @sio.on("note_remove")
@@ -5066,7 +5398,7 @@ async def on_note_remove(sid, data=None):
         note_id = int(payload.get("id"))
     except (TypeError, ValueError):
         return
-    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    is_admin = _space_is_admin(guild_id, sess["user_id"])
     try:
         removed = await asyncio.to_thread(remove_space_note, guild_id, sess["user_id"], note_id, is_admin=is_admin)
     except SpaceObjectError as exc:
@@ -5224,6 +5556,8 @@ async def on_mascot_pet(sid, data=None):
     if not ctx:
         return
     sess, guild_id, _server = ctx
+    if is_home_room(guild_id):
+        return  # 個人房間沒有吉祥物（也不能拿來湊「摸過 3 個空間」的紀念品）
     uid = str(sess["user_id"])
     now = time.time()
     with _xp_lock:
