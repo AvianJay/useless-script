@@ -326,6 +326,15 @@ def record_street(buffer: MetricsBuffer, action: str) -> None:
         buffer.incr("street", action, "all")
 
 
+HOME_ACTIONS = ("landed", "enter_own", "enter_other", "list")
+
+
+def record_home(buffer: MetricsBuffer, action: str) -> None:
+    """個人房間：從私訊等地方開啟時落在個人房間幾次、進自己的／別人的房間幾次、打開房間清單幾次。不記是誰的房間。"""
+    if action in HOME_ACTIONS:
+        buffer.incr("home", action, "all")
+
+
 SOUVENIR_ACTIONS = ("got", "placed")
 _SOUVENIR_ID_RE = re.compile(r"souvenir_[a-z0-9_]{1,40}")
 

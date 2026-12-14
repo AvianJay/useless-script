@@ -32,6 +32,7 @@ import explore_metrics
 from PIL import Image as PILImage
 
 _real_ensure_background_tasks = Explore._ensure_background_tasks
+_real_fetch_activity_instance = Explore._fetch_activity_instance
 
 
 class FakeEconomy:
@@ -717,7 +718,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        plain = {"wall": False, "emoji": False, "sticker": False, "voice": False, "souvenir": False}
+        plain = {"wall": False, "emoji": False, "sticker": False, "voice": False, "music": False, "souvenir": False}
         self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertFalse(catalog["bookshelf"]["seat"])
@@ -725,18 +726,20 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         # 掛畫：掛在牆上、要選表情符號，一開始就能擺
         self.assertEqual(
             catalog["emoji_frame"],
-            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False, "voice": False, "souvenir": False},
+            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False, "voice": False, "music": False, "souvenir": False},
         )
         # 貼圖海報：一樣掛在牆上，要選貼圖
         self.assertEqual(
             catalog["sticker_poster"],
-            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True, "voice": False, "souvenir": False},
+            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True, "voice": False, "music": False, "souvenir": False},
         )
         # 語音看板：掛在牆上、兩格寬
         self.assertEqual(
             catalog["voice_board"],
-            {"id": "voice_board", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": False, "voice": True, "souvenir": False},
+            {"id": "voice_board", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": False, "voice": True, "music": False, "souvenir": False},
         )
+        # 自動風琴：顯示 Yee 在這個伺服器播的歌（個人房間不能擺）
+        self.assertEqual([item_id for item_id, item in catalog.items() if item["music"]], ["orchestrion"])
         self.assertEqual(
             [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"] or item["voice"]],
             ["emoji_frame", "sticker_poster", "voice_board"],
@@ -778,7 +781,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
             self.assertEqual(
                 Explore._load_furniture_catalog(str(path)),
-                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False, "voice": False, "souvenir": False}},
+                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False, "voice": False, "music": False, "souvenir": False}},
             )
             # 同時寫 emoji 和 sticker 的算掛畫，不會兩種都要
             path.write_text('{"items": [{"id": "both", "emoji": true, "sticker": true}]}', encoding="utf-8")
@@ -4385,3 +4388,395 @@ class DirectoryTests(ExploreBackendTestCase):
         await join(self.MINE, member=True)  # 自己的伺服器不算
         rows = self.metric_rows()
         self.assertEqual(rows.get(("street", "visit_other", "all")), 1)
+
+
+class HomeRoomTests(ExploreBackendTestCase):
+    """個人房間：房間編號、Activity 驗證、落點、誰能進、誰能佈置、留言，以及伺服器才有的東西不會跑進來。"""
+
+    OWNER, FRIEND, STRANGER = "10", "20", "30"
+    DM = "i-1-pc-777"
+    OTHER_DM = "i-2-pc-888"
+    GUILD = "111"
+    CATALOG = {
+        "sofa": {"id": "sofa", "fw": 2, "fh": 1, "seat": True, "board": False, "unlock": 0},
+        "table": {"id": "table", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0},
+        "guestbook": {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True, "unlock": 0},
+        "feast": {"id": "feast", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 8},
+        "frame": {"id": "frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True},
+        "poster": {"id": "poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "sticker": True},
+        "voice": {"id": "voice", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "voice": True},
+        "organ": {"id": "organ", "fw": 3, "fh": 1, "seat": False, "board": False, "unlock": 0, "music": True},
+        "souvenir_snowman": {"id": "souvenir_snowman", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        Explore._note_last_posted.clear()
+        self.addCleanup(Explore._note_last_posted.clear)
+        guild = SimpleNamespace(id=int(self.GUILD), name="Yee Home", icon=None, get_member=lambda uid: None)
+        self.fake_bot = SimpleNamespace(
+            application_id=999,
+            get_guild=lambda gid: guild if str(gid) == self.GUILD else None,
+            get_user=lambda uid: None,
+        )
+        # Discord 的 Activity instance：instance_id -> 現在在裡面的人
+        self.instances = {}
+        self.fetches = []
+
+        def fetch(instance_id):
+            self.fetches.append(instance_id)
+            users = self.instances.get(instance_id)
+            if users is None:
+                return None
+            # 格式和 Discord 一樣：i-<launch>-gc-<guild>-<channel>、i-<launch>-pc-<channel>
+            parts = instance_id.split("-")
+            kind = "pc" if "-pc-" in instance_id else "gc"
+            location = {"kind": kind, "channel_id": parts[-1]}
+            if kind == "gc":
+                location["guild_id"] = parts[3]
+            return {"application_id": "999", "instance_id": instance_id, "location": location, "users": list(users)}
+
+        for target, name, value in (
+            (Explore, "bot", self.fake_bot),
+            (Explore, "_fetch_activity_instance", fetch),
+            (Explore, "ACTIVITY_VERIFY_RETRY_SECONDS", 0),
+            (Explore, "_furniture_catalog", dict(self.CATALOG)),
+            (Explore, "_space_map_size", (23, 13)),
+            (Explore, "_is_explore_guild_admin", lambda guild_id, user_id: False),
+            (Explore, "_get_chat_bridge_channel", lambda guild_id: None),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # --- 工具 ---
+
+    def member(self, user_id, instance_id=DM, name=None, now=None):
+        Explore.record_activity_member(instance_id, user_id, name or f"user{user_id}", now=now)
+
+    def session(self, user_id, *, instance_id=DM, room=None):
+        sid = self.add_session(f"sid-{user_id}", user_id, room=room, token=f"tok-{user_id}")
+        Explore.socket_sessions[sid]["instance_id"] = instance_id
+        Explore.auth_tokens[f"tok-{user_id}"]["instance_id"] = instance_id
+        Explore.auth_tokens[f"tok-{user_id}"]["username"] = f"user{user_id}"
+        return sid
+
+    async def join(self, user_id, room, *, instance_id=DM):
+        sid = self.session(user_id, instance_id=instance_id)
+        await Explore.on_join(sid, {"guild_id": room, "map_id": 2, "x": 11, "y": 11})
+        return sid
+
+    def errors(self, event="error"):
+        return [call.args[1] for call in self.emitted(event)]
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    def login(self, user_id, **body):
+        client = Explore.app.test_client()
+        with patch.object(Explore, "_verify_discord_user_token", return_value={"id": user_id, "username": f"user{user_id}"}), \
+                patch.object(Explore, "_fetch_discord_user_guild_ids", return_value=set()):
+            return client.post("/api/explore/auth/session", json={"discord_token": f"discord-{user_id}", **body})
+
+    def get(self, path, user_id, instance_id=DM):
+        token = f"http-{user_id}"
+        Explore.auth_tokens[token] = {
+            "user_id": int(user_id), "username": f"user{user_id}", "guild_ids": set(), "instance_id": instance_id,
+            "locale": "zh-TW", "expires_at": time.time() + 3600,
+        }
+        return Explore.app.test_client().get(path, headers={"Authorization": f"Bearer {token}"})
+
+    # --- 房間編號 ---
+
+    def test_room_ids_never_collide_with_servers_or_the_lobby(self):
+        self.assertEqual(Explore.home_room_id(10), "u10")
+        self.assertEqual(Explore.home_owner_id("u10"), "10")
+        for room in ("10", "world", "u", "u1a", "u-1", "u²", "", None, "music:1"):
+            self.assertIsNone(Explore.home_owner_id(room), room)
+        self.assertEqual(Explore._space_key("u10"), "user:10")
+        self.assertEqual(Explore._space_key("10"), "guild:10")
+
+    def test_only_furniture_that_is_not_tied_to_a_server_fits_in_a_room(self):
+        allowed = {item_id for item_id, item in self.CATALOG.items() if Explore.home_allows_item(item)}
+        self.assertEqual(allowed, {"sofa", "table", "guestbook", "souvenir_snowman"})
+
+    # --- Activity ---
+
+    def test_activity_counts_only_when_discord_lists_the_player(self):
+        self.instances[self.DM] = [self.OWNER]
+        self.assertEqual(
+            Explore.verify_activity_instance(self.DM, self.OWNER),
+            {"instance_id": self.DM, "kind": "pc", "guild_id": None},
+        )
+        self.fetches.clear()
+        self.assertIsNone(Explore.verify_activity_instance(self.DM, self.FRIEND))
+        self.assertEqual(self.fetches, [self.DM, self.DM])  # 不在名單上時再問一次（剛開啟時可能還沒列進去）
+        self.fetches.clear()
+        self.assertIsNone(Explore.verify_activity_instance("i-404", self.OWNER))
+        self.assertEqual(self.fetches, ["i-404"])  # 不存在的 instance 不重試
+        self.fetches.clear()
+        for bad in ("../applications", "i 1", "", None, 5, "x" * 201):
+            self.assertIsNone(Explore.verify_activity_instance(bad, self.OWNER))
+        self.assertEqual(self.fetches, [])
+        # 名單是使用者物件時也認得
+        self.assertIsNotNone(Explore._activity_from_instance({"users": [{"id": self.OWNER}]}, self.DM, self.OWNER))
+
+    def test_the_lookup_asks_discord_with_the_bot_token(self):
+        response = SimpleNamespace(status_code=200, json=lambda: {"users": ["10"]})
+        real_fetch = _real_fetch_activity_instance  # setUp 換掉了模組上的那一個
+        with patch.object(Explore.requests, "get", return_value=response) as get, \
+                patch.object(Explore, "config", lambda key, *a, **k: "bot-secret" if key == "TOKEN" else None):
+            self.assertEqual(real_fetch(self.DM), {"users": ["10"]})
+            self.assertIsNone(real_fetch("../../users/@me"))
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[0], f"https://discord.com/api/v10/applications/999/activity-instances/{self.DM}")
+        self.assertEqual(get.call_args.kwargs["headers"], {"Authorization": "Bot bot-secret"})
+        with patch.object(Explore.requests, "get", return_value=SimpleNamespace(status_code=404, json=lambda: {})):
+            self.assertIsNone(real_fetch(self.DM))
+        with patch.object(Explore.requests, "get", side_effect=Explore.requests.ConnectionError("down")):
+            self.assertIsNone(real_fetch(self.DM))
+        # bot 還沒連上 Discord（不知道 app id）時不查
+        self.fake_bot.application_id = None
+        with patch.object(Explore.requests, "get") as get:
+            self.assertIsNone(real_fetch(self.DM))
+        get.assert_not_called()
+
+    def test_only_known_room_actions_are_counted(self):
+        for action in ("landed", "enter_own", "enter_other", "list", "u10", "visit_other"):
+            explore_metrics.record_home(self.metrics, action)
+        rows = {key: count for key, count in self.metric_rows().items() if key[0] == "home"}
+        self.assertEqual(rows, {("home", action, "all"): 1 for action in ("landed", "enter_own", "enter_other", "list")})
+
+    def test_the_first_player_in_an_activity_is_the_host(self):
+        self.member(self.FRIEND, now=100.0)
+        self.member(self.OWNER, now=101.0)
+        self.member(self.FRIEND, name="renamed", now=200.0)  # 再登入一次不會變成後來的
+        self.assertEqual(
+            Explore.get_activity_members(self.DM, now=200.0),
+            [{"user_id": self.FRIEND, "name": "renamed"}, {"user_id": self.OWNER, "name": "user10"}],
+        )
+        # 兩天沒再登入的紀錄：讀的時候不算，下一次有人登入時清掉
+        later = 200.0 + Explore.ACTIVITY_MEMBER_KEEP_SECONDS + 1
+        self.assertEqual(Explore.get_activity_members(self.DM, now=later), [])
+        self.member(self.STRANGER, instance_id=self.OTHER_DM, now=later)
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT user_id FROM explore_activity_members").fetchall(), [(int(self.STRANGER),)])
+
+    def test_who_can_enter_a_room(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        self.member(self.STRANGER, instance_id=self.OTHER_DM)
+        self.assertTrue(Explore.can_enter_home(self.OWNER, self.OWNER, None))  # 自己的房間不用 Activity
+        self.assertTrue(Explore.can_enter_home(self.OWNER, self.FRIEND, self.DM))
+        self.assertFalse(Explore.can_enter_home(self.OWNER, self.STRANGER, self.OTHER_DM))
+        self.assertFalse(Explore.can_enter_home(self.OWNER, self.STRANGER, self.DM))  # 報別人的 instance 也沒用
+        self.assertFalse(Explore.can_enter_home(self.OWNER, self.FRIEND, None))
+
+    # --- 登入與落點 ---
+
+    def test_a_dm_activity_lands_everyone_in_the_hosts_room(self):
+        self.instances[self.DM] = [self.OWNER]
+        first = self.login(self.OWNER, instance_id=self.DM).get_json()
+        self.instances[self.DM] = [self.OWNER, self.FRIEND]
+        second = self.login(self.FRIEND, instance_id=self.DM).get_json()
+
+        expected = {"kind": "home", "room": "u10", "owner": {"id": self.OWNER, "name": "user10"}}
+        self.assertEqual(first["landing"], expected)
+        self.assertEqual(second["landing"], expected)
+        self.assertEqual(Explore.auth_tokens[second["auth_token"]]["instance_id"], self.DM)
+        self.assertEqual(self.metric_rows().get(("home", "landed", "all")), 2)
+
+    def test_a_server_with_explore_still_lands_in_its_space(self):
+        gc = f"i-3-gc-{self.GUILD}-5"
+        self.instances[gc] = [self.OWNER]
+        with patch.object(Explore, "get_explore_server", return_value={"enabled": True}):
+            body = self.login(self.OWNER, instance_id=gc, guild_id=self.GUILD).get_json()
+        self.assertEqual(body["landing"], {"kind": "guild", "room": self.GUILD})
+        self.assertIsNone(self.metric_rows().get(("home", "landed", "all")))
+
+    def test_a_server_without_explore_lands_in_a_room(self):
+        gc = "i-4-gc-222-5"
+        self.instances[gc] = [self.OWNER]
+        with patch.object(Explore, "get_explore_server", return_value={"enabled": True}):
+            # bot 不在 222：使用者自己安裝 app 後在別的伺服器開啟
+            body = self.login(self.OWNER, instance_id=gc, guild_id="222").get_json()
+        self.assertEqual(body["landing"]["room"], "u10")
+        with patch.object(Explore, "get_explore_server", return_value={"enabled": False}):
+            body = self.login(self.OWNER, instance_id=f"i-3-gc-{self.GUILD}-5", guild_id=self.GUILD).get_json()
+        self.assertEqual(body["landing"]["kind"], "home")
+
+    def test_an_unconfirmed_activity_only_opens_your_own_room(self):
+        self.instances[self.DM] = [self.OWNER]
+        self.login(self.OWNER, instance_id=self.DM)
+        # 自己報了房東的 instance，但 Discord 的名單上沒有他
+        body = self.login(self.STRANGER, instance_id=self.DM).get_json()
+        self.assertEqual(body["landing"]["room"], "u30")
+        self.assertIsNone(Explore.auth_tokens[body["auth_token"]]["instance_id"])
+        self.assertEqual([m["user_id"] for m in Explore.get_activity_members(self.DM)], [self.OWNER])
+
+    def test_login_without_an_activity_has_no_landing(self):
+        body = self.login(self.OWNER).get_json()
+        self.assertNotIn("landing", body)
+        body = self.login(self.OWNER, instance_id="not valid!").get_json()
+        self.assertNotIn("landing", body)
+        self.assertEqual(self.fetches, [])
+
+    def test_a_failed_activity_check_does_not_fail_the_login(self):
+        self.instances[self.DM] = [self.OWNER]
+        with patch.object(Explore, "record_activity_member", side_effect=sqlite3.OperationalError("locked")):
+            response = self.login(self.OWNER, instance_id=self.DM)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["landing"]["room"], "u10")
+
+    # --- HTTP ---
+
+    def test_room_data(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        self.member(self.STRANGER, instance_id=self.OTHER_DM)
+        Explore.place_space_object("u10", self.OWNER, "table", 3, 4, is_admin=True)
+
+        owner = self.get("/api/explore/space/u10", self.OWNER).get_json()
+        self.assertEqual(owner["kind"], "home")
+        self.assertEqual([o["item_id"] for o in owner["objects"]], ["table"])
+        self.assertEqual((owner["decor"]["can_decorate"], owner["decor"]["can_manage"]), (True, True))
+        self.assertEqual(owner["server"]["name"], "user10")
+        self.assertEqual(owner["home"], {"owner_id": self.OWNER, "is_owner": True})
+        for key in ("growth", "visits", "mascot"):
+            self.assertIsNone(owner[key])
+
+        friend = self.get("/api/explore/space/u10", self.FRIEND).get_json()
+        self.assertEqual((friend["decor"]["can_decorate"], friend["decor"]["can_manage"]), (False, False))
+        self.assertEqual((friend["board"]["can_post"], friend["board"]["can_manage"], friend["board"]["bridged"]), (True, False, False))
+        self.assertEqual(self.get("/api/explore/space/u10", self.STRANGER, self.OTHER_DM).status_code, 403)
+        # 個人房間不是伺服器：伺服器資訊、吉祥物、名單、表情符號都沒有
+        for path in ("/api/explore/server/u10", "/api/explore/space/u10/mascot", "/api/explore/space/u10/visits", "/api/explore/space/u10/emojis"):
+            self.assertEqual(self.get(path, self.OWNER).status_code, 404, path)
+
+    def test_the_room_list_shows_people_in_the_same_activity(self):
+        self.member(self.FRIEND)
+        self.member(self.OWNER)
+        self.member(self.STRANGER, instance_id=self.OTHER_DM)
+        Explore.space_presence["u20"] = {self.FRIEND, "40"}
+
+        body = self.get("/api/explore/homes", self.OWNER).get_json()
+        self.assertTrue(body["shared"])
+        self.assertEqual(
+            [(r["room"], r["name"], r["mine"], r["inside"]) for r in body["rooms"]],
+            [("u10", "user10", True, 0), ("u20", "user20", False, 2)],
+        )
+        alone = self.get("/api/explore/homes", self.OWNER, None).get_json()
+        self.assertEqual((alone["shared"], [r["room"] for r in alone["rooms"]]), (False, ["u10"]))
+        self.assertEqual(self.metric_rows().get(("home", "list", "all")), 2)
+
+    # --- Socket ---
+
+    async def test_joining_rooms(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        self.member(self.STRANGER, instance_id=self.OTHER_DM)
+
+        owner = await self.join(self.OWNER, "u10")
+        friend = await self.join(self.FRIEND, "u10")
+        stranger = await self.join(self.STRANGER, "u10", instance_id=self.OTHER_DM)
+
+        self.assertEqual(Explore.socket_sessions[owner]["guild_id"], "u10")
+        self.assertEqual(Explore.socket_sessions[friend]["guild_id"], "u10")
+        self.assertIsNone(Explore.socket_sessions[stranger]["guild_id"])
+        self.assertEqual(self.errors(), [{"message": "Forbidden", "guild_id": "u10"}])
+        self.assertEqual(set(Explore.space_players["u10"]), {self.OWNER, self.FRIEND})
+        self.assertFalse(Explore.space_players["u10"][self.FRIEND]["member"])
+        # 不記誰來過、不發旅人路標、不算跨伺服器拜訪；只有匿名的次數
+        self.assertEqual(Explore.get_user_souvenirs(self.FRIEND), [])
+        rows = self.metric_rows()
+        self.assertEqual(rows.get(("home", "enter_own", "all")), 1)
+        self.assertEqual(rows.get(("home", "enter_other", "all")), 1)
+        self.assertIsNone(rows.get(("street", "visit_other", "all")))
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM explore_space_visits").fetchone()[0], 0)
+
+    async def test_visitors_are_asked_to_leave_when_they_no_longer_qualify(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        owner = self.session(self.OWNER, instance_id=None, room="u10")
+        friend = self.session(self.FRIEND, room="u10")
+        self.assertIsNone(Explore._socket_access_problem(Explore.socket_sessions[owner]))
+        self.assertIsNone(Explore._socket_access_problem(Explore.socket_sessions[friend]))
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            conn.execute("DELETE FROM explore_activity_members")
+            conn.commit()
+        self.assertIsNone(Explore._socket_access_problem(Explore.socket_sessions[owner]))
+        self.assertEqual(Explore._socket_access_problem(Explore.socket_sessions[friend]), {"message": "Forbidden", "guild_id": "u10"})
+
+    async def test_only_the_owner_decorates_with_furniture_that_fits(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        owner = await self.join(self.OWNER, "u10")
+        friend = await self.join(self.FRIEND, "u10")
+
+        await Explore.on_object_place(owner, {"item_id": "sofa", "x": 3, "y": 4})
+        await Explore.on_object_place(friend, {"item_id": "table", "x": 8, "y": 4})
+        for item_id in ("feast", "frame", "poster", "voice", "organ", "souvenir_snowman"):
+            await Explore.on_object_place(owner, {"item_id": item_id, "x": 10, "y": 6, "emoji_id": "1", "sticker_id": "1"})
+        self.assertEqual(self.decor_errors(), ["forbidden", "guild_only", "guild_only", "guild_only", "guild_only", "guild_only", "not_owned"])
+
+        Explore.grant_souvenir(self.OWNER, "souvenir_snowman")
+        await Explore.on_object_place(owner, {"item_id": "souvenir_snowman", "x": 10, "y": 6})
+        objects = {o["item_id"]: o for o in Explore.get_space_objects("u10")}
+        self.assertEqual(set(objects), {"sofa", "souvenir_snowman"})
+        self.assertEqual(self.emitted("object_placed")[0].kwargs["room"], "u10")
+
+        await Explore.on_object_move(friend, {"id": objects["sofa"]["id"], "x": 3, "y": 8})
+        await Explore.on_object_remove(friend, {"id": objects["sofa"]["id"]})
+        self.assertEqual(self.decor_errors()[-2:], ["forbidden", "not_owner"])
+        await Explore.on_object_move(owner, {"id": objects["sofa"]["id"], "x": 3, "y": 8})
+        await Explore.on_object_remove(owner, {"id": objects["souvenir_snowman"]["id"]})
+        self.assertEqual([(o["item_id"], o["y"]) for o in Explore.get_space_objects("u10")], [("sofa", 8)])
+        # 也不能動伺服器的設定
+        await Explore.on_decor_settings(owner, {"member_decor": True})
+        self.assertEqual(self.decor_errors()[-1], "forbidden")
+
+        # 訪客可以坐
+        Explore.space_players["u10"][self.FRIEND].update({"x": 3, "y": 8})
+        await Explore.on_seat_take(friend, {"x": 3, "y": 8})
+        self.assertEqual(self.emitted("user_seated")[0].args[1]["user_id"], self.FRIEND)
+
+    async def test_visitors_leave_notes_and_the_owner_tidies_up(self):
+        self.member(self.OWNER)
+        self.member(self.FRIEND)
+        owner = await self.join(self.OWNER, "u10")
+        friend = await self.join(self.FRIEND, "u10")
+        await Explore.on_object_place(owner, {"item_id": "guestbook", "x": 3, "y": 4})
+
+        forward = AsyncMock()
+        with patch.object(Explore, "_forward_note_to_discord", forward):
+            await Explore.on_note_post(friend, {"text": "nice room 幹你娘"})
+            await Explore.on_note_post(owner, {"text": "thanks"})
+        notes = Explore.get_space_notes("u10")
+        self.assertEqual([(n["user_id"], n["text"]) for n in notes], [(self.FRIEND, "nice room ***"), (self.OWNER, "thanks")])
+        forward.assert_not_awaited()  # 個人房間的留言不會貼到 Discord
+
+        await Explore.on_note_remove(friend, {"id": notes[1]["id"]})
+        self.assertEqual([call.args[1]["code"] for call in self.emitted("note_error")], ["not_owner"])
+        await Explore.on_note_remove(owner, {"id": notes[0]["id"]})
+        self.assertEqual([n["text"] for n in Explore.get_space_notes("u10")], ["thanks"])
+
+    async def test_server_only_things_stay_out_of_rooms(self):
+        self.member(self.OWNER)
+        owner = await self.join(self.OWNER, "u10")
+        # 吉祥物：不能摸，也不能拿來湊「摸過 3 個空間」
+        await Explore.on_mascot_pet(owner, {})
+        self.assertEqual(self.emitted("mascot_petted"), [])
+        self.assertEqual(Explore.count_petted_spaces(self.OWNER), 0)
+        # 圖塊編輯器
+        await Explore.on_edit_map(owner, {"x": 1, "y": 1, "z": 0, "tile_id": "A1"})
+        self.assertEqual(self.errors()[-1]["message"], "Edit permission denied")
+        # 共同成長（還有跟著它的季節紀念品）不算個人房間
+        Explore.space_players["u10"][self.OWNER]["active_at"] = time.time()
+        Explore.space_players["u10"]["11"] = {"user_id": "11", "seat": None, "active_at": time.time()}
+        self.assertNotIn("u10", Explore._active_space_members(time.time()))
+        await Explore._growth_tick()
+        self.assertEqual(Explore.get_space_growth_minutes("u10"), 0)
+        # 聊天照常，但不橋接
+        await Explore.on_chat_send(owner, {"text": "hi"})
+        self.assertEqual(self.emitted("chat_message")[0].kwargs["room"], "u10")

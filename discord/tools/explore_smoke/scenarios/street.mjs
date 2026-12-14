@@ -9,7 +9,7 @@
 import path from "node:path";
 import {
   startBackend, stopBackend, state, post, until, sleep, gameUrl, check, pressOk,
-  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN,
+  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN, walkToLobby,
 } from "../harness.mjs";
 
 const HOME = GUILDS.home;
@@ -68,7 +68,8 @@ export default async (page) => {
     await installFakeDiscordSdk(page);
     const launchLobby = async () => {
       await page.navigate(gameUrl(boot.build, "instance_id=smoke&frame_id=smoke&platform=desktop", ACTIVITY_ORIGIN));
-      await page.waitFor(`${IN_WORLD} && $gameMap.mapId() === 1`, 90000, "in the lobby");
+      // 沒有伺服器的啟動（私訊）先落在自己的房間：走出門口到大廳
+      await walkToLobby(page);
       await until(async () => (await state()).sessions.find((s) => s.user_id === ME && s.guild_id === "world"), 20000, "joined the lobby");
     };
     await launchLobby();
