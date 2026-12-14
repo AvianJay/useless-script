@@ -45,6 +45,10 @@ database.db.db_path = db_path
 database.db.init_database()
 Explore.init_db()
 Explore._metrics = Explore.explore_metrics.MetricsBuffer(lambda: db_path, Explore.EXPLORE_BUILD_ID)
+# Seasons follow the server clock: the harness sits on a day with no event, so results do not depend on
+# today's date; a scenario moves the clock with /__test/season-time/<seconds>.
+SEASON_DEFAULT_TIME = 1780272000.0  # 2026-06-01 00:00 UTC
+Explore._season_time = lambda: SEASON_DEFAULT_TIME
 
 FAKE_DISCORD_TOKEN = "fake-discord-access-token"
 counters = {"oauth": 0, "verify": 0, "reject_verify": 0}
@@ -609,8 +613,8 @@ def _test_pet_elsewhere(guild_id):
 
 @app.route("/__test/season-time/<int:timestamp>", methods=["POST"])
 def _test_season_time(timestamp):
-    """Pretend the server's clock is at `timestamp` when it decides the season (0: the real clock)."""
-    Explore._season_time = (lambda: float(timestamp)) if timestamp else time.time
+    """Pretend the server's clock is at `timestamp` when it decides the season (0: back to the no-event day)."""
+    Explore._season_time = (lambda: float(timestamp)) if timestamp else (lambda: SEASON_DEFAULT_TIME)
     return jsonify({"ok": True, "season": Explore._season_payload(Explore.current_season())})
 
 

@@ -64,7 +64,12 @@ export default async (page) => {
     check(await page.evaluate(click("#ed-launcher")), "opened the decorate panel");
     check(await page.evaluate(click("#ed-tabs button:nth-child(3)")), "the third tab");
     out.locked = await waitValue(page, `(() => { const t = ${tiles("ed-grid")}; return t.length ? t : null; })()`, 5000, "souvenir tiles");
-    check(JSON.stringify(out.locked) === JSON.stringify([[SIGNPOST, "locked"], [BEAR, "locked"], [PIE, "locked"]]), `three locked (got ${JSON.stringify(out.locked)})`);
+    // The three from everyday things come first; seasonal ones (if any) follow, all locked too.
+    check(
+      JSON.stringify(out.locked.slice(0, 3)) === JSON.stringify([[SIGNPOST, "locked"], [BEAR, "locked"], [PIE, "locked"]])
+        && out.locked.every(([, s]) => s === "locked"),
+      `all locked (got ${JSON.stringify(out.locked)})`,
+    );
     check(await page.evaluate("!!document.getElementById('ed-souvenir-note')"), "the tab explains souvenirs are personal");
     await page.evaluate(click(`#ed-grid [data-item="${PIE}"]`));
     out.lockedHint = await waitValue(page, `${HINT}.includes('還沒拿到') ? ${HINT} : null`, 3000, "the locked tile explains itself");
@@ -114,9 +119,10 @@ export default async (page) => {
     check(!(await page.evaluate(`${SNAP}.decor.can_decorate`)), "a guest cannot decorate");
     check(await page.evaluate(click("#eg-launcher")), "opened the growth card");
     out.shelfTitle = await waitValue(page, "(document.getElementById('eg-souvenir-title') || {}).textContent", 3000, "the collection title");
-    check(out.shelfTitle.includes("3 / 3"), `three of three (got ${out.shelfTitle})`);
+    check(out.shelfTitle.includes(`3 / ${out.locked.length}`), `three of all (got ${out.shelfTitle})`);
     out.shelf = await page.evaluate(tiles("eg-souvenirs"));
-    check(out.shelf.length === 3 && out.shelf.every(([, s]) => s === "owned"), `all owned (got ${JSON.stringify(out.shelf)})`);
+    const owned = out.shelf.filter(([, s]) => s === "owned").map(([id]) => id);
+    check(out.shelf.length === out.locked.length && JSON.stringify(owned) === JSON.stringify([SIGNPOST, BEAR, PIE]), `the three owned (got ${JSON.stringify(out.shelf)})`);
     await page.evaluate(click(`#eg-souvenirs [data-item="${SIGNPOST}"]`));
     out.shelfHint = await waitValue(page, `${HINT}.includes('旅人路標') ? ${HINT} : null`, 3000, "the shelf explains");
     check(!(await page.evaluate(`${SNAP}.tool`)), "nothing to place as a guest");
@@ -125,7 +131,7 @@ export default async (page) => {
     // 7) Back home after a relaunch: the pie is still in the room and all three are known.
     await launch(HOME);
     out.home = await page.evaluate(`({ souvenirs: ${SNAP}.souvenirs, pies: ${SNAP}.objects.filter((o) => o.item_id === '${PIE}').length })`);
-    check(out.home.pies === 1 && out.home.souvenirs.length === 3, `kept (got ${JSON.stringify(out.home)})`);
+    check(out.home.pies === 1 && [SIGNPOST, BEAR, PIE].every((id) => out.home.souvenirs.includes(id)), `kept (got ${JSON.stringify(out.home)})`);
 
     // 8) Two souvenirs at once (fresh page, no toast up): one card at a time, in order.
     await page.evaluate(`ExploreRooms.onSouvenir({ item_id: '${PIE}' }); ExploreRooms.onSouvenir({ item_id: '${BEAR}' }); 0`);
