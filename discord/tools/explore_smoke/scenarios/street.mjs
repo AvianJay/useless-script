@@ -128,8 +128,9 @@ export default async (page) => {
     check(out.countsAfterDoor.random === 1 && out.countsAfterDoor.random_empty === 1, `random visits counted (got ${JSON.stringify(out.countsAfterDoor)})`);
 
     // 6) The public space turns private: the door has nowhere to go and the player stays.
-    await postJson(`/__test/server-config/${PUBLIC}`, { is_public: false });
+    //    Leave it first: a guest still inside gets sent out by the access check (tested on its own in the backend tests).
     await launchLobby();
+    await postJson(`/__test/server-config/${PUBLIC}`, { is_public: false });
     await talkTo(page, DOOR);
     out.doorHint = await waitValue(page, `${HINT}.includes('沒有別人的公開空間') ? ${HINT} : null`, 5000, "the door's hint");
     await sleep(800);

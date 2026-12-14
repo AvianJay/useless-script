@@ -139,6 +139,12 @@ class _FakeBot:
     def get_guild(self, guild_id):
         return GUILDS.get(int(guild_id))
 
+    @property
+    def loop(self):
+        # 正式環境的網站跑在 bot 的事件迴圈上（Website.py 用 asyncio.create_task 啟動），
+        # Flask 執行緒靠 bot.loop 把通知丟回去；這裡就是 smoke 伺服器自己的迴圈。
+        return _server_loop
+
     def get_channel(self, channel_id):
         if int(channel_id) == BRIDGE_CHANNEL_ID:
             return _bridge_channel
