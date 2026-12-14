@@ -160,6 +160,29 @@ export async function clickCell(page, x, y) {
   await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...mouse });
 }
 
+/** Hold an arrow key through the real input path (RMMZ reads the keyboard once per frame). */
+export async function holdKey(page, key, ms = 250) {
+  const codes = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
+  const event = { key, code: key, windowsVirtualKeyCode: codes[key], nativeVirtualKeyCode: codes[key] };
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", ...event });
+  await sleep(ms);
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+}
+
+/** A launch without a guild_id is a DM: you land in your personal room. */
+export const IN_OWN_ROOM = `${IN_WORLD} && $gameMap.mapId() === 2 && DiscordExploreBridge.currentGuildId() === DiscordExploreBridge.homeRoom() && !SceneManager._scene.isBusy()`;
+
+/** From your room's landing spot, walk down into the door (one cell below) and out to the lobby. */
+export async function walkToLobby(page) {
+  await page.waitFor(IN_OWN_ROOM, 90000, "landed in the personal room");
+  for (let i = 0; i < 5 && !(await page.evaluate("$gameMap.mapId() === 1")); i++) {
+    await holdKey(page, "ArrowDown");
+    await sleep(700);
+  }
+  // also wait for the fade-in: the map ignores the action button until the scene is no longer busy
+  await page.waitFor(`${IN_WORLD} && $gameMap.mapId() === 1 && !SceneManager._scene.isBusy()`, 30000, "walked out to the lobby");
+}
+
 /** Keep confirming messages and default choices until `expression` becomes true. */
 export async function advanceUntil(page, expression, timeoutMs, label) {
   const start = Date.now();

@@ -45,6 +45,10 @@ database.db.db_path = db_path
 database.db.init_database()
 Explore.init_db()
 Explore._metrics = Explore.explore_metrics.MetricsBuffer(lambda: db_path, Explore.EXPLORE_BUILD_ID)
+# Seasons follow the server clock: the harness sits on a day with no event, so results do not depend on
+# today's date; a scenario moves the clock with /__test/season-time/<seconds>.
+SEASON_DEFAULT_TIME = 1780272000.0  # 2026-06-01 00:00 UTC
+Explore._season_time = lambda: SEASON_DEFAULT_TIME
 
 FAKE_DISCORD_TOKEN = "fake-discord-access-token"
 counters = {"oauth": 0, "verify": 0, "reject_verify": 0}
@@ -134,6 +138,12 @@ class _FakeBot:
 
     def get_guild(self, guild_id):
         return GUILDS.get(int(guild_id))
+
+    @property
+    def loop(self):
+        # 正式環境的網站跑在 bot 的事件迴圈上（Website.py 用 asyncio.create_task 啟動），
+        # Flask 執行緒靠 bot.loop 把通知丟回去；這裡就是 smoke 伺服器自己的迴圈。
+        return _server_loop
 
     def get_channel(self, channel_id):
         if int(channel_id) == BRIDGE_CHANNEL_ID:
@@ -274,6 +284,25 @@ Explore.requests.get = _no_network
 Explore._verify_discord_user_token = _fake_verify
 Explore._fetch_discord_user_guild_ids = lambda token: set(USER_GUILD_IDS)
 Explore._fetch_discord_user_guild_ids_result = lambda token: (True, set(USER_GUILD_IDS))
+
+# Discord Activity instances (personal rooms): instance_id -> {"users": [...], "guild_id": ...}.
+# Empty by default, so a launch's instance is not confirmed: launches with a guild_id land in that
+# server's space as before, and launches without one land in the player's own room.
+# A scenario registers an instance with /__test/activity/<instance_id> to have it confirmed.
+ACTIVITY_INSTANCES = {}
+
+
+def _fake_activity_instance(instance_id):
+    entry = ACTIVITY_INSTANCES.get(instance_id)
+    if entry is None:
+        return None
+    location = {"kind": "gc" if entry.get("guild_id") else "pc", "channel_id": "1"}
+    if entry.get("guild_id"):
+        location["guild_id"] = str(entry["guild_id"])
+    return {"application_id": "123456789012345678", "instance_id": instance_id, "location": location, "users": list(entry["users"])}
+
+
+Explore._fetch_activity_instance = _fake_activity_instance
 
 def _solid_png(size, rgb):
     """A tiny solid-colour PNG (the home server's fake icon), built without extra libraries."""
@@ -433,7 +462,21 @@ def _test_state():
         "sticker_fetches": sticker_fetches,
         "mascot": Explore.get_space_mascot(GUILD_HOME),
         "mascot_pets": mascot_pets,
+        "souvenirs": Explore.get_user_souvenirs(SMOKE_USER_ID),
+        # 個人房間：smoke 玩家和第二位玩家的房間
+        "homes": {
+            room: {"objects": Explore.get_space_objects(room), "notes": Explore.get_space_notes(room)}
+            for room in (Explore.home_room_id(SMOKE_USER_ID), Explore.home_room_id(PEER_USER_ID))
+        },
     })
+
+
+@app.route("/__test/activity/<instance_id>", methods=["POST"])
+def _test_activity(instance_id):
+    """Who Discord says is in an Activity instance. Body: {"users": [...], "guild_id": optional}."""
+    body = request.get_json(silent=True) or {}
+    ACTIVITY_INSTANCES[instance_id] = {"users": [str(u) for u in body.get("users", [])], "guild_id": body.get("guild_id")}
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/set-admin/<int:value>", methods=["POST"])
@@ -448,23 +491,33 @@ PEER_USER_ID = 5151
 _peer = {"client": None, "events": []}
 _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
-    "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
+    "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error", "decor_error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
-    "mascot_petted", "mascot_state", "mascot_error",
+    "mascot_petted", "mascot_state", "mascot_error", "souvenir_got",
+    "season_greet", "season_greeted", "season_greet_error",
 )
 
 
 @app.route("/__test/peer/start/<int:x>/<int:y>", methods=["POST"])
 def _test_peer_start(x, y):
+    """
+    The second player joins the home server's room, or ?room=<room> (a personal room "u<id>").
+    ?instance=<id>: they logged in from that Activity instance and Discord listed them in it.
+    """
     _test_peer_stop()
     events = []
     client = socketio_client.Client()
     for name in _PEER_EVENTS:
         client.on(name, (lambda event: lambda data=None: events.append([event, data]))(name))
+    room = request.args.get("room") or str(GUILD_HOME)
+    instance_id = request.args.get("instance")
+    if instance_id:
+        Explore.record_activity_member(instance_id, PEER_USER_ID, "peer")
     token = Explore._issue_explore_auth_token(
         PEER_USER_ID, "peer", {str(GUILD_HOME)},
         # Like a real login: join() re-checks membership with this token (the fake Discord answers).
         discord_token="smoke-peer",
+        instance_id=instance_id,
     )
     client.connect(
         f"http://127.0.0.1:{port}",
@@ -472,9 +525,15 @@ def _test_peer_start(x, y):
         transports=["polling"],
         socketio_path="explore/socket.io",
     )
-    client.emit("join", {"guild_id": str(GUILD_HOME), "map_id": 2, "x": x, "y": y, "direction": 8})
+    client.emit("join", {"guild_id": room, "map_id": 2, "x": x, "y": y, "direction": 8})
     _peer.update(client=client, events=events)
     return jsonify({"ok": True, "user_id": str(PEER_USER_ID)})
+
+
+@app.route("/__test/peer/place/<item_id>/<int:x>/<int:y>", methods=["POST"])
+def _test_peer_place(item_id, x, y):
+    _peer["client"].emit("object_place", {"item_id": item_id, "x": x, "y": y})
+    return jsonify({"ok": True})
 
 
 @app.route("/__test/peer/sit/<int:x>/<int:y>", methods=["POST"])
@@ -509,6 +568,13 @@ def _test_peer_mascot_settings():
     return jsonify({"ok": True})
 
 
+@app.route("/__test/peer/greet/<int:user_id>", methods=["POST"])
+def _test_peer_greet(user_id):
+    """The second player greets `user_id` (needs a season with greetings and the two standing close)."""
+    _peer["client"].emit("season_greet", {"user_id": str(user_id)})
+    return jsonify({"ok": True})
+
+
 @app.route("/__test/peer/events")
 def _test_peer_events():
     return jsonify(_peer["events"])
@@ -520,6 +586,12 @@ def _test_peer_stop():
     _peer["client"] = None
     if client is not None:
         client.disconnect()
+        # The test client stops polling without telling the server, which would only notice at the ping
+        # timeout; end the server side the way a closed Activity does, so the room sees them leave.
+        with Explore._session_lock:
+            sids = [sid for sid, sess in Explore.socket_sessions.items() if str(sess.get("user_id")) == str(PEER_USER_ID)]
+        for sid in sids:
+            asyncio.run_coroutine_threadsafe(Explore.sio.disconnect(sid), _server_loop).result(10)
     return jsonify({"ok": True})
 
 
@@ -598,6 +670,29 @@ def _test_mascot():
         )
         conn.commit()
     return jsonify({"ok": True, "mascot": Explore.get_space_mascot(GUILD_HOME)})
+
+
+@app.route("/__test/pet-elsewhere/<int:guild_id>", methods=["POST"])
+def _test_pet_elsewhere(guild_id):
+    """The smoke user petted the mascot of another space earlier (souvenirs count different spaces)."""
+    return jsonify(Explore.pet_space_mascot(guild_id, SMOKE_USER_ID, "smoke", False))
+
+
+@app.route("/__test/season-time/<int:timestamp>", methods=["POST"])
+def _test_season_time(timestamp):
+    """Pretend the server's clock is at `timestamp` when it decides the season (0: back to the no-event day)."""
+    Explore._season_time = (lambda: float(timestamp)) if timestamp else (lambda: SEASON_DEFAULT_TIME)
+    return jsonify({"ok": True, "season": Explore._season_payload(Explore.current_season())})
+
+
+@app.route("/__test/greeting/<int:user_id>/<int:other_id>", methods=["POST"])
+def _test_greeting(user_id, other_id):
+    """Record that two people greeted each other in the current season (without anyone on screen)."""
+    season = Explore.current_season()
+    if not season:
+        return jsonify({"ok": False, "error": "no season"}), 409
+    is_new, counts = Explore.record_season_greeting(season["id"], user_id, other_id)
+    return jsonify({"ok": True, "new": is_new, "counts": counts})
 
 
 @app.route("/__test/server-config/<int:guild_id>", methods=["POST"])

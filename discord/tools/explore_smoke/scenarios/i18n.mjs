@@ -3,7 +3,7 @@
 //   SMOKE_SHOTS=<folder>   also save a screenshot of the portal dialogue in each language
 import path from "node:path";
 import {
-  startBackend, stopBackend, post, gameUrl, check, installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN,
+  startBackend, stopBackend, post, gameUrl, check, installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, walkToLobby,
 } from "../harness.mjs";
 
 const PORTAL_EVENT = 2; // the lobby portal: a three-line question with two choices
@@ -47,6 +47,7 @@ export default async (page) => {
       await post(`/__test/set-locale/${setting}`);
       await page.navigate(url);
       await page.waitFor(IN_WORLD, 90000, `reach the world (${locale})`);
+      await walkToLobby(page); // 沒有伺服器的啟動（私訊）先落在自己的房間；傳送門在大廳
 
       const seen = {
         locale: await page.evaluate("ExploreI18n.locale()"),

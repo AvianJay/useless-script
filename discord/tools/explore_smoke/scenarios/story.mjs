@@ -2,7 +2,7 @@
 // saved to the backend without any save command, and the next session can skip the intro.
 import {
   startBackend, stopBackend, post, until, gameUrl, check, installFakeDiscordSdk,
-  advanceUntil, IN_WORLD, ON_MAP,
+  advanceUntil, IN_WORLD, ON_MAP, walkToLobby,
 } from "../harness.mjs";
 
 const INTRO_DONE = 4;
@@ -20,6 +20,7 @@ export default async (page) => {
     // 1) New player: no flag, the portal offers the intro.
     await page.navigate(url);
     await page.waitFor(IN_WORLD, 90000, "reach the world");
+    await walkToLobby(page); // 沒有伺服器的啟動（私訊）先落在自己的房間；傳送門在大廳
     await page.sleep(1000);
     out.newPlayer = { introDone: await page.evaluate(`$gameSwitches.value(${INTRO_DONE})`), portalPage: await page.evaluate(portalPage) };
     check(!out.newPlayer.introDone && out.newPlayer.portalPage === 0, "a new player starts without the flag");
@@ -34,6 +35,7 @@ export default async (page) => {
     // 3) Relaunch: the flag is back and the portal goes straight to the village.
     await page.navigate(url);
     await page.waitFor(IN_WORLD, 90000, "reach the world again");
+    await walkToLobby(page);
     await page.waitFor(`$gameSwitches.value(${INTRO_DONE})`, 15000, "flag restored after relaunch");
     await page.waitFor(`${portalPage} === 1`, 5000, "portal switched to its second page");
     await page.evaluate("$gameMap.event(2).start(); 0");

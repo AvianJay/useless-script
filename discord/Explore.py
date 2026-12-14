@@ -6,6 +6,7 @@ from discord.ext import commands
 from discord import app_commands
 from database import db
 from flask import jsonify, render_template, request, send_from_directory, abort, g, redirect
+import datetime
 import time
 import asyncio
 import os
@@ -171,6 +172,39 @@ def init_db():
                 last_counted REAL NOT NULL,
                 last_at REAL NOT NULL,
                 PRIMARY KEY (space_key, user_id)
+            )
+        ''')
+        # 個人持有的東西（目前只有紀念品）：每人每種一件，不能交易、不會消失。
+        # 擺在空間裡的那一件還是 explore_space_objects 的一列；收回只是從空間拿掉，持有不變。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_inventory (
+                user_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                acquired_at REAL NOT NULL,
+                PRIMARY KEY (user_id, item_id)
+            )
+        ''')
+        # 個人房間：誰在同一個 Discord Activity（instance）裡登入過。登入時向 Discord 確認過本人在裡面才記；
+        # joined_at 最早的是房東（在私訊開啟時大家落在他的房間）。留 2 天。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_activity_members (
+                instance_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                name TEXT,
+                joined_at REAL NOT NULL,
+                seen_at REAL NOT NULL,
+                PRIMARY KEY (instance_id, user_id)
+            )
+        ''')
+        # 季節活動的拜年：活動期間誰和誰拜過年。兩個人只記一列（user_a 是 id 比較小的那個），
+        # 用來數「和幾個不同的人拜過年」；活動結束 7 天後刪掉。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_season_greetings (
+                season_id TEXT NOT NULL,
+                user_a INTEGER NOT NULL,
+                user_b INTEGER NOT NULL,
+                greeted_at REAL NOT NULL,
+                PRIMARY KEY (season_id, user_a, user_b)
             )
         ''')
         init_casino_tables(conn)
@@ -368,7 +402,9 @@ EXPLORE_SAVE_ALLOWED_SWITCH_IDS = (
     3, 4
 )
 EXPLORE_SAVE_ALLOWED_VARIABLE_IDS = (
-    # Add variable IDs here, for example: 1, 2, 3
+    # 第一章村莊任務的進度（遊戲端 SAVABLE_VARIABLE_IDS 列同樣的編號）：
+    # 13 鼠患、14 快遞、15 高麗菜、16 高麗菜線索。任務完成與否仍以伺服器的 explore_quests 為準。
+    13, 14, 15, 16,
 )
 
 
@@ -544,7 +580,9 @@ def _resolve_explore_locale(user_id: int) -> str:
         return i18n.DEFAULT_LOCALE
 
 
-def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], discord_token: str | None = None) -> str:
+def _issue_explore_auth_token(
+    user_id: int, username: str, guild_ids: set[str], discord_token: str | None = None, instance_id: str | None = None,
+) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     with _auth_lock:
@@ -555,6 +593,8 @@ def _issue_explore_auth_token(user_id: int, username: str, guild_ids: set[str], 
             'locale': _resolve_explore_locale(user_id),
             'guild_ids': set(guild_ids),
             'discord_token': str(discord_token).strip() if discord_token else None,
+            # 登入時向 Discord 確認過本人在裡面的 Activity instance（個人房間的訪客權限看這個）；沒確認到是 None
+            'instance_id': instance_id,
             'issued_at': now,
             'expires_at': now + AUTH_TOKEN_TTL_SECONDS,
         }
@@ -977,6 +1017,11 @@ def _socket_access_problem(sess: dict, servers: dict | None = None) -> dict | No
     gid = _socket_room(sess)
     if not gid or gid == "world":
         return None
+    owner = home_owner_id(gid)
+    if owner is not None:
+        if can_enter_home(owner, sess.get("user_id"), sess.get("instance_id")):
+            return None
+        return {"message": "Forbidden", "guild_id": gid}
     servers = {} if servers is None else servers
     if gid not in servers:
         try:
@@ -1801,7 +1846,12 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             # 貼圖海報：擺的時候要選一個伺服器的貼圖（和 emoji 同時寫的話算掛畫）
             "sticker": bool(entry.get("sticker")) and not bool(entry.get("emoji")),
             "voice": bool(entry.get("voice")),  # 語音看板：顯示誰在這個伺服器的語音頻道
+            "music": bool(entry.get("music")),  # 自動風琴：顯示 Yee 在這個伺服器播的歌
+            # 紀念品：要先持有（explore_inventory）才能擺，每人在同一個空間只能擺一件；不看共同成長的解鎖
+            "souvenir": bool(entry.get("souvenir")),
         }
+        if catalog[item_id]["souvenir"]:
+            catalog[item_id]["unlock"] = 0
     return catalog
 
 
@@ -1825,7 +1875,210 @@ def _get_space_map_size() -> tuple[int, int]:
     return _space_map_size
 
 
+# --- 個人房間 ---
+# 每個人一間，格局和伺服器空間一樣（Map002）。房間編號是 "u<使用者 id>"：伺服器空間是純數字的伺服器 id、
+# 大廳是 "world"，三種不會撞在一起。資料表沿用 space_key（伺服器空間 guild:<id>，個人房間 user:<id>）。
+#
+# 誰能進：房間主人，以及和主人在同一個 Discord Activity（同一個 instance）裡的人。
+# 「在同一個 Activity」不信用戶端自己報的 instance_id：登入時用 bot token 向 Discord 查這個 instance 現在有誰，
+# 本人在名單裡才記進 explore_activity_members。之後進房間只查這張表，不再打 Discord。
+# 在私訊、群組私訊或沒有 Explore 的伺服器開啟時，大家落在這個 Activity 第一個登入的人（房東）的房間。
+#
+# 只有主人能佈置：一開始就有的家具和自己的紀念品。跟伺服器綁在一起的東西不進個人房間：
+# 共同成長解鎖的家具、掛畫與海報（伺服器的表情符號與貼圖）、語音看板、自動風琴；
+# 也沒有吉祥物、共同成長、最近來過的人、狀態訊息、公開目錄，聊天與留言不轉到 Discord。
+# 留言簿可以擺：進得來的人都能留言，主人可以收掉任何一則。
+
+HOME_ROOM_PREFIX = "u"
+HOME_EXCLUDED_FLAGS = ("emoji", "sticker", "voice", "music")  # 跟伺服器綁在一起的家具
+ACTIVITY_MEMBER_KEEP_SECONDS = 2 * 24 * 3600
+ACTIVITY_HOME_LIST_LIMIT = 25
+# 剛開啟時 Discord 的名單可能還沒有自己：不在名單上時隔一下再查一次
+ACTIVITY_VERIFY_RETRY_SECONDS = 1.0
+_ACTIVITY_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_activity_lock = threading.Lock()
+_NOT_FETCHED = object()
+
+
+def home_room_id(user_id) -> str:
+    return f"{HOME_ROOM_PREFIX}{int(user_id)}"
+
+
+def home_owner_id(room) -> str | None:
+    """個人房間的主人（使用者 id 字串）；不是個人房間時回傳 None。"""
+    text = str(room or "")
+    digits = text[len(HOME_ROOM_PREFIX):]
+    if text.startswith(HOME_ROOM_PREFIX) and digits.isascii() and digits.isdigit():
+        return str(int(digits))
+    return None
+
+
+def is_home_room(room) -> bool:
+    return home_owner_id(room) is not None
+
+
+def home_allows_item(item: dict) -> bool:
+    """個人房間能擺的家具：不用等共同成長解鎖、也不跟伺服器綁在一起（紀念品另外看有沒有拿到）。"""
+    if item.get("souvenir"):
+        return True
+    return not item.get("unlock") and not any(item.get(flag) for flag in HOME_EXCLUDED_FLAGS)
+
+
+def valid_activity_instance_id(instance_id) -> bool:
+    return isinstance(instance_id, str) and bool(_ACTIVITY_INSTANCE_ID_RE.fullmatch(instance_id))
+
+
+def _fetch_activity_instance(instance_id: str) -> dict | None:
+    """向 Discord 查這個 Activity instance（bot token）。不存在、查不到或格式不對時回傳 None。"""
+    app_id = getattr(bot, "application_id", None)
+    if not app_id or not valid_activity_instance_id(instance_id):
+        return None
+    try:
+        response = requests.get(
+            f"https://discord.com/api/v10/applications/{int(app_id)}/activity-instances/{instance_id}",
+            headers={"Authorization": f"Bot {config('TOKEN')}"},
+            timeout=5,
+        )
+    except requests.RequestException as exc:
+        log(f"Activity instance lookup failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _activity_from_instance(data, instance_id: str, user_id) -> dict | None:
+    """Discord 回傳的 instance 裡有這個人時，回傳 {"instance_id", "kind", "guild_id"}。"""
+    if not isinstance(data, dict):
+        return None
+    users = {str(u.get("id") if isinstance(u, dict) else u) for u in (data.get("users") or [])}
+    if str(user_id) not in users:
+        return None
+    location = data.get("location") if isinstance(data.get("location"), dict) else {}
+    kind = location.get("kind") if location.get("kind") in ("gc", "pc") else None
+    guild_id = str(location.get("guild_id") or "")
+    return {"instance_id": instance_id, "kind": kind, "guild_id": guild_id if guild_id.isdigit() else None}
+
+
+def verify_activity_instance(instance_id, user_id, prefetched=_NOT_FETCHED) -> dict | None:
+    """
+    登入的人現在真的在這個 Activity 裡時回傳 {"instance_id", "kind", "guild_id"}，否則 None。
+    prefetched：登入時和其他 Discord 查詢同時查好的結果（那時還不知道是誰，只能先查）。
+    """
+    if not valid_activity_instance_id(instance_id):
+        return None
+    data = _fetch_activity_instance(instance_id) if prefetched is _NOT_FETCHED else prefetched
+    activity = _activity_from_instance(data, instance_id, user_id)
+    if activity is None and data is not None:
+        time.sleep(ACTIVITY_VERIFY_RETRY_SECONDS)
+        activity = _activity_from_instance(_fetch_activity_instance(instance_id), instance_id, user_id)
+    return activity
+
+
+def record_activity_member(instance_id: str, user_id, name, now: float | None = None) -> None:
+    """記下這個人在這個 Activity 裡登入過；第一次記的時間不變（房東看這個）。順便清掉過期的紀錄。"""
+    now = time.time() if now is None else now
+    with _activity_lock, db.get_connection() as conn:
+        conn.execute("DELETE FROM explore_activity_members WHERE seen_at < ?", (now - ACTIVITY_MEMBER_KEEP_SECONDS,))
+        conn.execute(
+            "INSERT OR IGNORE INTO explore_activity_members (instance_id, user_id, name, joined_at, seen_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (str(instance_id), int(user_id), name, now, now),
+        )
+        conn.execute(
+            "UPDATE explore_activity_members SET name = ?, seen_at = ? WHERE instance_id = ? AND user_id = ?",
+            (name, now, str(instance_id), int(user_id)),
+        )
+        conn.commit()
+
+
+def get_activity_members(instance_id, now: float | None = None) -> list[dict]:
+    """這個 Activity 裡登入過的人 [{"user_id", "name"}]，先來的在前面（第一個是房東）。"""
+    if not instance_id:
+        return []
+    now = time.time() if now is None else now
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT user_id, name FROM explore_activity_members WHERE instance_id = ? AND seen_at >= ?"
+            " ORDER BY joined_at, user_id",
+            (str(instance_id), now - ACTIVITY_MEMBER_KEEP_SECONDS),
+        ).fetchall()
+    return [{"user_id": str(row[0]), "name": row[1] or ""} for row in rows]
+
+
+def can_enter_home(owner_id, user_id, instance_id, now: float | None = None) -> bool:
+    """主人自己；或兩個人都在同一個 Activity 裡登入過（instance_id 是這個人登入時驗證過的那個）。"""
+    if str(owner_id) == str(user_id):
+        return True
+    if not instance_id:
+        return False
+    members = {member["user_id"] for member in get_activity_members(instance_id, now)}
+    return str(owner_id) in members and str(user_id) in members
+
+
+def home_owner_name(owner_id) -> str | None:
+    """門牌上的名字：還有效的登入或 Activity 紀錄裡的名字；都沒有時用 bot 看得到的名字。"""
+    uid = str(owner_id)
+    with _auth_lock:
+        for entry in auth_tokens.values():
+            if str(entry.get("user_id")) == uid and entry.get("username"):
+                return str(entry["username"])
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT name FROM explore_activity_members WHERE user_id = ? AND name IS NOT NULL ORDER BY seen_at DESC LIMIT 1",
+            (int(uid),),
+        ).fetchone()
+    if row and row[0]:
+        return str(row[0])
+    user = bot.get_user(int(uid))
+    return getattr(user, "name", None) if user is not None else None
+
+
+def _launch_guild_ready(guild_id) -> bool:
+    """從這個伺服器開啟時能不能直接落在它的空間：bot 在裡面，而且開著 Explore。"""
+    gid = str(guild_id or "")
+    if not gid.isdigit():
+        return False
+    try:
+        server = get_explore_server(int(gid))
+    except Exception:
+        return False
+    return bool(server and server.get("enabled")) and bot.get_guild(int(gid)) is not None
+
+
+def decide_landing(user_id, username, launch_guild_id, activity) -> dict:
+    """
+    開啟 Activity 後先去哪裡。從有 Explore 的伺服器開啟：那個伺服器的空間（和以前一樣）。
+    其他地方（私訊、群組私訊、沒有 Explore 的伺服器）：這個 Activity 房東的房間；確認不了 Activity 時是自己的房間。
+    """
+    guild_id = activity["guild_id"] if activity else launch_guild_id
+    if guild_id and _launch_guild_ready(guild_id):
+        return {"kind": "guild", "room": str(guild_id)}
+    members = get_activity_members(activity["instance_id"]) if activity else []
+    host = members[0] if members else {"user_id": str(int(user_id)), "name": username}
+    return {
+        "kind": "home",
+        "room": home_room_id(host["user_id"]),
+        "owner": {"id": host["user_id"], "name": host["name"] or None},
+    }
+
+
+def _space_is_admin(space_id, user_id) -> bool:
+    """能收掉空間裡任何東西（家具、留言）的人：伺服器空間是管理員，個人房間是主人。"""
+    owner = home_owner_id(space_id)
+    if owner is not None:
+        return str(user_id) == owner
+    return _is_explore_guild_admin(space_id, user_id)
+
+
 def _space_key(guild_id) -> str:
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        return f"user:{owner}"
     return f"guild:{int(guild_id)}"
 
 
@@ -1904,6 +2157,8 @@ def place_space_object(
     item = catalog.get(str(item_id))
     if not item:
         raise SpaceObjectError("unknown_item")
+    if is_home_room(guild_id) and not home_allows_item(item):
+        raise SpaceObjectError("guild_only")
     data = None
     if item.get("emoji"):
         if not emoji or not str(emoji.get("id") or "").isdigit():
@@ -1922,6 +2177,9 @@ def place_space_object(
     # 管理員也一樣：解鎖靠大家一起待的時間，不靠權限
     if item.get("unlock") and get_space_growth_minutes(guild_id) < item["unlock"] * 60:
         raise SpaceObjectError("locked")
+    # 紀念品是個人的：管理員也要自己拿到才能擺
+    if item.get("souvenir") and not has_souvenir(user_id, item["id"]):
+        raise SpaceObjectError("not_owned")
 
     with _space_objects_lock:
         existing = get_space_objects(guild_id)
@@ -1929,6 +2187,10 @@ def place_space_object(
             raise SpaceObjectError("space_full")
         if not is_admin and sum(1 for o in existing if o["placed_by"] == str(user_id)) >= SPACE_MEMBER_OBJECT_LIMIT:
             raise SpaceObjectError("member_limit")
+        if item.get("souvenir") and any(
+            o["item_id"] == item["id"] and o["placed_by"] == str(user_id) for o in existing
+        ):
+            raise SpaceObjectError("souvenir_placed")
         for other in existing:
             if cells & _object_cells(catalog[other["item_id"]], other["x"], other["y"]):
                 raise SpaceObjectError("occupied")
@@ -1989,7 +2251,10 @@ def remove_space_object(guild_id, user_id, object_id: int, *, is_admin: bool) ->
 
 
 def _space_decor_access(guild_id, user_id, guild_ids, server: dict) -> tuple[bool, bool]:
-    """回傳 (能不能佈置, 是不是管理員)。成員要在管理員開放後才能佈置。"""
+    """回傳 (能不能佈置, 是不是管理員)。成員要在管理員開放後才能佈置；個人房間只有主人能佈置。"""
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        return str(user_id) == owner, str(user_id) == owner
     if _is_explore_guild_admin(guild_id, user_id):
         return True, True
     allowed = bool(server.get("member_decor")) and _is_explore_server_member(guild_id, guild_ids)
@@ -2006,6 +2271,8 @@ def _build_space_decor_payload(guild_id, user_id, guild_ids, server: dict) -> di
         "space_limit": SPACE_OBJECT_LIMIT,
         "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
         "voice_board": bool(server.get("voice_board", True)),
+        # 自己有哪些紀念品：沒有佈置權限的人也拿得到（成長卡片裡看收藏與取得方式）
+        "souvenirs": get_user_souvenirs(user_id),
     }
 
 
@@ -2050,7 +2317,7 @@ def post_space_note(guild_id, user_id, name: str, text: str, *, now: float | Non
         raise SpaceObjectError("empty")
     if not space_has_board(guild_id):
         raise SpaceObjectError("no_board")
-    text, _was_filtered = filter_chat_text(text, str(int(guild_id)))
+    text, _was_filtered = filter_chat_text(text, "world" if is_home_room(guild_id) else str(int(guild_id)))
     uid = str(int(user_id))
     name = str(name or "")[:64]
     now = time.time() if now is None else float(now)
@@ -2105,15 +2372,17 @@ def _set_note_discord_copy(note_id: int, channel_id: int, message_id: int) -> bo
 
 
 def _build_space_board_payload(guild_id, user_id, guild_ids) -> dict:
-    is_admin = _is_explore_guild_admin(guild_id, user_id)
+    home = is_home_room(guild_id)
+    is_admin = _space_is_admin(guild_id, user_id)
     return {
-        "can_post": is_admin or _is_explore_server_member(guild_id, guild_ids),
+        # 個人房間：進得來的人都能留言（進房間時已經檢查過）
+        "can_post": home or is_admin or _is_explore_server_member(guild_id, guild_ids),
         "can_manage": is_admin,
         "per_user": NOTE_PER_USER,
         "max_length": NOTE_MAX_LENGTH,
         "cooldown": int(NOTE_COOLDOWN_SECONDS),
         # 讓遊戲告訴玩家：新留言也會貼到 Discord（只有能在橋接頻道發言的人的留言會貼過去）
-        "bridged": _note_bridge_allowed(str(guild_id), user_id),
+        "bridged": not home and _note_bridge_allowed(str(guild_id), user_id),
     }
 
 
@@ -2185,37 +2454,54 @@ def _mark_space_active(guild_id, user_id, now: float | None = None) -> None:
             player["active_at"] = time.time() if now is None else now
 
 
-def _active_space_counts(now: float) -> dict[str, int]:
-    """每個空間這一輪有幾個人算在「一起待著」。大廳（world）不算。"""
-    counts: dict[str, int] = {}
+def _active_space_members(now: float) -> dict[str, list[str]]:
+    """每個空間這一輪算在「一起待著」的人（user id）。大廳（world）不算。"""
+    members: dict[str, list[str]] = {}
     with _presence_lock:
         for guild_id, players in space_players.items():
             if not str(guild_id).isdigit():
                 continue
             together = len(players) >= 2
-            count = sum(
-                1
-                for player in players.values()
+            active = [
+                str(uid)
+                for uid, player in players.items()
                 if now - float(player.get("active_at") or 0) <= GROWTH_IDLE_SECONDS
                 or (together and player.get("seat"))
-            )
-            if count:
-                counts[str(guild_id)] = count
-    return counts
+            ]
+            if active:
+                members[str(guild_id)] = active
+    return members
+
+
+def _active_space_counts(now: float) -> dict[str, int]:
+    """每個空間這一輪有幾個人算在「一起待著」。"""
+    return {guild_id: len(uids) for guild_id, uids in _active_space_members(now).items()}
 
 
 async def _growth_tick(now: float | None = None) -> None:
     """一輪計時：加上分鐘數，並告訴房間裡的人目前的總量與剛解鎖的家具。"""
-    counts = _active_space_counts(time.time() if now is None else now)
-    if not counts:
+    members = _active_space_members(time.time() if now is None else now)
+    if not members:
         return
-    results = await asyncio.to_thread(add_space_growth, counts)
+    # 季節活動：這一輪有人陪著的空間，裡面算在「一起待著」的人都拿到那一季的紀念品（已經有的什麼都不做）。
+    # 有拜年的活動改成拜年拿（on_season_greet），這裡不給。
+    season = current_season(now)
+    if season and season.get("souvenir") and not season.get("greet"):
+        for uids in members.values():
+            if len(uids) >= SEASON_TOGETHER:
+                for uid in uids:
+                    await _award_souvenir(uid, season["souvenir"])
+    results = await asyncio.to_thread(add_space_growth, {guild_id: len(uids) for guild_id, uids in members.items()})
     for guild_id, (before, after) in results.items():
         await sio.emit(
             "space_growth",
             {"guild_id": guild_id, "minutes": after, "unlocked": _growth_unlocks_between(before, after)},
             room=guild_id,
         )
+        # 吉祥物在這一輪升級：這一輪算在裡面的人拿到慶祝櫻桃派（藏起來的吉祥物沒有人看到牠長大，不算）
+        if mascot_level(after) > mascot_level(before) and not await asyncio.to_thread(is_space_mascot_hidden, guild_id):
+            for uid in members.get(guild_id, ()):
+                await _award_souvenir(uid, SOUVENIR_PARTY)
 
 
 async def _growth_loop() -> None:
@@ -2230,6 +2516,10 @@ async def _growth_loop() -> None:
             await _revalidate_space_sockets()
         except Exception as exc:
             log(f"Explore access check failed: {exc}", level=logging.WARNING, module_name="Explore")
+        try:
+            await asyncio.to_thread(_maybe_prune_season_greetings)
+        except Exception as exc:
+            log(f"Explore greeting cleanup failed: {exc}", level=logging.WARNING, module_name="Explore")
 
 
 def _ensure_background_tasks() -> None:
@@ -2567,6 +2857,285 @@ def _build_space_mascot_payload(guild_id, user_id, guild_ids, *, with_petters: b
     return payload
 
 
+def is_space_mascot_hidden(guild_id) -> bool:
+    with db.get_connection() as conn:
+        row = _mascot_row(conn, _space_key(guild_id))
+    return bool(row and row[2])
+
+
+# --- 紀念品 ---
+# 個人持有、不能交易的擺飾：
+# - 旅人路標：第一次以訪客身分（不是成員）進入別的伺服器的空間。
+# - 連帽熊玩偶：兩週內摸過 3 個不同空間的吉祥物（直接數 explore_mascot_pets，它本來就只留 14 天）。
+# - 慶祝櫻桃派：吉祥物升級的那一輪，人在那個空間裡而且算在「一起待著」。
+# - 金屬管：在管子世界打完第一章（完成 vill_boss）。這個功能上線前就打完的人，下次登入時補發。
+# - 季節活動的限定紀念品（見下方「季節活動」）。
+# 拿到就一直是你的。可以擺在自己能佈置的空間，每人每個空間一件，佔成員的個人額度。
+# 不發幣、不給 XP；資料庫只記誰有哪一件、什麼時候拿到，不記在哪裡拿到。
+
+SOUVENIR_TRAVELER = "souvenir_signpost"
+SOUVENIR_MASCOT_FRIEND = "souvenir_hoodie_bear"
+SOUVENIR_PARTY = "souvenir_cherry_pie"
+SOUVENIR_MASCOT_SPACES = 3
+SOUVENIR_CHAPTER_1 = "souvenir_metal_pipe"
+# 完成這個任務（章節的最後一個）就拿到這件紀念品
+QUEST_SOUVENIRS = {"vill_boss": SOUVENIR_CHAPTER_1}
+
+
+def _souvenir_ids() -> set[str]:
+    return {item_id for item_id, item in _get_furniture_catalog().items() if item.get("souvenir")}
+
+
+def get_user_souvenirs(user_id) -> list[str]:
+    """持有的紀念品，依拿到的順序；目錄裡已經沒有的不回傳。"""
+    try:
+        uid = str(int(user_id))
+    except (TypeError, ValueError):
+        return []
+    known = _souvenir_ids()
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT item_id FROM explore_inventory WHERE user_id = ? ORDER BY acquired_at, item_id", (uid,)
+        ).fetchall()
+    return [row[0] for row in rows if row[0] in known]
+
+
+def has_souvenir(user_id, item_id) -> bool:
+    return str(item_id) in get_user_souvenirs(user_id)
+
+
+def grant_souvenir(user_id, item_id, now: float | None = None) -> bool:
+    """給一件紀念品。這次才拿到時回傳 True；已經有了、或目錄裡沒有這件時回傳 False。"""
+    if str(item_id) not in _souvenir_ids():
+        return False
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO explore_inventory (user_id, item_id, acquired_at) VALUES (?, ?, ?)",
+            (str(int(user_id)), str(item_id), now),
+        )
+        conn.commit()
+    return cursor.rowcount == 1
+
+
+def count_petted_spaces(user_id, now: float | None = None) -> int:
+    """兩週內摸過幾個不同空間的吉祥物。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT space_key) FROM explore_mascot_pets WHERE user_id = ? AND last_at >= ?",
+            (str(int(user_id)), now - MASCOT_KEEP_SECONDS),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def _user_sids(user_id) -> list[str]:
+    with _session_lock:
+        return [sid for sid, sess in socket_sessions.items() if str(sess.get("user_id")) == str(user_id)]
+
+
+async def _notify_souvenirs(user_id, item_ids) -> None:
+    """告訴這個人的每個連線拿到了哪幾件（遊戲跳卡片）。"""
+    for sid in _user_sids(user_id):
+        for item_id in item_ids:
+            await sio.emit("souvenir_got", {"item_id": item_id}, to=sid)
+
+
+async def _award_souvenir(user_id, item_id: str) -> bool:
+    """給紀念品；這次才拿到時通知這個人的每個連線，並記一筆匿名計數。失敗只記 log，不往外丟。"""
+    try:
+        granted = await asyncio.to_thread(grant_souvenir, user_id, item_id)
+    except Exception as exc:
+        log(f"Explore souvenir grant failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return False
+    if not granted:
+        return False
+    explore_metrics.record_souvenir(_metrics, item_id, "got")
+    await _notify_souvenirs(user_id, [item_id])
+    return True
+
+
+def grant_quest_souvenirs(user_id, completed) -> list[str]:
+    """完成的章節還沒拿到的紀念品補給他；回傳這次才拿到的。失敗只記 log，不往外丟。
+
+    完成任務時呼叫，登入時也呼叫一次（補給這個功能上線前就打完的人）。沒完成任何章節的人不碰資料庫。
+    """
+    done = set(completed or ())
+    pending = [item_id for quest_id, item_id in QUEST_SOUVENIRS.items() if quest_id in done]
+    if not pending:
+        return []
+    try:
+        owned = set(get_user_souvenirs(user_id))
+        granted = [item_id for item_id in pending if item_id not in owned and grant_souvenir(user_id, item_id)]
+    except Exception as exc:
+        log(f"Explore quest souvenir grant failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return []
+    for item_id in granted:
+        explore_metrics.record_souvenir(_metrics, item_id, "got")
+    return granted
+
+
+# --- 季節活動 ---
+# 活動寫在遊戲端的 data/ExploreSeasons.json（和家具目錄一樣，後端與遊戲讀同一份）。
+# 活動期間：活動列出的地圖有天氣（下雪、天燈，遊戲自己畫）；在伺服器空間裡和別人一起待著
+# （同一輪共同成長裡至少兩個人有在活動）就拿到那一季的紀念品。
+# 有寫 greet（人數）的活動可以拜年，紀念品改成和那麼多個不同的人拜過年才拿到（見 on_season_greet）。
+# 現在有沒有活動看伺服器的時間（UTC+8 的日期），不看玩家電腦的時鐘。
+
+EXPLORE_SEASONS_PATH = os.path.join(EXPLORE_GAME_DIR, "data", "ExploreSeasons.json")
+SEASON_WEATHERS = ("rain", "storm", "snow", "lanterns")  # lanterns 是遊戲自己加的天燈
+SEASON_TOGETHER = 2  # 同一個空間這一輪至少幾個人有在活動，才算「和別人一起」
+_seasons: list[dict] | None = None
+_season_time = time.time  # 冒煙測試用：把時間撥到活動期間
+
+
+def _parse_season_day(value) -> float | None:
+    """UTC+8 那一天 0 點的時間戳；格式不對時回傳 None。"""
+    try:
+        day = datetime.date.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return datetime.datetime(day.year, day.month, day.day, tzinfo=explore_metrics._DAY_TZ).timestamp()
+
+
+def _load_seasons(path: str = EXPLORE_SEASONS_PATH) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log(f"Explore seasons unavailable: {exc}", level=logging.WARNING, module_name="Explore")
+        return []
+    seasons = []
+    for entry in (raw.get("seasons") if isinstance(raw, dict) else None) or []:
+        if not isinstance(entry, dict):
+            continue
+        season_id = str(entry.get("id") or "").strip()
+        start, end = _parse_season_day(entry.get("start")), _parse_season_day(entry.get("end"))
+        if not season_id or start is None or end is None or end <= start:
+            continue  # 日期寫錯的活動整個不算，不要變成永遠在辦
+        try:
+            power = min(9, max(1, int(entry.get("power") or 5)))
+        except (TypeError, ValueError):
+            power = 5
+        greet = entry.get("greet")
+        if isinstance(greet, bool) or not isinstance(greet, int) or greet < 1:
+            greet = None  # 沒寫或寫錯就沒有拜年（紀念品照舊靠一起待著）
+        seasons.append({
+            "id": season_id,
+            "start": start,
+            "end": end,
+            "name": str(entry.get("name") or ""),
+            "hint": str(entry.get("hint") or ""),
+            "weather": entry.get("weather") if entry.get("weather") in SEASON_WEATHERS else None,
+            "power": power,
+            "maps": [int(m) for m in entry.get("maps") or [] if isinstance(m, int) and not isinstance(m, bool)],
+            "souvenir": str(entry.get("souvenir") or "") or None,
+            "greet": greet,
+        })
+    return seasons
+
+
+def _get_seasons() -> list[dict]:
+    global _seasons
+    if _seasons is None:
+        _seasons = _load_seasons()
+    return _seasons
+
+
+def current_season(now: float | None = None) -> dict | None:
+    """現在辦的活動；同時有好幾個時用檔案裡排在前面的。"""
+    now = _season_time() if now is None else float(now)
+    return next((season for season in _get_seasons() if season["start"] <= now < season["end"]), None)
+
+
+def _season_payload(season: dict | None) -> dict | None:
+    """給遊戲的活動內容。name、hint 是 zh-TW 原文，遊戲用自己的翻譯檔翻。"""
+    if not season:
+        return None
+    return {
+        "id": season["id"],
+        "name": season["name"],
+        "hint": season["hint"],
+        "weather": season["weather"],
+        "power": season["power"],
+        "maps": list(season["maps"]),
+        "souvenir": season["souvenir"],
+        "greet": season["greet"],
+        "ends_at": int(season["end"]),
+    }
+
+
+# --- 拜年（有寫 greet 的季節活動） ---
+# 面向站在旁邊的人按確定鍵，就是向他拜年：房間裡的人都看到他頭上冒出一句祝賀的話（遊戲隨機挑的那句由這裡決定，
+# 大家看到的一樣），兩個人的提示列說誰向誰拜年。大廳（world）、伺服器空間、個人房間都可以。
+# 兩個人之間只算一次，誰先拜都一樣、兩個人都算；和 greet 個不同的人拜過年就拿到那一季的紀念品。
+# 只為了數人數記下誰和誰拜過年，活動結束 7 天後刪掉。不給 XP，匿名計數只記次數。
+
+SEASON_GREET_PHRASES = 4  # 遊戲有幾句祝賀的話（ExploreSeason.js 的 GREETINGS）
+SEASON_GREET_RATE_SECONDS = 2.0  # 同一個人兩次拜年至少隔幾秒
+SEASON_GREET_PAIR_SECONDS = 30.0  # 再向同一個人拜年至少隔幾秒（不要拿來一直洗對方的提示列）
+SEASON_GREET_REACH = 2  # 兩個人最多隔幾格（橫加直）。位置是遊戲回報的，留一格給網路延遲
+SEASON_GREET_KEEP_SECONDS = 7 * 86400
+SEASON_GREET_PRUNE_SECONDS = 3600
+_greet_pruned_at = 0.0
+
+
+def _greet_pair(user_id, other_id) -> tuple[int, int]:
+    a, b = int(user_id), int(other_id)
+    return (a, b) if a < b else (b, a)
+
+
+def count_season_greetings(season_id: str, user_id) -> int:
+    """這個人在這個活動裡和幾個不同的人拜過年（向他拜年的也算）。"""
+    uid = int(user_id)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM explore_season_greetings WHERE season_id = ? AND (user_a = ? OR user_b = ?)",
+            (str(season_id), uid, uid),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def record_season_greeting(season_id: str, user_id, other_id, now: float | None = None) -> tuple[bool, dict[str, int]]:
+    """記一次拜年。回傳（這兩個人是不是第一次互相拜年, {兩個人各自: 和幾個不同的人拜過年}）。"""
+    now = time.time() if now is None else float(now)
+    a, b = _greet_pair(user_id, other_id)
+    if a == b:
+        raise ValueError("cannot greet yourself")
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO explore_season_greetings (season_id, user_a, user_b, greeted_at) VALUES (?, ?, ?, ?)",
+            (str(season_id), a, b, now),
+        )
+        conn.commit()
+        is_new = cursor.rowcount == 1
+    return is_new, {str(uid): count_season_greetings(season_id, uid) for uid in (a, b)}
+
+
+def prune_season_greetings(now: float | None = None) -> int:
+    """刪掉結束超過 7 天、或檔案裡已經沒有的活動的拜年紀錄；回傳刪了幾列。"""
+    now = time.time() if now is None else float(now)
+    keep = [season["id"] for season in _get_seasons() if season["end"] + SEASON_GREET_KEEP_SECONDS > now]
+    with db.get_connection() as conn:
+        if keep:
+            marks = ",".join("?" * len(keep))
+            cursor = conn.execute(f"DELETE FROM explore_season_greetings WHERE season_id NOT IN ({marks})", keep)
+        else:
+            cursor = conn.execute("DELETE FROM explore_season_greetings")
+        conn.commit()
+    return cursor.rowcount
+
+
+def _maybe_prune_season_greetings(now: float | None = None) -> None:
+    """每分鐘的迴圈呼叫；一小時最多真的清一次。"""
+    global _greet_pruned_at
+    now = time.time() if now is None else float(now)
+    if now - _greet_pruned_at < SEASON_GREET_PRUNE_SECONDS:
+        return
+    _greet_pruned_at = now
+    prune_season_greetings(now)
+
+
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
 # 幾乎不花美術成本：每個伺服器的房間自然就不一樣，而且這些圖本來就由伺服器自己管理。
 # 只用所有人都能用的自訂表情符號：整合服務（例如 Twitch）管理的、限定身分組的、
@@ -2749,6 +3318,17 @@ def _run_async(coro, timeout: float = 10.0):
         raise RuntimeError("Bot event loop is not running")
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     return future.result(timeout=timeout)
+
+
+def _fire_on_bot_loop(coro) -> bool:
+    """從 Flask 執行緒把協程丟到 bot 的事件迴圈，不等結果。排不進去就丟掉並回傳 False（只記 log）。"""
+    try:
+        asyncio.run_coroutine_threadsafe(coro, bot.loop)
+        return True
+    except Exception as exc:
+        coro.close()
+        log(f"Explore could not schedule {getattr(coro, '__name__', 'task')}: {exc}", level=logging.WARNING, module_name="Explore")
+        return False
 
 
 def _get_music_state(guild_id: int) -> dict | None:
@@ -3250,6 +3830,11 @@ def explore_auth_session():
     data = request.get_json(silent=True) or {}
     code = data.get('code')
     discord_token = data.get('discord_token')
+    # 從 Discord 開啟時遊戲網址上的 instance_id 與 guild_id：只用來決定落點與個人房間的訪客權限，
+    # instance 一定要向 Discord 確認過本人在裡面才算數
+    instance_id = data.get('instance_id') if valid_activity_instance_id(data.get('instance_id')) else None
+    launch_guild_id = str(data.get('guild_id') or '')
+    launch_guild_id = launch_guild_id if launch_guild_id.isdigit() else None
     exchanged = False
     if code:
         discord_token, upstream_status = _exchange_discord_code(str(code))
@@ -3262,11 +3847,14 @@ def explore_auth_session():
         return jsonify({'error': 'Missing code or discord_token'}), 400
     discord_token = str(discord_token)
 
-    # The identity check and the guild list are independent Discord calls: run them side by side.
+    # The identity check, the guild list and the Activity instance are independent Discord calls: run them side by side.
     guilds_future = _login_executor.submit(_fetch_discord_user_guild_ids, discord_token)
+    instance_future = _login_executor.submit(_fetch_activity_instance, instance_id) if instance_id else None
     d_user = _verify_discord_user_token(discord_token)
     if not d_user:
         guilds_future.cancel()
+        if instance_future is not None:
+            instance_future.cancel()
         return jsonify({'error': 'Invalid Discord token'}), 401
     try:
         guild_ids = guilds_future.result(timeout=15)
@@ -3275,16 +3863,27 @@ def explore_auth_session():
 
     user_id = int(d_user['id'])
     username = d_user.get('username') or d_user.get('global_name') or str(user_id)
+    activity = None
+    if instance_future is not None:
+        try:
+            activity = verify_activity_instance(instance_id, user_id, instance_future.result(timeout=10))
+            if activity:
+                record_activity_member(activity["instance_id"], user_id, username)
+        except Exception as exc:
+            log(f"Explore activity check failed: {exc}", level=logging.WARNING, module_name="Explore")
+            activity = None
     auth_token = _issue_explore_auth_token(
         user_id=user_id,
         username=username,
         guild_ids=guild_ids,
         discord_token=discord_token,
+        instance_id=activity["instance_id"] if activity else None,
     )
     has_save, save_data = get_explore_save_data(user_id)
     locale = auth_tokens[auth_token]['locale']
     with i18n.use_locale(locale):
         quests = build_quest_state_payload(user_id)
+    grant_quest_souvenirs(user_id, quests['completed'])
     payload = {
         'auth_token': auth_token,
         'expires_in': AUTH_TOKEN_TTL_SECONDS,
@@ -3297,6 +3896,11 @@ def explore_auth_session():
         'save': {'has_save': has_save, **save_data},
         'quests': quests,
     }
+    if instance_id:
+        # 從 Discord 開啟：先去哪裡（私訊裡開啟時是房東的個人房間）
+        payload['landing'] = decide_landing(user_id, username, launch_guild_id, activity)
+        if payload['landing']['kind'] == 'home':
+            explore_metrics.record_home(_metrics, "landed")
     if exchanged:
         # The client hands this to the Discord SDK; a token it sent us is not echoed back.
         payload['discord_token'] = discord_token
@@ -3331,6 +3935,8 @@ def explore_get_accessible_servers():
 def explore_get_server_info(guild_id: str):
     """Return server info: icon url + name + member count + in-space count."""
     gid = str(guild_id)
+    if not gid.isdigit():
+        return jsonify({'error': 'Not found'}), 404
     server = get_explore_server(int(gid))
     if not server or not server.get('enabled'):
         return jsonify({'error': 'Server not enabled'}), 404
@@ -3452,11 +4058,24 @@ def explore_pick_random_space():
     return jsonify({"id": picked["id"], "name": picked["name"]})
 
 
+@app.route('/api/explore/season', methods=['GET'])
+@_require_explore_auth
+def explore_get_season():
+    """現在的季節活動（沒有時是 null）：遊戲用來下雪、進大廳時提示。"""
+    return jsonify({"season": _season_payload(current_season())})
+
+
 @app.route('/api/explore/space/<guild_id>', methods=['GET'])
 @_require_explore_auth
 def explore_get_space_data(guild_id: str):
     """Return the space: tiles list[{x,y,z,tile_id}], placed objects and decoration rights."""
     gid = str(guild_id)
+    owner = home_owner_id(gid)
+    if owner is not None:
+        user = g.explore_user
+        if not can_enter_home(owner, user["user_id"], user.get("instance_id")):
+            return jsonify({'error': 'Forbidden'}), 403
+        return jsonify(_build_home_space_payload(owner, user["user_id"]))
     if gid != 'world':
         server = get_explore_server(int(gid))
         if not server or not server.get('enabled'):
@@ -3469,10 +4088,11 @@ def explore_get_space_data(guild_id: str):
     tiles = get_space_tiles(0 if gid == 'world' else int(gid))
     if gid == 'world':
         return jsonify({
-            'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
+            'kind': 'world', 'tiles': tiles, 'objects': [], 'decor': None, 'notes': [], 'board': None, 'growth': None,
             'server': None, 'visits': None, 'mascot': None,
         })
     return jsonify({
+        'kind': 'guild',
         'tiles': tiles,
         'objects': get_space_objects(gid),
         'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
@@ -3483,6 +4103,53 @@ def explore_get_space_data(guild_id: str):
         'visits': _build_space_visits_payload(gid, g.explore_user["user_id"], guild_ids),
         'mascot': _build_space_mascot_payload(gid, g.explore_user["user_id"], guild_ids),
     })
+
+
+def _build_home_space_payload(owner_id: str, user_id) -> dict:
+    """個人房間的空間資料：和伺服器空間同樣的欄位，伺服器才有的部分是 None。"""
+    room = home_room_id(owner_id)
+    is_owner = str(owner_id) == str(user_id)
+    return {
+        'kind': 'home',
+        'tiles': [],
+        'objects': get_space_objects(room),
+        'decor': {
+            "member_decor": False,
+            "is_member": is_owner,
+            "can_decorate": is_owner,
+            "can_manage": is_owner,
+            "space_limit": SPACE_OBJECT_LIMIT,
+            "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
+            "voice_board": False,
+            "souvenirs": get_user_souvenirs(user_id),
+        },
+        'notes': get_space_notes(room),
+        'board': _build_space_board_payload(room, user_id, set()),
+        'growth': None,
+        # 門牌：主人的名字（遊戲顯示成「某某的房間」）
+        'server': {"name": home_owner_name(owner_id), "icon_url": None, "is_public": False},
+        'visits': None,
+        'mascot': None,
+        'home': {"owner_id": str(owner_id), "is_owner": is_owner},
+    }
+
+
+@app.route('/api/explore/homes', methods=['GET'])
+@_require_explore_auth
+def explore_get_homes():
+    """大廳的房間門：自己的房間，加上同一個 Activity 裡其他人的房間（先來的在前面）。"""
+    user = g.explore_user
+    uid = str(user["user_id"])
+    rooms = [{"room": home_room_id(uid), "owner_id": uid, "name": str(user.get("username") or ""), "mine": True}]
+    members = get_activity_members(user.get("instance_id"))
+    for member in [m for m in members if m["user_id"] != uid][:ACTIVITY_HOME_LIST_LIMIT]:
+        rooms.append({"room": home_room_id(member["user_id"]), "owner_id": member["user_id"], "name": member["name"], "mine": False})
+    with _presence_lock:
+        for entry in rooms:
+            entry["inside"] = len(space_presence.get(entry["room"]) or ())
+    explore_metrics.record_home(_metrics, "list")
+    # shared：這次登入有確認到 Activity（沒有的話只能回自己的房間）
+    return jsonify({"rooms": rooms, "shared": bool(user.get("instance_id"))})
 
 
 @app.route('/api/explore/space/<guild_id>/mascot', methods=['GET'])
@@ -3693,6 +4360,7 @@ def _normalize_skin_id_for_lookup(skin_id) -> str | None:
 def explore_get_quests():
     user_id = int(g.explore_user['user_id'])
     payload = build_quest_state_payload(user_id)
+    grant_quest_souvenirs(user_id, payload['completed'])
     payload['xp'] = get_user_xp(user_id)
     payload['level'] = get_user_level(user_id)
     return jsonify(payload)
@@ -3710,6 +4378,12 @@ def explore_complete_quest():
     ok, result = complete_user_quest(user_id, quest_id)
     if not ok:
         return jsonify({'error': result}), 400
+
+    # 章節的最後一個任務：給紀念品，遊戲開著的話跳卡片
+    souvenirs = grant_quest_souvenirs(user_id, result.get('completed_quests') or ())
+    result['souvenirs'] = souvenirs
+    if souvenirs and _user_sids(user_id):
+        _fire_on_bot_loop(_notify_souvenirs(user_id, souvenirs))
 
     # 廣播升級事件到玩家目前所在房間
     if isinstance(result, dict) and result.get('leveled_up'):
@@ -4149,6 +4823,7 @@ async def connect(sid, environ, auth):
             "music_guild_id": None,
             "auth_token": token,
             "guild_ids": [str(x) for x in (entry.get("guild_ids") or [])],
+            "instance_id": entry.get("instance_id"),
             "platform": platform,
             "connected_at": time.time(),
         }
@@ -4197,7 +4872,14 @@ async def on_join(sid, data=None):
     move_speed = payload.get("moveSpeed")
     move_frequency = payload.get("moveFrequency")
 
-    if guild_id != "world":
+    home_owner = home_owner_id(guild_id)
+    allowed: set = set()
+    if home_owner is not None:
+        # 個人房間：主人，或和主人在同一個 Activity 裡的人（登入時向 Discord 確認過）
+        if not await asyncio.to_thread(can_enter_home, home_owner, sess["user_id"], sess.get("instance_id")):
+            await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
+            return
+    elif guild_id != "world":
         try:
             server = get_explore_server(int(guild_id))
         except Exception:
@@ -4322,7 +5004,11 @@ async def on_join(sid, data=None):
     # 語音看板：有擺看板的空間，進來時告訴他現在誰在語音頻道
     await _sync_space_voice_safely(guild_id, sid=sid, force=True)
 
-    if guild_id != "world":
+    if home_owner is not None:
+        # 個人房間：只記匿名的次數（自己的、別人的），不記誰來過
+        if previous_guild_id != guild_id:
+            explore_metrics.record_home(_metrics, "enter_own" if str(uid) == home_owner else "enter_other")
+    elif guild_id != "world":
         # 最近來過的人：成員記名字，其他伺服器的訪客只記有來過（選擇不被列出的人不記）
         try:
             await asyncio.to_thread(record_space_visit, guild_id, uid, username, str(guild_id) in allowed)
@@ -4331,6 +5017,9 @@ async def on_join(sid, data=None):
         # 跨伺服器拜訪的次數（匿名的每日計數；重連回同一個空間不算）
         if str(guild_id) not in allowed and previous_guild_id != guild_id:
             explore_metrics.record_street(_metrics, "visit_other")
+        # 第一次去別的伺服器作客：旅人路標（已經有了就什麼都不做）
+        if str(guild_id) not in allowed:
+            await _award_souvenir(uid, SOUVENIR_TRAVELER)
 
 
 @sio.on("leave")
@@ -4468,6 +5157,10 @@ async def _decor_context(sid):
     guild_id = _socket_room(sess)
     if not guild_id or guild_id == "world":
         return None
+    owner = home_owner_id(guild_id)
+    if owner is not None:
+        # 個人房間：進房間時已經檢查過能不能進；誰能佈置由 _space_decor_access 判斷
+        return sess, guild_id, {"enabled": True, "home_owner": owner}
     try:
         server = get_explore_server(int(guild_id))
     except Exception:
@@ -4501,6 +5194,9 @@ async def on_object_place(sid, data=None):
         return
     emoji = sticker = None
     item = _get_furniture_catalog().get(item_id)
+    if item and is_home_room(guild_id) and not home_allows_item(item):
+        await _emit_decor_error(sid, guild_id, "guild_only")
+        return
     if item and item.get("emoji"):
         # 掛畫：一定要是這個伺服器所有人都能用的表情符號
         emoji = find_painting_emoji(guild_id, payload.get("emoji_id"))
@@ -4524,6 +5220,8 @@ async def on_object_place(sid, data=None):
         return
     _mark_space_active(guild_id, sess["user_id"])
     await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
+    if item and item.get("souvenir"):
+        explore_metrics.record_souvenir(_metrics, item["id"], "placed")
     if item and item.get("voice"):
         # 剛擺好的語音看板：房間裡每個人馬上拿到內容（之前沒有看板時什麼都沒送）
         await _sync_space_voice_safely(guild_id, force=True)
@@ -4572,7 +5270,7 @@ async def on_object_remove(sid, data=None):
         return
 
     # 自己放的東西即使之後被關掉成員佈置，也還是可以收回
-    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    is_admin = _space_is_admin(guild_id, sess["user_id"])
     try:
         removed = await asyncio.to_thread(remove_space_object, guild_id, sess["user_id"], object_id, is_admin=is_admin)
     except SpaceObjectError as exc:
@@ -4767,7 +5465,8 @@ async def on_note_post(sid, data=None):
         return
     uid = sess["user_id"]
     guild_ids = set(sess.get("guild_ids") or [])
-    if not (_is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
+    home = is_home_room(guild_id)  # 個人房間：進得來的人都能留言
+    if not (home or _is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
         await _emit_note_error(sid, guild_id, "forbidden")
         return
     try:
@@ -4777,7 +5476,8 @@ async def on_note_post(sid, data=None):
         return
     _mark_space_active(guild_id, uid)
     await sio.emit("note_posted", {"guild_id": guild_id, "note": note}, room=guild_id)
-    await _forward_note_to_discord(guild_id, note)
+    if not home:
+        await _forward_note_to_discord(guild_id, note)
 
 
 @sio.on("note_remove")
@@ -4791,7 +5491,7 @@ async def on_note_remove(sid, data=None):
         note_id = int(payload.get("id"))
     except (TypeError, ValueError):
         return
-    is_admin = _is_explore_guild_admin(guild_id, sess["user_id"])
+    is_admin = _space_is_admin(guild_id, sess["user_id"])
     try:
         removed = await asyncio.to_thread(remove_space_note, guild_id, sess["user_id"], note_id, is_admin=is_admin)
     except SpaceObjectError as exc:
@@ -4884,6 +5584,70 @@ async def on_emote(sid, data=None):
     )
 
 
+@sio.on("season_greet")
+async def on_season_greet(sid, data=None):
+    """拜年：user_id 是對象，要在同一個房間、同一張地圖、站在旁邊。只有活動有寫 greet 時才有。"""
+    sess = _get_socket_session(sid)
+    if not sess:
+        return
+    room = _socket_room(sess)
+    season = current_season()
+    if not room or not season or not season.get("greet"):
+        return
+    target = str((data or {}).get("user_id") or "")
+    uid = str(sess["user_id"])
+    if not target.isdigit() or target == uid:
+        return
+    now = time.time()
+    with _xp_lock:
+        per_user = _xp_cooldowns.setdefault(uid, {})
+        if now - per_user.get("greet_rate", 0.0) < SEASON_GREET_RATE_SECONDS:
+            return
+        per_user["greet_rate"] = now
+        too_soon = now - per_user.get(f"greet:{target}", 0.0) < SEASON_GREET_PAIR_SECONDS
+    with _presence_lock:
+        players = space_players.get(room) or {}
+        me, other = players.get(uid), players.get(target)
+        if not me or not other or me.get("map_id") != other.get("map_id"):
+            return
+        try:
+            distance = abs(int(me["x"]) - int(other["x"])) + abs(int(me["y"]) - int(other["y"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        map_id, my_name, other_name = me.get("map_id"), me.get("name"), other.get("name")
+    if distance > SEASON_GREET_REACH:
+        await sio.emit("season_greet_error", {"code": "far", "user_id": target, "name": other_name}, to=sid)
+        return
+    if too_soon:
+        await sio.emit("season_greet_error", {"code": "too_soon", "user_id": target, "name": other_name}, to=sid)
+        return
+    with _xp_lock:
+        _xp_cooldowns.setdefault(uid, {})[f"greet:{target}"] = now
+    try:
+        is_new, counts = await asyncio.to_thread(record_season_greeting, season["id"], uid, target, now)
+    except Exception as exc:
+        log(f"Explore greeting failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return
+    _mark_space_active(room, uid, now)
+    explore_metrics.record_season_greet(_metrics, season["id"], is_new)
+    await sio.emit(
+        "season_greet",
+        {"guild_id": room, "map_id": map_id, "from": uid, "to": target, "phrase": random.randrange(SEASON_GREET_PHRASES)},
+        room=room,
+    )
+    need = int(season["greet"])
+    for user_id, count in counts.items():
+        # 只告訴這兩個人：誰向誰拜年、自己和幾個人拜過年
+        progress = {
+            "season_id": season["id"], "from": uid, "to": target, "from_name": my_name, "to_name": other_name,
+            "count": count, "need": need, "new": is_new,
+        }
+        for user_sid in _user_sids(user_id):
+            await sio.emit("season_greeted", progress, to=user_sid)
+        if season.get("souvenir") and count >= need:
+            await _award_souvenir(user_id, season["souvenir"])
+
+
 # --- 狀態文字：頭上的一行小字（例如「📚 專心中」），不用開口也能讓別人知道自己在做什麼 ---
 # 只放在記憶體（space_players[...]["status"]），不寫資料庫、不給 XP。重新進房間時會清掉，
 # 遊戲收到 joined 後會把自己目前的狀態再送一次。名稱由遊戲依玩家語言顯示，這裡只存項目 id。
@@ -4949,6 +5713,8 @@ async def on_mascot_pet(sid, data=None):
     if not ctx:
         return
     sess, guild_id, _server = ctx
+    if is_home_room(guild_id):
+        return  # 個人房間沒有吉祥物（也不能拿來湊「摸過 3 個空間」的紀念品）
     uid = str(sess["user_id"])
     now = time.time()
     with _xp_lock:
@@ -4973,6 +5739,9 @@ async def on_mascot_pet(sid, data=None):
         {"guild_id": guild_id, "user_id": uid, "counted": result["counted"], "mascot": mascot},
         room=guild_id,
     )
+    # 兩週內摸過 3 個不同空間的吉祥物：連帽熊玩偶
+    if await asyncio.to_thread(count_petted_spaces, uid, now) >= SOUVENIR_MASCOT_SPACES:
+        await _award_souvenir(uid, SOUVENIR_MASCOT_FRIEND)
 
 
 @sio.on("mascot_settings")

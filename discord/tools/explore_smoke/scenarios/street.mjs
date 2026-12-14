@@ -9,7 +9,7 @@
 import path from "node:path";
 import {
   startBackend, stopBackend, state, post, until, sleep, gameUrl, check, pressOk,
-  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN,
+  installFakeDiscordSdk, IN_WORLD, ACTIVITY_ORIGIN, GUILDS, ORIGIN, walkToLobby,
 } from "../harness.mjs";
 
 const HOME = GUILDS.home;
@@ -68,7 +68,8 @@ export default async (page) => {
     await installFakeDiscordSdk(page);
     const launchLobby = async () => {
       await page.navigate(gameUrl(boot.build, "instance_id=smoke&frame_id=smoke&platform=desktop", ACTIVITY_ORIGIN));
-      await page.waitFor(`${IN_WORLD} && $gameMap.mapId() === 1`, 90000, "in the lobby");
+      // 沒有伺服器的啟動（私訊）先落在自己的房間：走出門口到大廳
+      await walkToLobby(page);
       await until(async () => (await state()).sessions.find((s) => s.user_id === ME && s.guild_id === "world"), 20000, "joined the lobby");
     };
     await launchLobby();
@@ -128,8 +129,9 @@ export default async (page) => {
     check(out.countsAfterDoor.random === 1 && out.countsAfterDoor.random_empty === 1, `random visits counted (got ${JSON.stringify(out.countsAfterDoor)})`);
 
     // 6) The public space turns private: the door has nowhere to go and the player stays.
-    await postJson(`/__test/server-config/${PUBLIC}`, { is_public: false });
+    //    Leave it first: a guest still inside gets sent out by the access check (tested on its own in the backend tests).
     await launchLobby();
+    await postJson(`/__test/server-config/${PUBLIC}`, { is_public: false });
     await talkTo(page, DOOR);
     out.doorHint = await waitValue(page, `${HINT}.includes('沒有別人的公開空間') ? ${HINT} : null`, 5000, "the door's hint");
     await sleep(800);

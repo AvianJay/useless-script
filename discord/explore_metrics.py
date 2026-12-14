@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sqlite3
 import threading
 import time
@@ -323,6 +324,34 @@ def record_street(buffer: MetricsBuffer, action: str) -> None:
     """大廳的公開空間目錄：打開幾次、隨機拜訪幾次（沒有可去的空間另外算），以及進到別人空間的次數。"""
     if action in STREET_ACTIONS:
         buffer.incr("street", action, "all")
+
+
+HOME_ACTIONS = ("landed", "enter_own", "enter_other", "list")
+
+
+def record_home(buffer: MetricsBuffer, action: str) -> None:
+    """個人房間：從私訊等地方開啟時落在個人房間幾次、進自己的／別人的房間幾次、打開房間清單幾次。不記是誰的房間。"""
+    if action in HOME_ACTIONS:
+        buffer.incr("home", action, "all")
+
+
+_SEASON_ID_RE = re.compile(r"[a-z0-9_]{1,40}")
+
+
+def record_season_greet(buffer: MetricsBuffer, season_id: str, first: bool) -> None:
+    """季節活動的拜年：每個活動拜了幾次年，其中幾次是兩個人第一次互相拜年。不記是誰、在哪裡。"""
+    if _SEASON_ID_RE.fullmatch(str(season_id)):
+        buffer.incr("season_greet", str(season_id), "first" if first else "again")
+
+
+SOUVENIR_ACTIONS = ("got", "placed")
+_SOUVENIR_ID_RE = re.compile(r"souvenir_[a-z0-9_]{1,40}")
+
+
+def record_souvenir(buffer: MetricsBuffer, item_id: str, action: str) -> None:
+    """紀念品：每一種有幾個人拿到、擺出來幾次。只記目錄裡的物品 id，不記是誰、在哪個空間。"""
+    if action in SOUVENIR_ACTIONS and _SOUVENIR_ID_RE.fullmatch(str(item_id)):
+        buffer.incr("souvenir", str(item_id), action)
 
 
 VISITOR_SNAPSHOT = "space_visitors_7d"
