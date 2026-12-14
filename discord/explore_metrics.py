@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sqlite3
 import threading
 import time
@@ -323,6 +324,16 @@ def record_street(buffer: MetricsBuffer, action: str) -> None:
     """大廳的公開空間目錄：打開幾次、隨機拜訪幾次（沒有可去的空間另外算），以及進到別人空間的次數。"""
     if action in STREET_ACTIONS:
         buffer.incr("street", action, "all")
+
+
+SOUVENIR_ACTIONS = ("got", "placed")
+_SOUVENIR_ID_RE = re.compile(r"souvenir_[a-z0-9_]{1,40}")
+
+
+def record_souvenir(buffer: MetricsBuffer, item_id: str, action: str) -> None:
+    """紀念品：每一種有幾個人拿到、擺出來幾次。只記目錄裡的物品 id，不記是誰、在哪個空間。"""
+    if action in SOUVENIR_ACTIONS and _SOUVENIR_ID_RE.fullmatch(str(item_id)):
+        buffer.incr("souvenir", str(item_id), action)
 
 
 VISITOR_SNAPSHOT = "space_visitors_7d"
