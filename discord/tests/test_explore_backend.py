@@ -3316,6 +3316,231 @@ class StatusMessageTests(ExploreBackendTestCase):
             self.assertIsNone(self.stored_entry())
 
 
+class WeeklyRecapTests(ExploreBackendTestCase):
+    """每週回顧：週日晚上 8 點（UTC+8）貼這一週的樣子；沒什麼的那週不貼；名單規則和門牌卡片一樣。"""
+
+    GUILD = "111"
+    TW = explore_metrics._DAY_TZ
+    CATALOG = {
+        "guestbook": {"id": "guestbook", "fw": 2, "fh": 1, "seat": False, "board": True, "unlock": 0},
+        "statue": {"id": "statue", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 2},
+        "dragon": {"id": "dragon", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 50},
+    }
+
+    def setUp(self):
+        super().setUp()
+        Explore._update_explore_server_config(int(self.GUILD), enabled=True)
+        Explore._note_last_posted.clear()  # 留言的冷卻是整個程序共用的
+        self.addCleanup(Explore._note_last_posted.clear)
+        self.channel = FakeStatusChannel()
+        self.channels = {900: self.channel}
+        self.guild = SimpleNamespace(
+            id=int(self.GUILD), name="Yee Home", preferred_locale=None,
+            get_channel=lambda cid: self.channels.get(int(cid)),
+        )
+        fake_bot = SimpleNamespace(get_guild=lambda gid: self.guild if str(gid) == self.GUILD else None)
+        for name, value in (
+            ("bot", fake_bot),
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # 「現在」是最近一次星期日 8 點後一小時；資料用真的時間寫（比這個晚，一樣算在這 7 天裡）
+        self.NOW = Explore.weekly_recap_boundary(time.time()) + 3600
+
+    def entry(self, **changes):
+        """開啟時記下的總數；since 預設在上週。"""
+        base = {"channel_id": "900", **Explore._weekly_recap_baseline(self.GUILD, self.NOW - 3 * 86400)}
+        base.update(changes)
+        return base
+
+    def stored_entry(self):
+        return Explore.get_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, None)
+
+    def fill_the_week(self):
+        """兩位成員和一位其他伺服器的訪客來過、選擇不被列出的人也來過；一起待了 3 小時，吉祥物被摸、長大；一件新家具（留言簿）、一則留言。"""
+        Explore.record_space_visit(self.GUILD, 1, "Alice", True)
+        Explore.record_space_visit(self.GUILD, 2, "Bob", True)
+        Explore.record_space_visit(self.GUILD, 8, "Stranger", False)
+        Explore.set_visits_hidden(9, True)
+        Explore.record_space_visit(self.GUILD, 9, "Shy", True)
+        Explore.add_space_growth({self.GUILD: 180})
+        Explore.pet_space_mascot(self.GUILD, 1, "Alice", True)
+        Explore.pet_space_mascot(self.GUILD, 8, "Stranger", False)
+        Explore.place_space_object(self.GUILD, 1, "guestbook", 3, 4, is_admin=True)
+        Explore.post_space_note(self.GUILD, 1, "Alice", "hi")
+
+    def test_the_boundary_is_sunday_8pm_in_taiwan(self):
+        sunday = datetime(2026, 12, 13, 20, 0, tzinfo=self.TW).timestamp()
+        boundary = Explore.weekly_recap_boundary
+        self.assertEqual(boundary(sunday), sunday)
+        self.assertEqual(boundary(sunday - 1), sunday - 7 * 86400)
+        self.assertEqual(boundary(sunday + 14 * 3600), sunday)  # 星期一早上
+        self.assertEqual(boundary(sunday + 7 * 86400 - 60), sunday)  # 下週日 19:59
+        self.assertEqual(boundary(sunday + 7 * 86400), sunday + 7 * 86400)
+
+    def test_due_after_the_boundary_and_late_after_a_day(self):
+        sunday = datetime(2026, 12, 13, 20, 0, tzinfo=self.TW).timestamp()
+        due = Explore.weekly_recap_due
+        self.assertIsNone(due({"since": sunday - 60}, sunday - 1))  # 還沒到
+        self.assertEqual(due({"since": sunday - 60}, sunday + 60), "send")
+        self.assertEqual(due({"since": sunday - 60}, sunday + 25 * 3600), "late")
+        self.assertIsNone(due({"since": sunday + 60}, sunday + 120))  # 這週已經處理過（或剛開啟）
+        self.assertEqual(due({"since": "garbage"}, sunday + 60), "send")
+
+    def test_the_week_in_numbers(self):
+        Explore.add_space_growth({self.GUILD: 100})  # 上週以前就有的：不算這週
+        Explore.pet_space_mascot(self.GUILD, 7, "Earlier", True, now=self.NOW - 3 * 86400)
+        entry = self.entry()
+        self.fill_the_week()
+        stored = Explore._weekly_recap_stored(self.GUILD, entry, self.NOW)
+        self.assertEqual((stored["members"], stored["more"], stored["guests"]), (["Bob", "Alice"], 0, 1))
+        self.assertNotIn("Shy", json_dump(stored))
+        self.assertNotIn("Stranger", json_dump(stored))
+        self.assertEqual((stored["minutes"], stored["minutes_total"], stored["unlocked"]), (180, 280, 1))  # 跨過 statue 的 2 小時
+        self.assertEqual((stored["pets"], stored["grew"]), (2, True))
+        self.assertEqual((stored["notes"], stored["objects"]), (1, 1))
+        self.assertFalse(Explore.weekly_recap_is_empty(stored))
+
+        with Explore.i18n.use_locale("en"):
+            embed = Explore._weekly_recap_embed(self.guild, stored, self.NOW)
+        text = json_dump(embed.to_dict())
+        for expected in (
+            "3 people came by", "Bob · Alice", "plus 1 visitor from another server",
+            "3 h spent together this week", "4.7 h in total", "Unlocked 1 new piece of furniture",
+            "Grew up this week!", "Petted 2 times", "1 new guestbook note", "1 new item placed",
+        ):
+            self.assertIn(expected, text)
+
+    def test_a_hidden_mascot_is_left_out(self):
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        stored = Explore._weekly_recap_stored(self.GUILD, self.entry(), self.NOW)
+        self.assertIsNone(stored["mascot"])
+        with Explore.i18n.use_locale("en"):
+            embed = Explore._weekly_recap_embed(self.guild, stored, self.NOW)
+        self.assertNotIn("🐾 Mascot", [field.name for field in embed.fields])
+
+    def test_a_preview_before_turning_it_on_shows_only_the_last_7_days(self):
+        self.fill_the_week()
+        stored = Explore._weekly_recap_stored(self.GUILD, {}, self.NOW)
+        self.assertEqual((stored["minutes"], stored["pets"], stored["unlocked"], stored["grew"]), (None, None, 0, False))
+        self.assertEqual(stored["minutes_total"], 180)
+        with Explore.i18n.use_locale("en"):
+            text = json_dump(Explore._weekly_recap_embed(self.guild, stored, self.NOW).to_dict())
+        self.assertNotIn("this week", text.split("Growth", 1)[1].split("Mascot", 1)[0])
+        self.assertIn("3 h in total", text)
+
+    async def test_sends_once_then_counts_the_next_week_from_now(self):
+        self.fill_the_week()
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "sent")
+        self.assertEqual(self.channel.kinds(), ["send"])
+        stored = self.stored_entry()
+        self.assertEqual((stored["channel_id"], stored["since"], stored["minutes"]), ("900", self.NOW, 180))
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, stored, self.NOW + 600), "wait")
+        self.assertEqual(self.channel.kinds(), ["send"])
+        self.assertEqual(self.metric_rows()[("weekly_recap", "sent", "all")], 1)
+
+    async def test_a_quiet_week_is_not_posted(self):
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "empty")
+        self.assertEqual(self.channel.kinds(), [])
+        self.assertEqual(self.stored_entry()["since"], self.NOW)  # 下週從現在算
+
+    async def test_too_late_skips_the_week(self):
+        self.fill_the_week()
+        late = self.NOW + 25 * 3600
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), late), "late")
+        self.assertEqual(self.channel.kinds(), [])
+        self.assertEqual(self.stored_entry()["since"], late)
+
+    async def test_a_closed_space_is_not_posted(self):
+        self.fill_the_week()
+        Explore._update_explore_server_config(int(self.GUILD), enabled=False)
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "disabled")
+        self.assertEqual(self.channel.kinds(), [])
+
+    async def test_a_deleted_channel_turns_it_off(self):
+        self.fill_the_week()
+        entry = self.entry()
+        Explore.set_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, entry)
+        self.channels.clear()
+        with patch.object(Explore, "log"):
+            self.assertEqual(await Explore.run_weekly_recap(self.GUILD, entry, self.NOW), "gone")
+        self.assertIsNone(self.stored_entry())
+
+    async def test_no_permission_keeps_the_setting_for_next_week(self):
+        self.fill_the_week()
+        self.channel.send = AsyncMock(side_effect=Explore.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access"))
+        with patch.object(Explore, "log"):
+            self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "failed")
+        self.assertEqual((self.stored_entry()["channel_id"], self.stored_entry()["since"]), ("900", self.NOW))
+
+    async def test_a_server_the_bot_left_keeps_its_setting(self):
+        entry = self.entry()
+        Explore.set_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, entry)
+        with patch.object(Explore.bot, "get_guild", lambda gid: None):
+            self.assertEqual(await Explore.run_weekly_recap(self.GUILD, entry, self.NOW), "missing")
+        self.assertEqual(self.stored_entry(), entry)
+
+    def test_only_valid_settings_are_loaded(self):
+        Explore.set_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, self.entry())
+        Explore.set_server_config(222, Explore.WEEKLY_RECAP_CONFIG_KEY, {"channel_id": "abc"})
+        Explore.set_server_config(333, Explore.WEEKLY_RECAP_CONFIG_KEY, None)
+        self.assertEqual(list(Explore._load_weekly_recap_targets()), [self.GUILD])
+
+    def interaction(self):
+        return SimpleNamespace(
+            guild=self.guild,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+    async def test_command_turns_it_on_previews_and_turns_it_off(self):
+        cog = Explore.ExplorerCommands(Explore.bot)
+        command = Explore.ExplorerCommands.weekly_recap.callback
+        other = FakeStatusChannel(channel_id=901)
+        self.channels[901] = other
+        allowed = SimpleNamespace(view_channel=True, send_messages=True, embed_links=True)
+        with patch.object(Explore, "_get_explore_bot_member", return_value=SimpleNamespace(id=99)):
+            self.channel.permissions_for = lambda member: SimpleNamespace(view_channel=True, send_messages=True, embed_links=False)
+            interaction = self.interaction()
+            await command(cog, interaction, self.channel)
+            self.assertTrue(interaction.response.send_message.await_args.kwargs.get("ephemeral"))
+            self.assertIsNone(self.stored_entry())
+
+            self.channel.permissions_for = lambda member: allowed
+            Explore.add_space_growth({self.GUILD: 42})
+            interaction = self.interaction()
+            await command(cog, interaction, self.channel)
+            reply = interaction.response.send_message.await_args.args[0]
+            self.assertIn("<#900>", reply)
+            self.assertIn("<t:", reply)  # 下一次的時間用 Discord 的時間標記，每個人看到自己的時區
+            first = self.stored_entry()
+            self.assertEqual((first["channel_id"], first["minutes"]), ("900", 42))
+            self.assertEqual(self.channel.kinds(), [])  # 開啟時不貼
+
+            other.permissions_for = lambda member: allowed
+            await command(cog, self.interaction(), other)  # 只換頻道：這一週照樣從開啟時算起
+            self.assertEqual(self.stored_entry(), {**first, "channel_id": "901"})
+
+            interaction = self.interaction()
+            await command(cog, interaction, None, True)  # 預覽：只給自己看，不改設定
+            self.assertTrue(interaction.followup.send.await_args.kwargs.get("ephemeral"))
+            self.assertIsNotNone(interaction.followup.send.await_args.kwargs.get("embed"))
+            self.assertEqual(self.stored_entry(), {**first, "channel_id": "901"})
+            self.assertEqual(other.kinds(), [])
+
+            await command(cog, self.interaction(), None)  # 不給頻道：關掉
+            self.assertIsNone(self.stored_entry())
+
+            Explore._update_explore_server_config(int(self.GUILD), enabled=False)
+            interaction = self.interaction()
+            await command(cog, interaction, self.channel)
+            self.assertTrue(interaction.response.send_message.await_args.kwargs.get("ephemeral"))
+            self.assertIsNone(self.stored_entry())
+
+
 def json_dump(value) -> str:
     import json
     return json.dumps(value, ensure_ascii=False)

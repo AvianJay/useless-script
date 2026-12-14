@@ -51,7 +51,9 @@
         "require_join_enabled": "已啟用先加入伺服器才能進入 Explore。{source_text}：{link}",
         "setup_toggled": "已{status}本伺服器的探索空間。",
         "status_message_disabled": "已停止更新探索空間的狀態訊息。",
-        "status_message_set": "已在 {channel} 建立探索空間的狀態訊息，有人進出時會自動更新。刪掉那則訊息就會停止更新。"
+        "status_message_set": "已在 {channel} 建立探索空間的狀態訊息，有人進出時會自動更新。刪掉那則訊息就會停止更新。",
+        "weekly_recap_disabled": "已關閉探索空間的每週回顧。",
+        "weekly_recap_set": "已開啟每週回顧：每週日晚上 8 點（UTC+8）會在 {channel} 貼上這一週的回顧，下一次是 {time}。沒人來的那週不會貼。"
     },
     "quest": {
         "vill_boss": {
@@ -164,5 +166,38 @@
         "private": "私人",
         "public": "公開",
         "visible": "可見"
+    },
+    "weekly": {
+        "title": "📅 {name} 的探索空間：這一週",
+        "period": "{start} – {end}",
+        "visitors": "👣 這週來過的人",
+        "visitors_value": {
+            "other": "{count} 位來過"
+        },
+        "visitors_none": "這週沒有人來",
+        "more_members": {
+            "other": "還有 {count} 位成員"
+        },
+        "guests": {
+            "other": "另外有 {count} 位其他伺服器的訪客"
+        },
+        "growth": "🌱 共同成長",
+        "growth_week": "這週一起待了 {hours} 小時",
+        "growth_total": "累積 {hours} 小時",
+        "unlocked": {
+            "other": "解鎖了 {count} 件新家具"
+        },
+        "mascot_grew": "這週長大了！",
+        "mascot_pets": {
+            "other": "被摸了 {count} 次"
+        },
+        "traces": "✍️ 留下的東西",
+        "notes": {
+            "other": "{count} 則新留言"
+        },
+        "objects": {
+            "other": "{count} 件新擺設"
+        },
+        "footer": "每週日晚上 8 點（UTC+8）的回顧"
     }
 }
