@@ -451,7 +451,7 @@ _PEER_EVENTS = (
     "joined", "room_state", "user_joined", "user_moved", "user_left",
     "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
-    "mascot_petted", "mascot_state", "mascot_error",
+    "mascot_petted", "mascot_state", "mascot_error", "souvenir_got",
 )
 
 
@@ -605,6 +605,13 @@ def _test_mascot():
 def _test_pet_elsewhere(guild_id):
     """The smoke user petted the mascot of another space earlier (souvenirs count different spaces)."""
     return jsonify(Explore.pet_space_mascot(guild_id, SMOKE_USER_ID, "smoke", False))
+
+
+@app.route("/__test/season-time/<int:timestamp>", methods=["POST"])
+def _test_season_time(timestamp):
+    """Pretend the server's clock is at `timestamp` when it decides the season (0: the real clock)."""
+    Explore._season_time = (lambda: float(timestamp)) if timestamp else time.time
+    return jsonify({"ok": True, "season": Explore._season_payload(Explore.current_season())})
 
 
 @app.route("/__test/server-config/<int:guild_id>", methods=["POST"])
