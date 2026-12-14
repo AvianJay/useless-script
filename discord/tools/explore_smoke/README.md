@@ -41,6 +41,7 @@ node driver.mjs scenarios/season.mjs
 node driver.mjs scenarios/chapter1.mjs
 node driver.mjs scenarios/home.mjs
 node driver.mjs scenarios/lunar.mjs
+node driver.mjs scenarios/wander.mjs
 ```
 
 結束代碼：`0` 通過、`1` 情境失敗、`2` 情境通過但頁面有 JS 錯誤。
@@ -72,6 +73,7 @@ node driver.mjs scenarios/lunar.mjs
 | `story` | 劇情進度：序章結束後旗標自動存到伺服器、重新開啟後傳送門可直接去村莊、舊玩家自動補旗標（需要有劇情存檔的前端版本） |
 | `chapter1` | 第一章（管子世界的村莊）用真的按鍵玩到結局：每個任務角色、線索、告示牌都從村口走得到；村長派你找木桶裡的老鼠，停頓時「繼續等」會重來、鼓掌才答應；快遞員給信後重開遊戲，進度從伺服器回來；攤子的紙條指到河邊的老王，送信再回報；菜農的三個線索（同一個找兩次不重算），猜錯不算破案、說是她本人才破案；三件做完大魔王出現，答錯重來那一回合，打完拿到金屬管（上方跳卡片、伺服器記下、四個任務都完成）；切成英文後新台詞跟著翻譯（需要有第一章的前端版本） |
 | `home` | 個人房間（兩個玩家）：在私訊裡開啟（沒有 `guild_id`，Discord 列出兩個人都在這個 Activity）落在自己的房間，門牌是「smoke 的房間」、Discord 狀態是「在 smoke 的房間」，沒有吉祥物、成長卡片與圖塊編輯器；佈置面板叫「佈置房間」，沒有開放成員佈置的開關，不列跟伺服器綁在一起的家具（掛畫、海報、語音看板、自動風琴、共同成長解鎖的），有說明；擺沙發和留言簿；同一個 Activity 的朋友進來，擺家具被拒絕、留言送到、不轉到 Discord，離開後畫面上消失；另一個 Activity 的人被擋在門外；確定鍵打開門牌卡片，說明誰能來、沒有到訪名單；走出門口到大廳，按房間門列出自己的房間和朋友的房間（沒人在裡面）；去朋友的房間只能逛、沒有佈置按鈕；從房間門回自己的房間，家具還在；Discord 沒列出自己的 Activity 只能回自己的房間；英文的門牌；匿名計數（需要有個人房間的前端版本） |
+| `wander` | 吉祥物走到一半時，管理員用佈置面板把小桌擺在牠路線的第三格：牠重新找路，一路上（再加上下一輪的一點時間）從來沒有站在家具上，桌子也還在（需要有這個修正的前端版本） |
 | `cache` | 素材快取：經過模擬的 Discord 代理（`/__discord/`）和直接開 `/explore/` 時，所有素材都走版本化路徑並帶 `immutable` |
 
 環境變數：
@@ -114,7 +116,7 @@ node driver.mjs scenarios/lunar.mjs
 - 拜年（有寫 `greet` 的季節活動）：`/__test/peer/greet/<user id>` 讓另一位玩家向某人拜年（要站在旁邊），`/__test/greeting/<user id>/<other id>` 直接記一筆兩個人在這個活動拜過年（不用人在畫面上，用來湊人數）。
 - 假的 bot 在三個伺服器裡：測試使用者是第一個的成員（有管理伺服器權限），第二個是公開空間，
   第三個是私人空間。
-- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot`、`street`、`home` 與 `lunar` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
+- `integration`、`i18n`、`space`、`rooms`、`seats`、`board`、`growth`、`jukebox`、`visitors`、`idle`、`status`、`paintings`、`move`、`stickers`、`voice`、`mascot`、`street`、`home`、`lunar` 與 `wander` 用 `<client id>.discordsays.com` 這種網址開啟遊戲（Chrome 的
   `--host-resolver-rules` 把它指回本機），因為遊戲會從網址讀取 client id。
 - `harness.mjs` 負責啟動與強制結束後端（模擬 bot 重啟），並在瀏覽器端用假的
   Discord SDK 取代 `embedded-app-sdk`。

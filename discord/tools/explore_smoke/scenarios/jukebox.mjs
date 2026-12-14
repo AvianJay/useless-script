@@ -54,10 +54,17 @@ async function walkTo(page, x, y) {
 
 async function openByOk(page) {
   await walkTo(page, 9, 7);
-  await page.evaluate("$gamePlayer.setDirection(8); 0");
-  await pressOk(page);
-  await page.waitFor(`${SNAP}.jukebox.open`, 10000, "card opened with the OK key");
-  return page.evaluate(CARD);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await page.evaluate("$gamePlayer.setDirection(8); 0");
+    await pressOk(page);
+    await page.waitFor(`${SNAP}.jukebox.open || ExploreMascot.snapshot().card.open`, 10000, "card opened with the OK key");
+    if (await page.evaluate(`${SNAP}.jukebox.open`)) return page.evaluate(CARD);
+    // The mascot wanders the room and can pass through the player; standing on the player's cell it
+    // takes the OK key (its own card opens). Close that and try again once it has moved on.
+    await page.evaluate("ExploreMascot.closeCard(); 0");
+    await page.waitFor("(m => m.x !== $gamePlayer.x || m.y !== $gamePlayer.y)(ExploreMascot.snapshot())", 15000, "the mascot moved on");
+  }
+  throw new Error("the OK key kept opening the mascot's card");
 }
 
 async function closeCard(page) {
