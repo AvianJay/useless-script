@@ -54,7 +54,9 @@
         "require_join_enabled": "Explore に入る前にサーバーのメンバーシップを要求することが有効になりました。 {source_text}: {link}",
         "setup_toggled": "このサーバーの Explore スペースは {status} です。",
         "status_message_disabled": "探索スペースのステータスメッセージの更新を停止しました。",
-        "status_message_set": "{channel} に探索スペースのステータスメッセージを作成しました。人の出入りがあると自動で更新されます。そのメッセージを削除すると更新が止まります。"
+        "status_message_set": "{channel} に探索スペースのステータスメッセージを作成しました。人の出入りがあると自動で更新されます。そのメッセージを削除すると更新が止まります。",
+        "weekly_recap_disabled": "探索スペースの週間ふりかえりをオフにしました。",
+        "weekly_recap_set": "週間ふりかえりをオンにしました。毎週日曜 20 時（UTC+8）に {channel} へ今週のふりかえりを投稿します。次回は {time} です。誰も来なかった週は投稿しません。"
     },
     "quest": {
         "vill_boss": {
@@ -167,5 +169,38 @@
         "private": "プライベート",
         "public": "公開",
         "visible": "見える"
+    },
+    "weekly": {
+        "title": "📅 {name} の探索スペース：今週のふりかえり",
+        "period": "{start} – {end}",
+        "visitors": "👣 今週来た人",
+        "visitors_value": {
+            "other": "{count} 人が来ました"
+        },
+        "visitors_none": "今週は誰も来ませんでした",
+        "more_members": {
+            "other": "ほかにメンバー {count} 人"
+        },
+        "guests": {
+            "other": "ほかのサーバーからのお客さん {count} 人"
+        },
+        "growth": "🌱 みんなで過ごした時間",
+        "growth_week": "今週は {hours} 時間一緒に過ごしました",
+        "growth_total": "合計 {hours} 時間",
+        "unlocked": {
+            "other": "新しい家具が {count} 個解放されました"
+        },
+        "mascot_grew": "今週大きくなりました！",
+        "mascot_pets": {
+            "other": "{count} 回なでてもらいました"
+        },
+        "traces": "✍️ 残されたもの",
+        "notes": {
+            "other": "新しい書き込み {count} 件"
+        },
+        "objects": {
+            "other": "新しく置かれたもの {count} 個"
+        },
+        "footer": "毎週日曜 20 時（UTC+8）のふりかえり"
     }
 }

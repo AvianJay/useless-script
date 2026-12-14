@@ -1468,6 +1468,18 @@
                 "desc": "Keep a message showing who is in the Explore space in a channel",
                 "name": "status-channel"
             },
+            "weekly_recap": {
+                "desc": "Post a recap of the Explore space in a channel every week",
+                "name": "weekly-recap",
+                "param": {
+                    "channel": "Where to post it; leave empty to turn it off",
+                    "preview": "Only show you this week's recap so far (changes nothing)"
+                },
+                "param_name": {
+                    "channel": "channel",
+                    "preview": "preview"
+                }
+            },
             "privacy": {
                 "choice": {
                     "0": "Private",

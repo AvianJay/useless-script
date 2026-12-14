@@ -54,7 +54,9 @@
         "require_join_enabled": "Requiring server membership before entering Explore has been enabled. {source_text}: {link}",
         "setup_toggled": "The Explore space has been {status} for this server.",
         "status_message_disabled": "Stopped updating the Explore status message.",
-        "status_message_set": "Created the Explore status message in {channel}. It updates when people come and go. Delete that message to stop the updates."
+        "status_message_set": "Created the Explore status message in {channel}. It updates when people come and go. Delete that message to stop the updates.",
+        "weekly_recap_disabled": "Turned off the Explore weekly recap.",
+        "weekly_recap_set": "Weekly recap is on: every Sunday at 8 PM (UTC+8) I'll post the week's recap in {channel}. The next one is {time}. Quiet weeks are skipped."
     },
     "quest": {
         "vill_boss": {
@@ -173,5 +175,45 @@
         "private": "private",
         "public": "public",
         "visible": "visible"
+    },
+    "weekly": {
+        "title": "📅 {name}'s Explore space this week",
+        "period": "{start} – {end}",
+        "visitors": "👣 Who came by",
+        "visitors_value": {
+            "one": "{count} person came by",
+            "other": "{count} people came by"
+        },
+        "visitors_none": "Nobody came by this week",
+        "more_members": {
+            "one": "and {count} more member",
+            "other": "and {count} more members"
+        },
+        "guests": {
+            "one": "plus {count} visitor from another server",
+            "other": "plus {count} visitors from other servers"
+        },
+        "growth": "🌱 Growth",
+        "growth_week": "{hours} h spent together this week",
+        "growth_total": "{hours} h in total",
+        "unlocked": {
+            "one": "Unlocked {count} new piece of furniture",
+            "other": "Unlocked {count} new pieces of furniture"
+        },
+        "mascot_grew": "Grew up this week!",
+        "mascot_pets": {
+            "one": "Petted {count} time",
+            "other": "Petted {count} times"
+        },
+        "traces": "✍️ Left behind",
+        "notes": {
+            "one": "{count} new guestbook note",
+            "other": "{count} new guestbook notes"
+        },
+        "objects": {
+            "one": "{count} new item placed",
+            "other": "{count} new items placed"
+        },
+        "footer": "Weekly recap, every Sunday at 8 PM (UTC+8)"
     }
 }

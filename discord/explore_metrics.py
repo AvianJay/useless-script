@@ -317,6 +317,15 @@ def record_launch(buffer: MetricsBuffer, platform, from_discord: bool) -> None:
     buffer.incr("launch", normalize_platform(platform), "discord" if from_discord else "other")
 
 
+WEEKLY_RECAP_RESULTS = ("sent", "empty", "late", "disabled", "gone", "failed")
+
+
+def record_weekly_recap(buffer: MetricsBuffer, result: str) -> None:
+    """每週回顧：貼了幾則、幾則因為那週沒什麼而沒貼、錯過、頻道不見等。不記是哪個伺服器。"""
+    if result in WEEKLY_RECAP_RESULTS:
+        buffer.incr("weekly_recap", result, "all")
+
+
 STREET_ACTIONS = ("directory", "random", "random_empty", "visit_other")
 
 

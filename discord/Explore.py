@@ -6275,6 +6275,234 @@ async def _status_message_loop() -> None:
         await asyncio.sleep(STATUS_MESSAGE_TICK_SECONDS)
 
 
+# --- 每週回顧：管理員開了之後，每週日晚上 8 點（UTC+8）在指定頻道貼一則這一週的回顧 ---
+# 內容：7 天內來過的成員（名單規則和門牌卡片一樣）與其他伺服器訪客的人數、這週大家一起待了多久與解鎖幾件家具、
+# 吉祥物長大沒、被摸了幾次（每人 20 小時算一次的那個數字）、新留言與新擺的東西。
+# 共同成長和被摸的次數只存總數，所以設定裡記下上一次的總數，相減就是這一週的量（不另外記誰做了什麼）。
+# 沒人來、沒長大、沒留言的那週不貼。bot 在那個時間沒開，開機後 24 小時內補貼，再晚就跳過那一週。
+# 頻道被刪掉就關掉；沒有權限時留著設定，下週再試。預設關閉。
+
+WEEKLY_RECAP_CONFIG_KEY = "explore_weekly_recap"  # {"channel_id", "since", "minutes", "pets", "level"}；關掉時是 None
+WEEKLY_RECAP_WEEKDAY = 6  # 星期日（Python 的 weekday()）
+WEEKLY_RECAP_HOUR = 20
+WEEKLY_RECAP_LATE_SECONDS = 24 * 3600
+WEEKLY_RECAP_TICK_SECONDS = 300
+WEEKLY_RECAP_PERIOD_SECONDS = 7 * 24 * 3600
+WEEKLY_RECAP_COLOR = 0xF2B33D
+
+
+def weekly_recap_boundary(now: float) -> float:
+    """now 之前（含）最近一次的「星期日晚上 8 點」（UTC+8）的時間戳。"""
+    tz = explore_metrics._DAY_TZ
+    local = datetime.datetime.fromtimestamp(float(now), tz)
+    days_back = (local.weekday() - WEEKLY_RECAP_WEEKDAY) % 7
+    candidate = (local - datetime.timedelta(days=days_back)).replace(
+        hour=WEEKLY_RECAP_HOUR, minute=0, second=0, microsecond=0,
+    )
+    if candidate.timestamp() > float(now):
+        candidate -= datetime.timedelta(days=7)
+    return candidate.timestamp()
+
+
+def _weekly_recap_baseline(guild_id, now: float) -> dict:
+    """回顧要相減的總數：現在的共同成長分鐘數、吉祥物被摸的次數與等級。"""
+    mascot = get_space_mascot(guild_id, now)
+    return {
+        "since": float(now),
+        "minutes": get_space_growth_minutes(guild_id),
+        "pets": int(mascot.get("pets_total") or 0),
+        "level": int(mascot.get("level") or 1),
+    }
+
+
+def weekly_recap_due(entry: dict, now: float) -> str | None:
+    """
+    這一則設定現在要做什麼：None（還沒到）、"send"（該貼了）、"late"（錯過超過 24 小時，跳過這週）。
+    上一次（或開啟時）的時間在最近一次的星期日 8 點之前，才算到了。
+    """
+    boundary = weekly_recap_boundary(now)
+    try:
+        since = float(entry.get("since") or 0)
+    except (TypeError, ValueError):
+        since = 0.0
+    if since >= boundary:
+        return None
+    return "late" if now - boundary > WEEKLY_RECAP_LATE_SECONDS else "send"
+
+
+def _weekly_recap_stored(guild_id, entry: dict, now: float, preferred_locale=None) -> dict:
+    """回顧要從資料庫讀的部分（在工作執行緒跑）。entry 沒有總數時（預覽）只算 7 天內的東西。"""
+    gid = str(guild_id)
+    key = _space_key(gid)
+    week_start = float(now) - WEEKLY_RECAP_PERIOD_SECONDS
+    visits = get_space_visits(gid, None, now)
+    baseline = _weekly_recap_baseline(gid, now)
+    mascot = get_space_mascot(gid, now)
+    with db.get_connection() as conn:
+        notes = conn.execute(
+            "SELECT COUNT(*) FROM explore_space_notes WHERE space_key = ? AND created_at >= ?", (key, week_start)
+        ).fetchone()[0]
+        objects = conn.execute(
+            "SELECT COUNT(*) FROM explore_space_objects WHERE space_key = ? AND created_at >= datetime(?, 'unixepoch')",
+            (key, int(week_start)),
+        ).fetchone()[0]
+    has_totals = all(isinstance(entry.get(name), (int, float)) for name in ("minutes", "pets", "level"))
+    before_minutes = int(entry["minutes"]) if has_totals else baseline["minutes"]
+    return {
+        "locale": _status_message_locale(gid, preferred_locale),
+        "enabled": bool(get_explore_server(int(gid)).get("enabled")),
+        "members": [member["name"] for member in visits["members"]],
+        "more": int(visits["more"]),
+        "guests": int(visits["others"]),
+        "minutes_total": baseline["minutes"],
+        # 總數只會增加；資料被清掉之類的情況就當作這週沒有
+        "minutes": max(0, baseline["minutes"] - before_minutes) if has_totals else None,
+        "unlocked": len(_growth_unlocks_between(before_minutes, baseline["minutes"])) if has_totals else 0,
+        "pets": max(0, baseline["pets"] - int(entry["pets"])) if has_totals else None,
+        "grew": has_totals and baseline["level"] > int(entry["level"]),
+        "mascot": None if mascot.get("hidden") else {
+            key_: mascot.get(key_) for key_ in ("species", "name", "level")
+        },
+        "notes": int(notes or 0),
+        "objects": int(objects or 0),
+        "baseline": baseline,
+    }
+
+
+def weekly_recap_is_empty(stored: dict) -> bool:
+    """沒人來、沒一起待、沒留言也沒擺東西的一週。"""
+    visitors = len(stored["members"]) + stored["more"] + stored["guests"]
+    return not (visitors or stored["minutes"] or stored["notes"] or stored["objects"])
+
+
+def _format_hours(minutes: int) -> str:
+    hours = max(0, int(minutes)) / 60
+    return f"{hours:.1f}".rstrip("0").rstrip(".") if hours < 10 else str(int(hours))
+
+
+def _weekly_recap_embed(guild, stored: dict, now: float) -> discord.Embed:
+    """依讀到的內容畫出嵌入訊息；呼叫端要先切到 stored["locale"]。"""
+    escape = discord.utils.escape_markdown
+    embed = discord.Embed(
+        title=t("explore.weekly.title", name=str(getattr(guild, "name", "") or "")),
+        description=t(
+            "explore.weekly.period",
+            start=f"<t:{int(now - WEEKLY_RECAP_PERIOD_SECONDS)}:D>", end=f"<t:{int(now)}:D>",
+        ),
+        color=WEEKLY_RECAP_COLOR,
+    )
+    visitors = len(stored["members"]) + stored["more"] + stored["guests"]
+    lines = [t("explore.weekly.visitors_value", count=visitors) if visitors else t("explore.weekly.visitors_none")]
+    if stored["members"]:
+        lines.append(" · ".join(escape(str(name)) for name in stored["members"]))
+    if stored["more"]:
+        lines.append(t("explore.weekly.more_members", count=stored["more"]))
+    if stored["guests"]:
+        lines.append(t("explore.weekly.guests", count=stored["guests"]))
+    embed.add_field(name=t("explore.weekly.visitors"), value="\n".join(lines), inline=False)
+
+    growth = []
+    if stored["minutes"] is not None:
+        growth.append(t("explore.weekly.growth_week", hours=_format_hours(stored["minutes"])))
+    growth.append(t("explore.weekly.growth_total", hours=_format_hours(stored["minutes_total"])))
+    if stored["unlocked"]:
+        growth.append(t("explore.weekly.unlocked", count=stored["unlocked"]))
+    embed.add_field(name=t("explore.weekly.growth"), value="\n".join(growth), inline=True)
+
+    mascot = stored.get("mascot")
+    if mascot:
+        species = mascot["species"] if mascot.get("species") in MASCOT_SPECIES else MASCOT_DEFAULT_SPECIES
+        name = escape(mascot.get("name") or t(f"explore.status.mascot_name.{species}"))
+        value = [f"{MASCOT_EMOJI[species]} **{name}** · Lv.{int(mascot.get('level') or 1)}"]
+        if stored["grew"]:
+            value.append(t("explore.weekly.mascot_grew"))
+        if stored["pets"]:
+            value.append(t("explore.weekly.mascot_pets", count=stored["pets"]))
+        embed.add_field(name=t("explore.status.mascot"), value="\n".join(value), inline=True)
+
+    traces = []
+    if stored["notes"]:
+        traces.append(t("explore.weekly.notes", count=stored["notes"]))
+    if stored["objects"]:
+        traces.append(t("explore.weekly.objects", count=stored["objects"]))
+    if traces:
+        embed.add_field(name=t("explore.weekly.traces"), value="\n".join(traces), inline=False)
+    embed.set_footer(text=t("explore.weekly.footer"))
+    return embed
+
+
+async def _weekly_recap_render(guild, entry: dict, now: float) -> tuple[dict, discord.Embed]:
+    stored = await asyncio.to_thread(
+        _weekly_recap_stored, guild.id, entry, now, getattr(guild, "preferred_locale", None)
+    )
+    with i18n.use_locale(stored["locale"]):
+        return stored, _weekly_recap_embed(guild, stored, now)
+
+
+def _load_weekly_recap_targets() -> dict[str, dict]:
+    targets = {}
+    for guild_id, entry in (get_all_server_config_key(WEEKLY_RECAP_CONFIG_KEY) or {}).items():
+        if isinstance(entry, dict) and str(entry.get("channel_id") or "").isdigit():
+            targets[str(guild_id)] = dict(entry)
+    return targets
+
+
+async def run_weekly_recap(guild_id, entry: dict, now: float | None = None) -> str:
+    """
+    檢查一個伺服器的每週回顧，回傳做了什麼：
+    "wait"、"sent"、"empty"（沒什麼可說，沒貼）、"late"（錯過太久，跳過）、"disabled"（空間關著，沒貼）、
+    "gone"（頻道不見了，關掉）、"failed"（沒有權限或 Discord 出錯，設定照樣往下一週）、"missing"（bot 不在那個伺服器）。
+    """
+    now = time.time() if now is None else float(now)
+    gid = str(guild_id)
+    due = weekly_recap_due(entry, now)
+    if due is None:
+        return "wait"
+    guild = bot.get_guild(int(gid))
+    if guild is None:
+        return "missing"  # bot 不在這個伺服器（或還沒載入）：設定先留著
+    result = due
+    if due == "send":
+        stored, embed = await _weekly_recap_render(guild, entry, now)
+        channel = guild.get_channel(int(entry["channel_id"]))
+        if channel is None:
+            log(f"Explore weekly recap channel for guild {gid} is gone; turning it off", module_name="Explore")
+            await asyncio.to_thread(set_server_config, int(gid), WEEKLY_RECAP_CONFIG_KEY, None)
+            explore_metrics.record_weekly_recap(_metrics, "gone")
+            return "gone"
+        if not stored["enabled"]:
+            result = "disabled"
+        elif weekly_recap_is_empty(stored):
+            result = "empty"
+        else:
+            try:
+                await channel.send(embed=embed, view=StatusMessageView(), allowed_mentions=discord.AllowedMentions.none())
+                result = "sent"
+            except (discord.Forbidden, discord.HTTPException) as e:
+                log(f"Explore weekly recap send failed for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+                result = "failed"
+    # 不論有沒有貼，下一週都從現在算起（同一週不會重貼，也不會把兩週加在一起）
+    baseline = await asyncio.to_thread(_weekly_recap_baseline, gid, now)
+    await asyncio.to_thread(set_server_config, int(gid), WEEKLY_RECAP_CONFIG_KEY, {"channel_id": str(entry["channel_id"]), **baseline})
+    explore_metrics.record_weekly_recap(_metrics, result)
+    return result
+
+
+async def _weekly_recap_loop() -> None:
+    """bot 準備好之後一直跑：每 5 分鐘看一次有沒有該貼的回顧。"""
+    while True:
+        try:
+            targets = await asyncio.to_thread(_load_weekly_recap_targets)
+            for gid, entry in targets.items():
+                try:
+                    await run_weekly_recap(gid, entry)
+                except Exception as exc:
+                    log(f"Explore weekly recap failed for guild {gid}: {exc}", level=logging.WARNING, module_name="Explore")
+        except Exception as exc:
+            log(f"Explore weekly recap loop failed: {exc}", level=logging.WARNING, module_name="Explore")
+        await asyncio.sleep(WEEKLY_RECAP_TICK_SECONDS)
+
+
 # --- Discord Commands ---
 
 class PlayView(i18n.I18nView):
@@ -6289,6 +6517,7 @@ bot.add_view(PlayView())
 bot.add_view(StatusMessageView())
 on_ready_tasks.append(_status_message_loop)
 on_ready_tasks.append(_visitor_snapshot_loop)
+on_ready_tasks.append(_weekly_recap_loop)
 
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -6472,6 +6701,60 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
             await interaction.followup.send(t("explore.err.status_send_failed", channel=channel.mention))
             return
         await interaction.followup.send(t("explore.msg.status_message_set", channel=channel.mention))
+
+    @app_commands.command(name=app_commands.locale_str("weekly-recap", i18n_key="cmd.explore.explore_settings.weekly_recap.name"), description=app_commands.locale_str("Post a recap of the Explore space in a channel every week", i18n_key="cmd.explore.explore_settings.weekly_recap.desc"))
+    @app_commands.describe(
+        channel=app_commands.locale_str("Where to post it; leave empty to turn it off", i18n_key="cmd.explore.explore_settings.weekly_recap.param.channel"),
+        preview=app_commands.locale_str("Only show you this week's recap so far (changes nothing)", i18n_key="cmd.explore.explore_settings.weekly_recap.param.preview"),
+    )
+    async def weekly_recap(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | None = None,
+        preview: bool = False,
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(t("explore.err.guild_only"), ephemeral=True)
+            return
+        guild = interaction.guild
+        current = await asyncio.to_thread(get_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
+        current = current if isinstance(current, dict) else {}
+
+        if preview:
+            # 只給下指令的人看（用伺服器的語言，和貼出去的一樣）；不改設定
+            await interaction.response.defer(ephemeral=True)
+            _stored, embed = await _weekly_recap_render(guild, current, time.time())
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        if channel is None:
+            await asyncio.to_thread(set_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
+            await interaction.response.send_message(t("explore.msg.weekly_recap_disabled"))
+            return
+
+        if not get_explore_server(guild.id).get("enabled"):
+            await interaction.response.send_message(t("explore.err.status_needs_enabled"), ephemeral=True)
+            return
+        bot_member = _get_explore_bot_member(guild)
+        if bot_member is not None:
+            perms = channel.permissions_for(bot_member)
+            if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                await interaction.response.send_message(
+                    t("explore.err.no_status_channel_permission", channel=channel.mention),
+                    ephemeral=True,
+                )
+                return
+
+        now = time.time()
+        if current.get("channel_id"):
+            entry = {**current, "channel_id": str(channel.id)}  # 只換頻道：這一週照樣從上次算起
+        else:
+            entry = {"channel_id": str(channel.id), **await asyncio.to_thread(_weekly_recap_baseline, guild.id, now)}
+        await asyncio.to_thread(set_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, entry)
+        next_at = weekly_recap_boundary(now) + WEEKLY_RECAP_PERIOD_SECONDS
+        await interaction.response.send_message(
+            t("explore.msg.weekly_recap_set", channel=channel.mention, time=f"<t:{int(next_at)}:F>")
+        )
 
     banned_words = app_commands.Group(name=app_commands.locale_str("banned-words", i18n_key="cmd.explore.banned_words.root.name"), description=app_commands.locale_str("Manage custom banned words for the Explore chat", i18n_key="cmd.explore.banned_words.root.desc"))
 
