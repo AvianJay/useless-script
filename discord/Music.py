@@ -4644,6 +4644,7 @@ class Music(commands.GroupCog,
         view = discord.ui.LayoutView(timeout=None)
         container = discord.ui.Container(accent_colour=COLOR_ADDED)
         member_id = getattr(member, "id", None)
+        source_url = None
         footer = []
         if isinstance(member_id, int):
             footer.append(t("music.added.requested_by", user=f"<@{member_id}>"))
@@ -4677,7 +4678,12 @@ class Music(commands.GroupCog,
                 header = f"-# ▶️ {t('music.added.now_playing')}"
             else:
                 header = f"-# ✅ {t('music.added.queued', position=position)}"
-            title = f"### {_track_link(track, 90)}"
+            # Keep emoji and other track metadata out of Discord's masked-link label.
+            title = f"### {_track_title(track, 90)}"
+            try:
+                source_url = _media_url(getattr(track, "uri", None))
+            except ValueError:
+                source_url = None
             meta = [part for part in (_track_author(track), f"`{_fmt_duration(_track_length(track))}`" if not _is_stream(track) else f"🔴 {t('music.panel.live')}") if part]
             body = " · ".join(meta)
             artwork = _artwork(track)
@@ -4690,6 +4696,12 @@ class Music(commands.GroupCog,
             container.add_item(discord.ui.Section(*children, accessory=discord.ui.Thumbnail(artwork)))
         else:
             container.add_item(discord.ui.TextDisplay("\n".join(part for part in (header, title, body, text_footer) if part)))
+        if source_url and len(source_url) <= 512:
+            container.add_item(discord.ui.ActionRow(discord.ui.Button(
+                style=discord.ButtonStyle.link,
+                label=t("music.btn.open_track_source"),
+                url=source_url,
+            )))
         view.add_item(container)
         return view
 
