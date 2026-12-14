@@ -173,6 +173,16 @@ def init_db():
                 PRIMARY KEY (space_key, user_id)
             )
         ''')
+        # 個人持有的東西（目前只有紀念品）：每人每種一件，不能交易、不會消失。
+        # 擺在空間裡的那一件還是 explore_space_objects 的一列；收回只是從空間拿掉，持有不變。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_inventory (
+                user_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                acquired_at REAL NOT NULL,
+                PRIMARY KEY (user_id, item_id)
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -1801,7 +1811,11 @@ def _load_furniture_catalog(path: str = EXPLORE_FURNITURE_PATH) -> dict[str, dic
             # 貼圖海報：擺的時候要選一個伺服器的貼圖（和 emoji 同時寫的話算掛畫）
             "sticker": bool(entry.get("sticker")) and not bool(entry.get("emoji")),
             "voice": bool(entry.get("voice")),  # 語音看板：顯示誰在這個伺服器的語音頻道
+            # 紀念品：要先持有（explore_inventory）才能擺，每人在同一個空間只能擺一件；不看共同成長的解鎖
+            "souvenir": bool(entry.get("souvenir")),
         }
+        if catalog[item_id]["souvenir"]:
+            catalog[item_id]["unlock"] = 0
     return catalog
 
 
@@ -1922,6 +1936,9 @@ def place_space_object(
     # 管理員也一樣：解鎖靠大家一起待的時間，不靠權限
     if item.get("unlock") and get_space_growth_minutes(guild_id) < item["unlock"] * 60:
         raise SpaceObjectError("locked")
+    # 紀念品是個人的：管理員也要自己拿到才能擺
+    if item.get("souvenir") and not has_souvenir(user_id, item["id"]):
+        raise SpaceObjectError("not_owned")
 
     with _space_objects_lock:
         existing = get_space_objects(guild_id)
@@ -1929,6 +1946,10 @@ def place_space_object(
             raise SpaceObjectError("space_full")
         if not is_admin and sum(1 for o in existing if o["placed_by"] == str(user_id)) >= SPACE_MEMBER_OBJECT_LIMIT:
             raise SpaceObjectError("member_limit")
+        if item.get("souvenir") and any(
+            o["item_id"] == item["id"] and o["placed_by"] == str(user_id) for o in existing
+        ):
+            raise SpaceObjectError("souvenir_placed")
         for other in existing:
             if cells & _object_cells(catalog[other["item_id"]], other["x"], other["y"]):
                 raise SpaceObjectError("occupied")
@@ -2006,6 +2027,8 @@ def _build_space_decor_payload(guild_id, user_id, guild_ids, server: dict) -> di
         "space_limit": SPACE_OBJECT_LIMIT,
         "member_limit": SPACE_MEMBER_OBJECT_LIMIT,
         "voice_board": bool(server.get("voice_board", True)),
+        # 自己有哪些紀念品：沒有佈置權限的人也拿得到（成長卡片裡看收藏與取得方式）
+        "souvenirs": get_user_souvenirs(user_id),
     }
 
 
@@ -2185,37 +2208,46 @@ def _mark_space_active(guild_id, user_id, now: float | None = None) -> None:
             player["active_at"] = time.time() if now is None else now
 
 
-def _active_space_counts(now: float) -> dict[str, int]:
-    """每個空間這一輪有幾個人算在「一起待著」。大廳（world）不算。"""
-    counts: dict[str, int] = {}
+def _active_space_members(now: float) -> dict[str, list[str]]:
+    """每個空間這一輪算在「一起待著」的人（user id）。大廳（world）不算。"""
+    members: dict[str, list[str]] = {}
     with _presence_lock:
         for guild_id, players in space_players.items():
             if not str(guild_id).isdigit():
                 continue
             together = len(players) >= 2
-            count = sum(
-                1
-                for player in players.values()
+            active = [
+                str(uid)
+                for uid, player in players.items()
                 if now - float(player.get("active_at") or 0) <= GROWTH_IDLE_SECONDS
                 or (together and player.get("seat"))
-            )
-            if count:
-                counts[str(guild_id)] = count
-    return counts
+            ]
+            if active:
+                members[str(guild_id)] = active
+    return members
+
+
+def _active_space_counts(now: float) -> dict[str, int]:
+    """每個空間這一輪有幾個人算在「一起待著」。"""
+    return {guild_id: len(uids) for guild_id, uids in _active_space_members(now).items()}
 
 
 async def _growth_tick(now: float | None = None) -> None:
     """一輪計時：加上分鐘數，並告訴房間裡的人目前的總量與剛解鎖的家具。"""
-    counts = _active_space_counts(time.time() if now is None else now)
-    if not counts:
+    members = _active_space_members(time.time() if now is None else now)
+    if not members:
         return
-    results = await asyncio.to_thread(add_space_growth, counts)
+    results = await asyncio.to_thread(add_space_growth, {guild_id: len(uids) for guild_id, uids in members.items()})
     for guild_id, (before, after) in results.items():
         await sio.emit(
             "space_growth",
             {"guild_id": guild_id, "minutes": after, "unlocked": _growth_unlocks_between(before, after)},
             room=guild_id,
         )
+        # 吉祥物在這一輪升級：這一輪算在裡面的人拿到慶祝櫻桃派（藏起來的吉祥物沒有人看到牠長大，不算）
+        if mascot_level(after) > mascot_level(before) and not await asyncio.to_thread(is_space_mascot_hidden, guild_id):
+            for uid in members.get(guild_id, ()):
+                await _award_souvenir(uid, SOUVENIR_PARTY)
 
 
 async def _growth_loop() -> None:
@@ -2565,6 +2597,93 @@ def _build_space_mascot_payload(guild_id, user_id, guild_ids, *, with_petters: b
         payload["more"] = petters["more"] if can_see else 0
         payload["others"] = petters["others"] if can_see else 0
     return payload
+
+
+def is_space_mascot_hidden(guild_id) -> bool:
+    with db.get_connection() as conn:
+        row = _mascot_row(conn, _space_key(guild_id))
+    return bool(row and row[2])
+
+
+# --- 紀念品 ---
+# 個人持有、不能交易的擺飾。劇情第一章還沒做完，所以先從大家已經在做的事取得：
+# - 旅人路標：第一次以訪客身分（不是成員）進入別的伺服器的空間。
+# - 連帽熊玩偶：兩週內摸過 3 個不同空間的吉祥物（直接數 explore_mascot_pets，它本來就只留 14 天）。
+# - 慶祝櫻桃派：吉祥物升級的那一輪，人在那個空間裡而且算在「一起待著」。
+# 拿到就一直是你的。可以擺在自己能佈置的空間，每人每個空間一件，佔成員的個人額度。
+# 不發幣、不給 XP；資料庫只記誰有哪一件、什麼時候拿到，不記在哪裡拿到。
+
+SOUVENIR_TRAVELER = "souvenir_signpost"
+SOUVENIR_MASCOT_FRIEND = "souvenir_hoodie_bear"
+SOUVENIR_PARTY = "souvenir_cherry_pie"
+SOUVENIR_MASCOT_SPACES = 3
+
+
+def _souvenir_ids() -> set[str]:
+    return {item_id for item_id, item in _get_furniture_catalog().items() if item.get("souvenir")}
+
+
+def get_user_souvenirs(user_id) -> list[str]:
+    """持有的紀念品，依拿到的順序；目錄裡已經沒有的不回傳。"""
+    try:
+        uid = str(int(user_id))
+    except (TypeError, ValueError):
+        return []
+    known = _souvenir_ids()
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT item_id FROM explore_inventory WHERE user_id = ? ORDER BY acquired_at, item_id", (uid,)
+        ).fetchall()
+    return [row[0] for row in rows if row[0] in known]
+
+
+def has_souvenir(user_id, item_id) -> bool:
+    return str(item_id) in get_user_souvenirs(user_id)
+
+
+def grant_souvenir(user_id, item_id, now: float | None = None) -> bool:
+    """給一件紀念品。這次才拿到時回傳 True；已經有了、或目錄裡沒有這件時回傳 False。"""
+    if str(item_id) not in _souvenir_ids():
+        return False
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO explore_inventory (user_id, item_id, acquired_at) VALUES (?, ?, ?)",
+            (str(int(user_id)), str(item_id), now),
+        )
+        conn.commit()
+    return cursor.rowcount == 1
+
+
+def count_petted_spaces(user_id, now: float | None = None) -> int:
+    """兩週內摸過幾個不同空間的吉祥物。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT space_key) FROM explore_mascot_pets WHERE user_id = ? AND last_at >= ?",
+            (str(int(user_id)), now - MASCOT_KEEP_SECONDS),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def _user_sids(user_id) -> list[str]:
+    with _session_lock:
+        return [sid for sid, sess in socket_sessions.items() if str(sess.get("user_id")) == str(user_id)]
+
+
+async def _award_souvenir(user_id, item_id: str) -> bool:
+    """給紀念品；這次才拿到時通知這個人的每個連線，並記一筆匿名計數。失敗只記 log，不往外丟。"""
+    try:
+        granted = await asyncio.to_thread(grant_souvenir, user_id, item_id)
+    except Exception as exc:
+        log(f"Explore souvenir grant failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return False
+    if not granted:
+        return False
+    explore_metrics.record_souvenir(_metrics, item_id, "got")
+    for sid in _user_sids(user_id):
+        await sio.emit("souvenir_got", {"item_id": item_id}, to=sid)
+    return True
 
 
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
@@ -4331,6 +4450,9 @@ async def on_join(sid, data=None):
         # 跨伺服器拜訪的次數（匿名的每日計數；重連回同一個空間不算）
         if str(guild_id) not in allowed and previous_guild_id != guild_id:
             explore_metrics.record_street(_metrics, "visit_other")
+        # 第一次去別的伺服器作客：旅人路標（已經有了就什麼都不做）
+        if str(guild_id) not in allowed:
+            await _award_souvenir(uid, SOUVENIR_TRAVELER)
 
 
 @sio.on("leave")
@@ -4524,6 +4646,8 @@ async def on_object_place(sid, data=None):
         return
     _mark_space_active(guild_id, sess["user_id"])
     await sio.emit("object_placed", {"guild_id": guild_id, "object": placed}, room=guild_id)
+    if item and item.get("souvenir"):
+        explore_metrics.record_souvenir(_metrics, item["id"], "placed")
     if item and item.get("voice"):
         # 剛擺好的語音看板：房間裡每個人馬上拿到內容（之前沒有看板時什麼都沒送）
         await _sync_space_voice_safely(guild_id, force=True)
@@ -4973,6 +5097,9 @@ async def on_mascot_pet(sid, data=None):
         {"guild_id": guild_id, "user_id": uid, "counted": result["counted"], "mascot": mascot},
         room=guild_id,
     )
+    # 兩週內摸過 3 個不同空間的吉祥物：連帽熊玩偶
+    if await asyncio.to_thread(count_petted_spaces, uid, now) >= SOUVENIR_MASCOT_SPACES:
+        await _award_souvenir(uid, SOUVENIR_MASCOT_FRIEND)
 
 
 @sio.on("mascot_settings")

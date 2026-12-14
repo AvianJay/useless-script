@@ -717,7 +717,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             self.skipTest("Explore 子模組沒有 checkout")
         catalog = Explore._load_furniture_catalog()
         self.assertGreaterEqual(len(catalog), 30)
-        plain = {"wall": False, "emoji": False, "sticker": False, "voice": False}
+        plain = {"wall": False, "emoji": False, "sticker": False, "voice": False, "souvenir": False}
         self.assertEqual(catalog["sofa"], {"id": "sofa", "fw": 4, "fh": 1, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertEqual(catalog["bed_double"], {"id": "bed_double", "fw": 2, "fh": 2, "seat": True, "board": False, "unlock": 0, **plain})
         self.assertFalse(catalog["bookshelf"]["seat"])
@@ -725,22 +725,32 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         # 掛畫：掛在牆上、要選表情符號，一開始就能擺
         self.assertEqual(
             catalog["emoji_frame"],
-            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False, "voice": False},
+            {"id": "emoji_frame", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": True, "sticker": False, "voice": False, "souvenir": False},
         )
         # 貼圖海報：一樣掛在牆上，要選貼圖
         self.assertEqual(
             catalog["sticker_poster"],
-            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True, "voice": False},
+            {"id": "sticker_poster", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": True, "voice": False, "souvenir": False},
         )
         # 語音看板：掛在牆上、兩格寬
         self.assertEqual(
             catalog["voice_board"],
-            {"id": "voice_board", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": False, "voice": True},
+            {"id": "voice_board", "fw": 2, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": True, "emoji": False, "sticker": False, "voice": True, "souvenir": False},
         )
         self.assertEqual(
             [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"] or item["voice"]],
             ["emoji_frame", "sticker_poster", "voice_board"],
         )
+        # 紀念品：後端給的三件都在目錄裡，放在地上、不看解鎖
+        souvenirs = [item_id for item_id, item in catalog.items() if item["souvenir"]]
+        self.assertEqual(
+            souvenirs, [Explore.SOUVENIR_TRAVELER, Explore.SOUVENIR_MASCOT_FRIEND, Explore.SOUVENIR_PARTY],
+        )
+        for item_id in souvenirs:
+            self.assertEqual(
+                {key: catalog[item_id][key] for key in ("unlock", "wall", "seat", "board", "fw", "fh")},
+                {"unlock": 0, "wall": False, "seat": False, "board": False, "fw": 1, "fh": 1},
+            )
 
     def test_game_catalog_unlocks(self):
         if not Path(Explore.EXPLORE_FURNITURE_PATH).is_file():
@@ -761,7 +771,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path.write_text('{"items": [{"id": "big", "fw": 40}, {"fw": 1}, "x", {"id": "ok"}]}', encoding="utf-8")
             self.assertEqual(
                 Explore._load_furniture_catalog(str(path)),
-                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False, "voice": False}},
+                {"ok": {"id": "ok", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "wall": False, "emoji": False, "sticker": False, "voice": False, "souvenir": False}},
             )
             # 同時寫 emoji 和 sticker 的算掛畫，不會兩種都要
             path.write_text('{"items": [{"id": "both", "emoji": true, "sticker": true}]}', encoding="utf-8")
@@ -770,6 +780,10 @@ class FurnitureCatalogFileTests(unittest.TestCase):
             path.write_text('{"items": [{"id": "typo", "unlock": "soon"}, {"id": "neg", "unlock": -3}]}', encoding="utf-8")
             self.assertEqual(list(Explore._load_furniture_catalog(str(path))), ["neg"])
             self.assertEqual(Explore._load_furniture_catalog(str(path))["neg"]["unlock"], 0)
+            # 紀念品看的是有沒有拿到；寫了 unlock 也不上鎖
+            path.write_text('{"items": [{"id": "souvenir_x", "souvenir": true, "unlock": 5}]}', encoding="utf-8")
+            souvenir = Explore._load_furniture_catalog(str(path))["souvenir_x"]
+            self.assertEqual((souvenir["souvenir"], souvenir["unlock"]), (True, 0))
 
 
 def fake_emoji(emoji_id, name, *, managed=False, roles=(), available=True, animated=False):
@@ -3702,6 +3716,205 @@ class MascotTests(ExploreBackendTestCase):
         self.assertEqual(visitor.status_code, 200)
         body = visitor.get_json()
         self.assertEqual((body["can_see"], body["petters"], body["others"], body["today"]), (False, [], 0, 1))
+
+
+class SouvenirTests(ExploreBackendTestCase):
+    """紀念品：個人持有、不能交易；去別的伺服器作客、摸三隻吉祥物、吉祥物長大時在場拿到；每人每個空間擺一件。"""
+
+    GUILD = "111"
+    ADMIN = "1"
+    SIGNPOST = "souvenir_signpost"
+    BEAR = "souvenir_hoodie_bear"
+    PIE = "souvenir_cherry_pie"
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0},
+        SIGNPOST: {"id": SIGNPOST, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+        BEAR: {"id": BEAR, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+        PIE: {"id": PIE, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+    SERVER = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
+    HOUR = 3600
+
+    def setUp(self):
+        super().setUp()
+        self.NOW = float(int(time.time()))
+        Explore._xp_cooldowns.clear()
+        self.addCleanup(Explore._xp_cooldowns.clear)
+        guild = SimpleNamespace(
+            id=int(self.GUILD), name="Yee Home", icon=None, voice_client=None, get_member=lambda uid: None,
+        )
+        fake_bot = SimpleNamespace(guilds=[guild], get_guild=lambda gid: guild if str(gid) == self.GUILD else None)
+        for name, value in (
+            ("bot", fake_bot),
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_space_map_size", (23, 13)),
+            ("_is_explore_guild_admin", lambda guild_id, user_id: str(user_id) == self.ADMIN),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def got(self):
+        """每一則 souvenir_got：(送給哪個連線, 哪一件)。"""
+        return [(call.kwargs.get("to"), call.args[1]["item_id"]) for call in self.emitted("souvenir_got")]
+
+    async def join(self, user_id, *, member, guild=None):
+        guild = guild or self.GUILD
+        sid = self.add_session(f"sid-{user_id}", user_id, room=None, token=f"tok-{user_id}")
+        with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                patch.object(Explore, "_refresh_socket_membership", return_value=({guild} if member else set(), True)), \
+                patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+            await Explore.on_join(sid, {"guild_id": guild, "map_id": 2})
+        return sid
+
+    def enter(self, user_id, *, member=True, guild=None):
+        """已經在房間裡的玩家（摸吉祥物要用）。"""
+        guild = guild or self.GUILD
+        sid = self.add_session(f"sid-{user_id}-{guild}", user_id, room=guild, token=f"tok-{user_id}")
+        Explore.socket_sessions[sid]["guild_ids"] = [guild] if member else []
+        Explore.space_players.setdefault(guild, {})[user_id] = {
+            "user_id": user_id, "name": "tester", "member": member, "seat": None, "status": None,
+            "active_at": self.NOW,
+        }
+        return sid
+
+    def test_each_person_gets_each_souvenir_once(self):
+        self.assertTrue(Explore.grant_souvenir("2", self.SIGNPOST, now=self.NOW))
+        self.assertFalse(Explore.grant_souvenir("2", self.SIGNPOST, now=self.NOW + 5))
+        self.assertTrue(Explore.grant_souvenir("2", self.PIE, now=self.NOW + 1))
+        self.assertFalse(Explore.grant_souvenir("2", "chair"))  # 一般家具不是紀念品
+        self.assertFalse(Explore.grant_souvenir("2", "souvenir_unknown"))  # 目錄裡沒有
+        self.assertEqual(Explore.get_user_souvenirs("2"), [self.SIGNPOST, self.PIE])
+        self.assertEqual(Explore.get_user_souvenirs("3"), [])
+        self.assertEqual(Explore.get_user_souvenirs("not-a-user"), [])
+
+    def test_only_who_has_what_and_when_is_stored(self):
+        Explore.grant_souvenir("2", self.SIGNPOST)
+        with closing(sqlite3.connect(database.db.db_path)) as conn:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(explore_inventory)")]
+        self.assertEqual(columns, ["user_id", "item_id", "acquired_at"])  # 不記在哪個空間拿到
+
+    def test_souvenirs_dropped_from_the_catalog_are_not_listed(self):
+        Explore.grant_souvenir("2", self.SIGNPOST)
+        trimmed = {key: value for key, value in self.CATALOG.items() if key != self.SIGNPOST}
+        with patch.object(Explore, "_furniture_catalog", trimmed):
+            self.assertEqual(Explore.get_user_souvenirs("2"), [])
+            self.assertFalse(Explore.has_souvenir("2", self.SIGNPOST))
+
+    async def test_a_new_souvenir_is_told_once_to_every_connection_of_that_person(self):
+        self.add_session("sid-a", "2", room=self.GUILD, token="tok-a")
+        self.add_session("sid-b", "2", room="world", token="tok-b")
+        self.add_session("sid-c", "3", room=self.GUILD, token="tok-c")
+        self.assertTrue(await Explore._award_souvenir("2", self.PIE))
+        self.assertFalse(await Explore._award_souvenir("2", self.PIE))
+        self.assertEqual(sorted(self.got()), [("sid-a", self.PIE), ("sid-b", self.PIE)])
+        self.assertEqual(self.metric_rows()[("souvenir", self.PIE, "got")], 1)
+
+    async def test_a_failed_grant_is_logged_not_raised(self):
+        self.add_session("sid-a", "2", room=self.GUILD, token="tok-a")
+        with patch.object(Explore, "grant_souvenir", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertFalse(await Explore._award_souvenir("2", self.PIE))
+        self.assertEqual(self.got(), [])
+
+    async def test_visiting_another_server_as_a_guest_gives_the_signpost(self):
+        await self.join("2", member=True)
+        self.assertEqual(self.got(), [])  # 自己的伺服器不算
+        await self.join("8", member=False)
+        self.assertEqual(self.got(), [("sid-8", self.SIGNPOST)])
+        await self.join("8", member=False)  # 再去一次：已經有了
+        self.assertEqual(len(self.got()), 1)
+        lobby = self.add_session("sid-9", "9", room=None, token="tok-9")
+        await Explore.on_join(lobby, {"guild_id": "world", "map_id": 1})
+        self.assertEqual(Explore.get_user_souvenirs("9"), [])  # 大廳不算
+
+    async def test_petting_three_different_mascots_within_two_weeks_gives_the_bear(self):
+        Explore.pet_space_mascot("222", "2", "tester", False, now=self.NOW - 15 * 24 * self.HOUR)  # 超過兩週
+        Explore.pet_space_mascot("333", "2", "tester", False, now=self.NOW - 3 * self.HOUR)
+        await Explore.on_mascot_pet(self.enter("2"), {})
+        self.assertEqual(self.got(), [])  # 兩週內只有兩個空間
+
+        Explore.pet_space_mascot("444", "2", "tester", False, now=self.NOW - 13 * 24 * self.HOUR)
+        Explore._xp_cooldowns.clear()
+        await Explore.on_mascot_pet("sid-2-111", {})  # 同一個空間再摸：開心但不算次數，還是算這個空間摸過
+        self.assertEqual(self.got(), [("sid-2-111", self.BEAR)])
+        self.assertEqual(Explore.count_petted_spaces("2", self.NOW), 3)
+
+    async def test_being_there_when_the_mascot_grows_gives_the_pie(self):
+        Explore.add_space_growth({self.GUILD: 29})  # 再一分鐘就到 Lv.2（0.5 小時）
+        self.enter("2")
+        self.enter("3")
+        Explore.space_players[self.GUILD]["3"]["active_at"] = self.NOW - Explore.GROWTH_IDLE_SECONDS - 1  # 閒置的不算
+        self.enter("4", guild="222")  # 別的空間沒有升級
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(self.got(), [("sid-2-111", self.PIE)])
+        await Explore._growth_tick(self.NOW)  # 下一輪沒有升級
+        self.assertEqual(len(self.got()), 1)
+
+    async def test_a_hidden_mascot_growing_up_gives_nothing(self):
+        Explore.update_space_mascot(self.GUILD, hidden=True)
+        Explore.add_space_growth({self.GUILD: 29})
+        self.enter("2")
+        await Explore._growth_tick(self.NOW)
+        self.assertEqual(self.got(), [])
+
+    async def place(self, sid, item_id, x, y):
+        await Explore.on_object_place(sid, {"item_id": item_id, "x": x, "y": y})
+
+    def decor_errors(self):
+        return [call.args[1]["code"] for call in self.emitted("decor_error")]
+
+    async def test_placing_needs_the_souvenir_and_allows_one_per_person_per_space(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        admin, member = self.enter(self.ADMIN), self.enter("2")
+        await self.place(admin, self.SIGNPOST, 3, 4)
+        self.assertEqual(self.decor_errors(), ["not_owned"])  # 管理員也要自己拿到
+
+        Explore.grant_souvenir(self.ADMIN, self.SIGNPOST)
+        Explore.grant_souvenir("2", self.SIGNPOST)
+        await self.place(admin, self.SIGNPOST, 3, 4)
+        await self.place(admin, self.SIGNPOST, 5, 4)
+        await self.place(member, self.SIGNPOST, 7, 4)  # 別人的那一件可以並排
+        self.assertEqual(self.decor_errors(), ["not_owned", "souvenir_placed"])
+        placed = [(o["item_id"], o["placed_by"]) for o in Explore.get_space_objects(self.GUILD)]
+        self.assertEqual(placed, [(self.SIGNPOST, self.ADMIN), (self.SIGNPOST, "2")])
+        self.assertEqual(self.metric_rows()[("souvenir", self.SIGNPOST, "placed")], 2)
+
+        # 收回後可以再擺；持有不受影響
+        first = Explore.get_space_objects(self.GUILD)[0]
+        await Explore.on_object_remove(admin, {"id": first["id"]})
+        await self.place(admin, self.SIGNPOST, 3, 4)
+        self.assertEqual(len(Explore.get_space_objects(self.GUILD)), 2)
+        self.assertEqual(Explore.get_user_souvenirs(self.ADMIN), [self.SIGNPOST])
+
+    async def test_souvenirs_count_toward_the_members_own_limit(self):
+        Explore._update_explore_server_config(int(self.GUILD), member_decor=True)
+        member = self.enter("2")
+        Explore.grant_souvenir("2", self.PIE)
+        for index in range(Explore.SPACE_MEMBER_OBJECT_LIMIT):
+            await self.place(member, "chair", 1 + index, 4)
+        await self.place(member, self.PIE, 1, 6)
+        self.assertEqual(self.decor_errors(), ["member_limit"])
+
+    async def test_space_data_lists_your_own_souvenirs_even_without_decorating_rights(self):
+        Explore.grant_souvenir("2", self.BEAR)
+        Explore.grant_souvenir("3", self.PIE)
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(2, "tester", {self.GUILD})
+        with patch.object(Explore, "_refresh_explore_auth_guild_ids", return_value=None):
+            decor = client.get(f"/api/explore/space/{self.GUILD}", headers={"Authorization": f"Bearer {token}"}).get_json()["decor"]
+        self.assertFalse(decor["can_decorate"])
+        self.assertEqual(decor["souvenirs"], [self.BEAR])
+
+    def test_metrics_keep_only_known_actions_and_souvenir_ids(self):
+        record = explore_metrics.record_souvenir
+        record(self.metrics, self.PIE, "got")
+        record(self.metrics, self.PIE, "stolen")
+        record(self.metrics, "chair", "got")
+        record(self.metrics, "souvenir_' OR 1", "got")
+        self.assertEqual(
+            {key: count for key, count in self.metric_rows().items() if key[0] == "souvenir"},
+            {("souvenir", self.PIE, "got"): 1},
+        )
 
 
 class DirectoryTests(ExploreBackendTestCase):

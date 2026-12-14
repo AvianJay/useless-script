@@ -433,6 +433,7 @@ def _test_state():
         "sticker_fetches": sticker_fetches,
         "mascot": Explore.get_space_mascot(GUILD_HOME),
         "mascot_pets": mascot_pets,
+        "souvenirs": Explore.get_user_souvenirs(SMOKE_USER_ID),
     })
 
 
@@ -598,6 +599,12 @@ def _test_mascot():
         )
         conn.commit()
     return jsonify({"ok": True, "mascot": Explore.get_space_mascot(GUILD_HOME)})
+
+
+@app.route("/__test/pet-elsewhere/<int:guild_id>", methods=["POST"])
+def _test_pet_elsewhere(guild_id):
+    """The smoke user petted the mascot of another space earlier (souvenirs count different spaces)."""
+    return jsonify(Explore.pet_space_mascot(guild_id, SMOKE_USER_ID, "smoke", False))
 
 
 @app.route("/__test/server-config/<int:guild_id>", methods=["POST"])
