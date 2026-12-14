@@ -12,6 +12,7 @@ const VILLAGE = 11;
 const PIPE = "souvenir_metal_pipe";
 const V = { rat: 13, mail: 14, cabbage: 15, clues: 16 };
 const SW = { rat: 11, mail: 12, cabbage: 13, bossReady: 14, bossDone: 15 };
+const V_CH2_MAIN = 18; // chapter 2 story progress: the teaser after the boss sets it to 1
 // event id -> where to stand and which way to face to talk to it
 const SPOTS = {
   chief: { id: 19, at: [16, 16], dir: 2 },
@@ -167,6 +168,14 @@ export default async (page) => {
     await page.waitFor(`window.__souvenirCards.includes('${PIPE}')`, 15000, "the metal pipe card shows up");
     out.cards = await page.evaluate("window.__souvenirCards");
     check(out.cards.length === 1, "one card, once");
+
+    // Beating the boss rolls straight into the chapter 2 teaser in the village: read it through and let
+    // it save, or the relaunch below plays it again on the way into the village.
+    await until(async () => {
+      if (await page.evaluate("$gameMessage.isBusy() && !$gameMessage.isChoice()")) await pressOk(page);
+      return page.evaluate(`${variable(V_CH2_MAIN)} === 1 && !$gameMap.isEventRunning()`);
+    }, 30000, "the chapter 2 teaser plays");
+    await until(() => page.evaluate(savedVariable(V_CH2_MAIN)).then((v) => v === 1), 15000, "the teaser is saved");
 
     out.completed = await page.evaluate(quests);
     check(["vill_boss", "vill_cabbage", "vill_delivery", "vill_rat"].every((q) => out.completed.includes(q)), "all four quests are done on the backend");

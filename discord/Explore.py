@@ -207,6 +207,13 @@ def init_db():
                 PRIMARY KEY (season_id, user_a, user_b)
             )
         ''')
+        # 管子世界大草原的墓碑「按 F 致敬」：每人只算一次，用來顯示「已經有幾個人按過 F」。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_respects (
+                user_id INTEGER PRIMARY KEY,
+                paid_at REAL NOT NULL
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -405,6 +412,9 @@ EXPLORE_SAVE_ALLOWED_VARIABLE_IDS = (
     # 第一章村莊任務的進度（遊戲端 SAVABLE_VARIABLE_IDS 列同樣的編號）：
     # 13 鼠患、14 快遞、15 高麗菜、16 高麗菜線索。任務完成與否仍以伺服器的 explore_quests 為準。
     13, 14, 15, 16,
+    # 第二章：18 主線、19 樂團、20 台詞卡、21 功德、22 數字論證、23 找到的貓、24 笑聲、25 其他小事、
+    # 27 首映會剪的那一段。都只是劇情進度與收藏，任務完成一樣以 explore_quests 為準。
+    18, 19, 20, 21, 22, 23, 24, 25, 27,
 )
 
 
@@ -1513,6 +1523,24 @@ QUEST_CATALOG: dict[str, dict] = {
         "reward_xp": 300,
         "requires": ["vill_rat", "vill_delivery", "vill_cabbage"],
     },
+    # 第二章「原曲不使用」：五個素材（打完第一章才能拿），湊齊之後首映會。
+    **{
+        quest_id: {
+            "name": f"explore.quest.{quest_id}.name",
+            "description": f"explore.quest.{quest_id}.desc",
+            "reward_coins": 40,
+            "reward_xp": 60,
+            "requires": ["vill_boss"],
+        }
+        for quest_id in ("ch2_band", "ch2_temple", "ch2_number", "ch2_laugh", "ch2_cats")
+    },
+    "ch2_finale": {
+        "name": "explore.quest.ch2_finale.name",
+        "description": "explore.quest.ch2_finale.desc",
+        "reward_coins": 250,
+        "reward_xp": 350,
+        "requires": ["ch2_band", "ch2_temple", "ch2_number", "ch2_laugh", "ch2_cats"],
+    },
 }
 
 
@@ -1640,6 +1668,8 @@ def build_quest_state_payload(user_id: int) -> dict:
         "completed": sorted(completed),
         # 村莊 Boss 出現條件:三個小任務全完成
         "vill_boss_ready": _quest_prerequisites_met("vill_boss", completed),
+        # 第二章首映會：五個素材都拿到了
+        "ch2_finale_ready": _quest_prerequisites_met("ch2_finale", completed),
     }
 
 
@@ -2869,6 +2899,7 @@ def is_space_mascot_hidden(guild_id) -> bool:
 # - 連帽熊玩偶：兩週內摸過 3 個不同空間的吉祥物（直接數 explore_mascot_pets，它本來就只留 14 天）。
 # - 慶祝櫻桃派：吉祥物升級的那一輪，人在那個空間裡而且算在「一起待著」。
 # - 金屬管：在管子世界打完第一章（完成 vill_boss）。這個功能上線前就打完的人，下次登入時補發。
+# - 職人的筆電：打完第二章（首映會，完成 ch2_finale）。
 # - 季節活動的限定紀念品（見下方「季節活動」）。
 # 拿到就一直是你的。可以擺在自己能佈置的空間，每人每個空間一件，佔成員的個人額度。
 # 不發幣、不給 XP；資料庫只記誰有哪一件、什麼時候拿到，不記在哪裡拿到。
@@ -2878,8 +2909,9 @@ SOUVENIR_MASCOT_FRIEND = "souvenir_hoodie_bear"
 SOUVENIR_PARTY = "souvenir_cherry_pie"
 SOUVENIR_MASCOT_SPACES = 3
 SOUVENIR_CHAPTER_1 = "souvenir_metal_pipe"
+SOUVENIR_CHAPTER_2 = "souvenir_remix_laptop"
 # 完成這個任務（章節的最後一個）就拿到這件紀念品
-QUEST_SOUVENIRS = {"vill_boss": SOUVENIR_CHAPTER_1}
+QUEST_SOUVENIRS = {"vill_boss": SOUVENIR_CHAPTER_1, "ch2_finale": SOUVENIR_CHAPTER_2}
 
 
 def _souvenir_ids() -> set[str]:
@@ -3134,6 +3166,29 @@ def _maybe_prune_season_greetings(now: float | None = None) -> None:
         return
     _greet_pruned_at = now
     prune_season_greetings(now)
+
+
+# --- 按 F 致敬 ---
+# 管子世界大草原有一座墓碑（「你上一次沒有保存的進度」），玩家可以按 F 致敬。
+# 每個人只算一次；遊戲只拿得到總人數，不知道是誰按的。
+
+def count_respects() -> int:
+    with db.get_connection() as conn:
+        row = conn.execute("SELECT COUNT(*) FROM explore_respects").fetchone()
+    return int(row[0] or 0)
+
+
+def pay_respects(user_id, now: float | None = None) -> tuple[bool, int]:
+    """記一次致敬。回傳（這個人是不是第一次按, 目前總共幾個人按過）。"""
+    now = time.time() if now is None else float(now)
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO explore_respects (user_id, paid_at) VALUES (?, ?)",
+            (int(user_id), now),
+        )
+        conn.commit()
+        first = cursor.rowcount == 1
+    return first, count_respects()
 
 
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
@@ -4063,6 +4118,17 @@ def explore_pick_random_space():
 def explore_get_season():
     """現在的季節活動（沒有時是 null）：遊戲用來下雪、進大廳時提示。"""
     return jsonify({"season": _season_payload(current_season())})
+
+
+@app.route('/api/explore/respects', methods=['GET', 'POST'])
+@_require_explore_auth
+def explore_respects():
+    """大草原的墓碑。GET 只看人數；POST 是按 F（每人只算一次），回傳是不是第一次按與總人數。"""
+    if request.method == 'GET':
+        return jsonify({"count": count_respects()})
+    first, count = pay_respects(int(g.explore_user['user_id']))
+    explore_metrics.record_respects(_metrics, first)
+    return jsonify({"first": first, "count": count})
 
 
 @app.route('/api/explore/space/<guild_id>', methods=['GET'])
