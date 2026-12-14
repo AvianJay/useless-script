@@ -744,8 +744,12 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         # 紀念品：後端給的三件都在目錄裡，放在地上、不看解鎖
         souvenirs = [item_id for item_id, item in catalog.items() if item["souvenir"]]
         self.assertEqual(
-            souvenirs, [Explore.SOUVENIR_TRAVELER, Explore.SOUVENIR_MASCOT_FRIEND, Explore.SOUVENIR_PARTY],
+            souvenirs[:3], [Explore.SOUVENIR_TRAVELER, Explore.SOUVENIR_MASCOT_FRIEND, Explore.SOUVENIR_PARTY],
         )
+        # 季節活動的紀念品也在目錄裡
+        for season in Explore._load_seasons():
+            if season["souvenir"]:
+                self.assertIn(season["souvenir"], souvenirs)
         for item_id in souvenirs:
             self.assertEqual(
                 {key: catalog[item_id][key] for key in ("unlock", "wall", "seat", "board", "fw", "fh")},
@@ -3915,6 +3919,132 @@ class SouvenirTests(ExploreBackendTestCase):
             {key: count for key, count in self.metric_rows().items() if key[0] == "souvenir"},
             {("souvenir", self.PIE, "got"): 1},
         )
+
+
+class SeasonTests(ExploreBackendTestCase):
+    """季節活動：日期是 UTC+8 的 0 點、結束那天不算；活動期間在空間裡和別人一起待著就拿到那一季的紀念品。"""
+
+    GUILD = "111"
+    SNOWMAN = "souvenir_snowman"
+    TW = explore_metrics._DAY_TZ
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0},
+        SNOWMAN: {"id": SNOWMAN, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+    SEASONS = {"seasons": [
+        {
+            "id": "winter_test", "name": "冬季活動", "hint": "❄️ 到 {date}", "start": "2026-12-15", "end": "2027-01-05",
+            "weather": "snow", "power": 4, "maps": [1, 2], "souvenir": SNOWMAN,
+        },
+        {"id": "overlap", "start": "2026-12-20", "end": "2026-12-25", "weather": "rain"},
+    ]}
+
+    def setUp(self):
+        super().setUp()
+        self.START = datetime(2026, 12, 15, tzinfo=self.TW).timestamp()
+        self.END = datetime(2027, 1, 5, tzinfo=self.TW).timestamp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for name, value in (
+            ("_seasons", self.load(self.SEASONS)),
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_season_time", lambda: self.START + 3600),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def load(self, content):
+        path = Path(self.dir.name) / "seasons.json"
+        path.write_text(content if isinstance(content, str) else json_dump(content), encoding="utf-8")
+        return Explore._load_seasons(str(path))
+
+    def enter(self, user_id, guild=None, idle=0.0, at=None):
+        guild = guild or self.GUILD
+        sid = self.add_session(f"sid-{user_id}", user_id, room=guild, token=f"tok-{user_id}")
+        Explore.space_players.setdefault(guild, {})[user_id] = {
+            "user_id": user_id, "seat": None, "active_at": (self.START + 3600 if at is None else at) - idle,
+        }
+        return sid
+
+    def got(self):
+        return sorted((call.kwargs.get("to"), call.args[1]["item_id"]) for call in self.emitted("souvenir_got"))
+
+    def test_dates_are_taiwan_midnight_and_the_end_day_is_not_included(self):
+        current = Explore.current_season
+        self.assertIsNone(current(self.START - 1))
+        self.assertEqual(current(self.START)["id"], "winter_test")
+        self.assertEqual(current(self.END - 1)["id"], "winter_test")
+        self.assertIsNone(current(self.END))
+        # 重疊時用檔案裡排在前面的
+        self.assertEqual(current(datetime(2026, 12, 22, tzinfo=self.TW).timestamp())["id"], "winter_test")
+        self.assertEqual(current()["id"], "winter_test")  # 沒給時間：用伺服器的時鐘
+
+    def test_bad_entries_are_dropped_not_held_forever(self):
+        seasons = self.load({"seasons": [
+            {"start": "2026-12-01", "end": "2026-12-02"},  # 沒有 id
+            {"id": "typo", "start": "2026-13-01", "end": "2027-01-01"},
+            {"id": "backwards", "start": "2027-01-05", "end": "2026-12-15"},
+            "nonsense",
+            {"id": "loose", "start": "2026-12-01", "end": "2026-12-02", "weather": "lava", "power": 99, "maps": ["1", True, 2]},
+        ]})
+        self.assertEqual([season["id"] for season in seasons], ["loose"])
+        self.assertEqual((seasons[0]["weather"], seasons[0]["power"], seasons[0]["maps"], seasons[0]["souvenir"]), (None, 9, [2], None))
+        with patch.object(Explore, "log"):
+            self.assertEqual(self.load("{not json"), [])
+            self.assertEqual(Explore._load_seasons(str(Path(self.dir.name) / "missing.json")), [])
+
+    def test_the_game_asks_the_server_which_season_it_is(self):
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(2, "tester", {self.GUILD})
+        headers = {"Authorization": f"Bearer {token}"}
+        body = client.get("/api/explore/season", headers=headers).get_json()
+        self.assertEqual(body["season"], {
+            "id": "winter_test", "name": "冬季活動", "hint": "❄️ 到 {date}", "weather": "snow", "power": 4,
+            "maps": [1, 2], "souvenir": self.SNOWMAN, "ends_at": int(self.END),
+        })
+        with patch.object(Explore, "_season_time", lambda: self.END):
+            self.assertEqual(client.get("/api/explore/season", headers=headers).get_json(), {"season": None})
+        self.assertEqual(client.get("/api/explore/season").status_code, 401)
+
+    async def test_spending_time_together_gives_the_season_souvenir(self):
+        self.enter("2")
+        self.enter("3")
+        self.enter("4", idle=Explore.GROWTH_IDLE_SECONDS + 1)  # 閒置的不算
+        self.enter("5", guild="222")  # 一個人待著不算
+        await Explore._growth_tick(self.START + 3600)
+        self.assertEqual(self.got(), [("sid-2", self.SNOWMAN), ("sid-3", self.SNOWMAN)])
+        await Explore._growth_tick(self.START + 3600)  # 已經有了
+        self.assertEqual(len(self.got()), 2)
+        self.assertEqual(Explore.get_user_souvenirs("4"), [])
+
+    async def test_nothing_outside_the_season(self):
+        self.enter("2", at=self.END)
+        self.enter("3", at=self.END)  # 兩個人都有在活動，只是活動已經結束
+        await Explore._growth_tick(self.END)
+        self.assertEqual(self.got(), [])
+
+    async def test_a_season_without_a_souvenir_only_changes_the_weather(self):
+        with patch.object(Explore, "_seasons", self.load({"seasons": [
+            {"id": "rainy", "start": "2026-12-15", "end": "2027-01-05", "weather": "rain"},
+        ]})):
+            self.enter("2")
+            self.enter("3")
+            await Explore._growth_tick(self.START + 3600)
+        self.assertEqual(self.got(), [])
+
+    def test_the_game_file(self):
+        if not Path(Explore.EXPLORE_SEASONS_PATH).is_file():
+            self.skipTest("Explore 子模組沒有 checkout")
+        seasons = Explore._load_seasons()
+        self.assertGreaterEqual(len(seasons), 1)
+        catalog = Explore._load_furniture_catalog()
+        for season in seasons:
+            self.assertIn(season["weather"], Explore.SEASON_WEATHERS)
+            self.assertTrue(season["maps"])
+            self.assertIn("{date}", season["hint"])
+            if season["souvenir"]:
+                self.assertTrue(catalog[season["souvenir"]]["souvenir"])
 
 
 class DirectoryTests(ExploreBackendTestCase):

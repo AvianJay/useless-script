@@ -6,6 +6,7 @@ from discord.ext import commands
 from discord import app_commands
 from database import db
 from flask import jsonify, render_template, request, send_from_directory, abort, g, redirect
+import datetime
 import time
 import asyncio
 import os
@@ -2237,6 +2238,13 @@ async def _growth_tick(now: float | None = None) -> None:
     members = _active_space_members(time.time() if now is None else now)
     if not members:
         return
+    # 季節活動：這一輪有人陪著的空間，裡面算在「一起待著」的人都拿到那一季的紀念品（已經有的什麼都不做）
+    season = current_season(now)
+    if season and season.get("souvenir"):
+        for uids in members.values():
+            if len(uids) >= SEASON_TOGETHER:
+                for uid in uids:
+                    await _award_souvenir(uid, season["souvenir"])
     results = await asyncio.to_thread(add_space_growth, {guild_id: len(uids) for guild_id, uids in members.items()})
     for guild_id, (before, after) in results.items():
         await sio.emit(
@@ -2684,6 +2692,90 @@ async def _award_souvenir(user_id, item_id: str) -> bool:
     for sid in _user_sids(user_id):
         await sio.emit("souvenir_got", {"item_id": item_id}, to=sid)
     return True
+
+
+# --- 季節活動 ---
+# 活動寫在遊戲端的 data/ExploreSeasons.json（和家具目錄一樣，後端與遊戲讀同一份）。
+# 活動期間：大廳與伺服器空間下雪（遊戲自己畫）；在伺服器空間裡和別人一起待著
+# （同一輪共同成長裡至少兩個人有在活動）就拿到那一季的紀念品。
+# 現在有沒有活動看伺服器的時間（UTC+8 的日期），不看玩家電腦的時鐘。
+
+EXPLORE_SEASONS_PATH = os.path.join(EXPLORE_GAME_DIR, "data", "ExploreSeasons.json")
+SEASON_WEATHERS = ("rain", "storm", "snow")
+SEASON_TOGETHER = 2  # 同一個空間這一輪至少幾個人有在活動，才算「和別人一起」
+_seasons: list[dict] | None = None
+_season_time = time.time  # 冒煙測試用：把時間撥到活動期間
+
+
+def _parse_season_day(value) -> float | None:
+    """UTC+8 那一天 0 點的時間戳；格式不對時回傳 None。"""
+    try:
+        day = datetime.date.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return datetime.datetime(day.year, day.month, day.day, tzinfo=explore_metrics._DAY_TZ).timestamp()
+
+
+def _load_seasons(path: str = EXPLORE_SEASONS_PATH) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log(f"Explore seasons unavailable: {exc}", level=logging.WARNING, module_name="Explore")
+        return []
+    seasons = []
+    for entry in (raw.get("seasons") if isinstance(raw, dict) else None) or []:
+        if not isinstance(entry, dict):
+            continue
+        season_id = str(entry.get("id") or "").strip()
+        start, end = _parse_season_day(entry.get("start")), _parse_season_day(entry.get("end"))
+        if not season_id or start is None or end is None or end <= start:
+            continue  # 日期寫錯的活動整個不算，不要變成永遠在辦
+        try:
+            power = min(9, max(1, int(entry.get("power") or 5)))
+        except (TypeError, ValueError):
+            power = 5
+        seasons.append({
+            "id": season_id,
+            "start": start,
+            "end": end,
+            "name": str(entry.get("name") or ""),
+            "hint": str(entry.get("hint") or ""),
+            "weather": entry.get("weather") if entry.get("weather") in SEASON_WEATHERS else None,
+            "power": power,
+            "maps": [int(m) for m in entry.get("maps") or [] if isinstance(m, int) and not isinstance(m, bool)],
+            "souvenir": str(entry.get("souvenir") or "") or None,
+        })
+    return seasons
+
+
+def _get_seasons() -> list[dict]:
+    global _seasons
+    if _seasons is None:
+        _seasons = _load_seasons()
+    return _seasons
+
+
+def current_season(now: float | None = None) -> dict | None:
+    """現在辦的活動；同時有好幾個時用檔案裡排在前面的。"""
+    now = _season_time() if now is None else float(now)
+    return next((season for season in _get_seasons() if season["start"] <= now < season["end"]), None)
+
+
+def _season_payload(season: dict | None) -> dict | None:
+    """給遊戲的活動內容。name、hint 是 zh-TW 原文，遊戲用自己的翻譯檔翻。"""
+    if not season:
+        return None
+    return {
+        "id": season["id"],
+        "name": season["name"],
+        "hint": season["hint"],
+        "weather": season["weather"],
+        "power": season["power"],
+        "maps": list(season["maps"]),
+        "souvenir": season["souvenir"],
+        "ends_at": int(season["end"]),
+    }
 
 
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
@@ -3569,6 +3661,13 @@ def explore_pick_random_space():
     if not picked:
         return jsonify({"id": None})
     return jsonify({"id": picked["id"], "name": picked["name"]})
+
+
+@app.route('/api/explore/season', methods=['GET'])
+@_require_explore_auth
+def explore_get_season():
+    """現在的季節活動（沒有時是 null）：遊戲用來下雪、進大廳時提示。"""
+    return jsonify({"season": _season_payload(current_season())})
 
 
 @app.route('/api/explore/space/<guild_id>', methods=['GET'])
