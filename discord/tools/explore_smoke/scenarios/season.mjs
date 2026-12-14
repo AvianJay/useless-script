@@ -1,6 +1,7 @@
 // Seasons (ExploreSeason.js + Explore.py): with the server's clock in the winter event, it snows in
-// the lobby and the lobby says once what the event is (story maps stay dry) -> it snows in the space
-// too -> the peer comes in and one minute of growth with two people gives both the snowman ->
+// the lobby and the lobby says once what the event is (story maps stay dry) -> launched straight into
+// the space, it snows there too and the hint shows there once -> the peer comes in and one minute of
+// growth with two people gives both the snowman ->
 // after the event the snow stops (also without a relaunch) and the snowman is still there.
 //   SMOKE_SHOTS=<folder>   also save screenshots of the snowy lobby and space
 import path from "node:path";
@@ -58,11 +59,12 @@ export default async (page) => {
     check(await page.evaluate("ExploreSeason.appliesTo(2) && !ExploreSeason.appliesTo(4)"), "spaces get snow, story maps do not");
     await shot("season-lobby.png");
 
-    // 2) The home space: snow there too, no second hint.
+    // 2) Launched straight into the home space (most launches from a server land there): snow there
+    //    too, and the hint still comes once, in the space.
     await launch(HOME);
     await page.waitFor(`$gameMap.mapId() === 2 && ${SNAP}.catalogLoaded && ${SEASON}.weather === 'snow'`, 15000, "snow in the space");
-    await sleep(2500);
-    check(!(await page.evaluate(`${SEASON}.hinted`)), "the event hint is for the lobby");
+    out.spaceHint = await waitValue(page, `${HINT}.includes('冬季活動到') ? ${HINT} : null`, 10000, "the event hint in the space");
+    check(await page.evaluate(`${SEASON}.hinted`), "hinted once");
 
     // 3) The peer comes in: one minute of growth with two people gives both the snowman.
     await post("/__test/peer/start/5/9");

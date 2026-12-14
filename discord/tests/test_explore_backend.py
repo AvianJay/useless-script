@@ -742,9 +742,9 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         self.assertEqual([item_id for item_id, item in catalog.items() if item["music"]], ["orchestrion"])
         self.assertEqual(
             [item_id for item_id, item in catalog.items() if item["wall"] or item["emoji"] or item["sticker"] or item["voice"]],
-            ["emoji_frame", "sticker_poster", "voice_board"],
+            ["emoji_frame", "sticker_poster", "voice_board", "souvenir_new_year_banner"],
         )
-        # 紀念品：後端給的三件都在目錄裡，放在地上、不看解鎖
+        # 紀念品：後端給的三件都在目錄裡，不看解鎖；農曆新年的新春掛飾掛在牆上，其他放在地上
         souvenirs = [item_id for item_id, item in catalog.items() if item["souvenir"]]
         self.assertEqual(
             souvenirs[:3], [Explore.SOUVENIR_TRAVELER, Explore.SOUVENIR_MASCOT_FRIEND, Explore.SOUVENIR_PARTY],
@@ -759,7 +759,7 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         for item_id in souvenirs:
             self.assertEqual(
                 {key: catalog[item_id][key] for key in ("unlock", "wall", "seat", "board", "fw", "fh")},
-                {"unlock": 0, "wall": False, "seat": False, "board": False, "fw": 1, "fh": 1},
+                {"unlock": 0, "wall": item_id == "souvenir_new_year_banner", "seat": False, "board": False, "fw": 1, "fh": 1},
             )
 
     def test_game_catalog_unlocks(self):
@@ -4002,10 +4002,15 @@ class SeasonTests(ExploreBackendTestCase):
             {"id": "typo", "start": "2026-13-01", "end": "2027-01-01"},
             {"id": "backwards", "start": "2027-01-05", "end": "2026-12-15"},
             "nonsense",
-            {"id": "loose", "start": "2026-12-01", "end": "2026-12-02", "weather": "lava", "power": 99, "maps": ["1", True, 2]},
+            {"id": "loose", "start": "2026-12-01", "end": "2026-12-02", "weather": "lava", "power": 99, "maps": ["1", True, 2], "greet": True},
+            {"id": "text_greet", "start": "2026-12-01", "end": "2026-12-02", "greet": "3"},
+            {"id": "zero_greet", "start": "2026-12-01", "end": "2026-12-02", "weather": "lanterns", "greet": 0},
         ]})
-        self.assertEqual([season["id"] for season in seasons], ["loose"])
+        self.assertEqual([season["id"] for season in seasons], ["loose", "text_greet", "zero_greet"])
         self.assertEqual((seasons[0]["weather"], seasons[0]["power"], seasons[0]["maps"], seasons[0]["souvenir"]), (None, 9, [2], None))
+        # 拜年人數要是正整數，不然就沒有拜年；天燈是認得的天氣
+        self.assertEqual([season["greet"] for season in seasons], [None, None, None])
+        self.assertEqual(seasons[2]["weather"], "lanterns")
         with patch.object(Explore, "log"):
             self.assertEqual(self.load("{not json"), [])
             self.assertEqual(Explore._load_seasons(str(Path(self.dir.name) / "missing.json")), [])
@@ -4017,7 +4022,7 @@ class SeasonTests(ExploreBackendTestCase):
         body = client.get("/api/explore/season", headers=headers).get_json()
         self.assertEqual(body["season"], {
             "id": "winter_test", "name": "冬季活動", "hint": "❄️ 到 {date}", "weather": "snow", "power": 4,
-            "maps": [1, 2], "souvenir": self.SNOWMAN, "ends_at": int(self.END),
+            "maps": [1, 2], "souvenir": self.SNOWMAN, "greet": None, "ends_at": int(self.END),
         })
         with patch.object(Explore, "_season_time", lambda: self.END):
             self.assertEqual(client.get("/api/explore/season", headers=headers).get_json(), {"season": None})
@@ -4061,6 +4066,208 @@ class SeasonTests(ExploreBackendTestCase):
             self.assertIn("{date}", season["hint"])
             if season["souvenir"]:
                 self.assertTrue(catalog[season["souvenir"]]["souvenir"])
+            if season["greet"]:
+                self.assertTrue(season["souvenir"], "拜年的活動要有紀念品")
+        # 活動不重疊（重疊時只會用排在前面的，後面那個等於白寫）
+        spans = sorted((season["start"], season["end"]) for season in seasons)
+        for (_, end), (start, _) in zip(spans, spans[1:]):
+            self.assertLessEqual(end, start)
+
+
+class SeasonGreetingTests(ExploreBackendTestCase):
+    """拜年：有寫 greet 的活動，向站在旁邊的人拜年；和 greet 個不同的人拜過年（向你拜年的也算）就拿到紀念品。"""
+
+    ROOM = "111"
+    BANNER = "souvenir_new_year_banner"
+    TW = explore_metrics._DAY_TZ
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0},
+        BANNER: {"id": BANNER, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+    SEASONS = {"seasons": [
+        {
+            "id": "lunar_test", "name": "農曆新年活動", "hint": "🧧 到 {date}", "start": "2027-02-04", "end": "2027-02-21",
+            "weather": "lanterns", "power": 2, "maps": [1, 2], "souvenir": BANNER, "greet": 3,
+        },
+        {"id": "winter_test", "start": "2026-12-15", "end": "2027-01-05", "weather": "snow", "souvenir": BANNER},
+    ]}
+
+    def setUp(self):
+        super().setUp()
+        self.START = datetime(2027, 2, 4, tzinfo=self.TW).timestamp()
+        self.END = datetime(2027, 2, 21, tzinfo=self.TW).timestamp()
+        self.WINTER = datetime(2026, 12, 20, tzinfo=self.TW).timestamp()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        path = Path(self.dir.name) / "seasons.json"
+        path.write_text(json_dump(self.SEASONS), encoding="utf-8")
+        for name, value in (
+            ("_seasons", Explore._load_seasons(str(path))),
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_season_time", lambda: self.START + 3600),
+            ("_xp_cooldowns", {}),
+            ("_greet_pruned_at", 0.0),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enter(self, user_id, x, y, room=None, map_id=2):
+        room = room or self.ROOM
+        sid = self.add_session(f"sid-{user_id}", user_id, room=room, token=f"tok-{user_id}")
+        Explore.space_players.setdefault(room, {})[user_id] = {
+            "user_id": user_id, "name": f"p{user_id}", "x": x, "y": y, "map_id": map_id, "seat": None, "active_at": 0.0,
+        }
+        return sid
+
+    async def greet(self, user_id, target, wait=True):
+        if wait:  # 不等兩次拜年之間的 2 秒
+            Explore._xp_cooldowns.get(str(user_id), {}).pop("greet_rate", None)
+        await Explore.on_season_greet(f"sid-{user_id}", {"user_id": target})
+
+    def greets(self):
+        return [(call.kwargs.get("room"), call.args[1]) for call in self.emitted("season_greet")]
+
+    def greeted(self):
+        return [(call.kwargs.get("to"), call.args[1]) for call in self.emitted("season_greeted")]
+
+    def errors(self):
+        return [(call.kwargs.get("to"), call.args[1]["code"]) for call in self.emitted("season_greet_error")]
+
+    def got(self):
+        return sorted((call.kwargs.get("to"), call.args[1]["item_id"]) for call in self.emitted("souvenir_got"))
+
+    async def test_the_room_sees_the_greeting_and_only_the_two_people_hear_about_it(self):
+        self.enter("2", 5, 5)
+        self.enter("3", 5, 6)
+        self.enter("4", 9, 9)  # 在旁邊看的人
+        with patch.object(Explore.random, "randrange", return_value=2) as pick:
+            await self.greet("2", "3")
+        pick.assert_called_once_with(Explore.SEASON_GREET_PHRASES)
+        self.assertEqual(self.greets(), [(self.ROOM, {"guild_id": self.ROOM, "map_id": 2, "from": "2", "to": "3", "phrase": 2})])
+        progress = {"season_id": "lunar_test", "from": "2", "to": "3", "from_name": "p2", "to_name": "p3", "need": 3, "new": True}
+        self.assertEqual(self.greeted(), [("sid-2", {**progress, "count": 1}), ("sid-3", {**progress, "count": 1})])
+        self.assertEqual(self.got(), [])
+        self.assertEqual(self.metric_rows().get(("season_greet", "lunar_test", "first")), 1)
+
+    async def test_three_different_people_give_the_souvenir_and_being_greeted_counts(self):
+        for user_id, x in (("2", 5), ("3", 6), ("4", 4), ("5", 7)):
+            self.enter(user_id, x, 5)
+        await self.greet("2", "3")
+        await self.greet("4", "2")  # 別人向 2 拜年，2 也算一個
+        await self.greet("3", "2")  # 同一對再拜一次（換人先拜）不算新的人
+        self.assertEqual(self.got(), [])
+        self.enter("5", 3, 5)
+        await self.greet("2", "5")
+        self.assertEqual(self.got(), [("sid-2", self.BANNER)])
+        self.assertEqual(
+            {uid: Explore.count_season_greetings("lunar_test", uid) for uid in ("2", "3", "4", "5")},
+            {"2": 3, "3": 1, "4": 1, "5": 1},
+        )
+        self.assertEqual([data["new"] for _, data in self.greeted()[::2]], [True, True, False, True])
+        await self.greet("3", "4")
+        await self.greet("2", "4", wait=True)  # 已經有了：不會再給
+        self.assertEqual(self.got(), [("sid-2", self.BANNER)])
+        rows = self.metric_rows()
+        self.assertEqual((rows.get(("season_greet", "lunar_test", "first")), rows.get(("season_greet", "lunar_test", "again"))), (4, 2))
+
+    async def test_they_have_to_stand_close_on_the_same_map_in_the_same_room(self):
+        self.enter("2", 5, 5)
+        self.enter("3", 8, 5)  # 隔三格
+        self.enter("4", 6, 6, map_id=1)  # 另一張地圖
+        self.enter("5", 6, 6, room="222")  # 另一個房間
+        await self.greet("2", "3")
+        self.assertEqual(self.errors(), [("sid-2", "far")])
+        for target in ("4", "5", "2", "abc", "", None):
+            await self.greet("2", target)
+        await Explore.on_season_greet("sid-nobody", {"user_id": "3"})
+        self.assertEqual((self.greets(), len(self.errors())), ([], 1))
+        Explore.space_players[self.ROOM]["3"].update(x=6, y=6)  # 斜對角：兩格，網路慢一點也算在旁邊
+        await self.greet("2", "3")
+        self.assertEqual([data["to"] for _, data in self.greets()], ["3"])
+
+    async def test_too_fast_or_the_same_person_again_too_soon(self):
+        self.enter("2", 5, 5)
+        self.enter("3", 5, 6)
+        self.enter("4", 5, 4)
+        await self.greet("2", "3")
+        await self.greet("2", "4", wait=False)  # 連按：直接不理
+        self.assertEqual((len(self.greets()), self.errors()), (1, []))
+        await self.greet("2", "3")  # 30 秒內再向同一個人拜年：告訴他剛拜過
+        self.assertEqual(self.errors(), [("sid-2", "too_soon")])
+        await self.greet("3", "2")  # 對方回拜不受影響
+        Explore._xp_cooldowns["2"]["greet:3"] -= Explore.SEASON_GREET_PAIR_SECONDS
+        await self.greet("2", "3")
+        self.assertEqual([(data["from"], data["to"]) for _, data in self.greets()], [("2", "3"), ("3", "2"), ("2", "3")])
+        self.assertEqual(Explore.count_season_greetings("lunar_test", "2"), 1)
+
+    async def test_lobby_and_personal_rooms_work_too(self):
+        self.enter("2", 5, 5, room="world", map_id=1)
+        self.enter("3", 5, 6, room="world", map_id=1)
+        self.enter("4", 1, 1, room="u4")
+        self.enter("5", 1, 2, room="u4")
+        await self.greet("2", "3")
+        await self.greet("5", "4")  # 在 4 的房間向他拜年
+        self.assertEqual([room for room, _ in self.greets()], ["world", "u4"])
+
+    async def test_no_greetings_without_a_greeting_season(self):
+        self.enter("2", 5, 5)
+        self.enter("3", 5, 6)
+        for now in (self.WINTER, self.END, self.START - 1):  # 冬季活動沒有拜年；結束了；還沒開始
+            with patch.object(Explore, "_season_time", lambda now=now: now):
+                await self.greet("2", "3")
+        self.assertEqual((self.greets(), self.greeted(), self.errors()), ([], [], []))
+
+    async def test_a_greeting_season_does_not_give_its_souvenir_for_time_together(self):
+        self.enter("2", 5, 5)
+        self.enter("3", 5, 6)
+        for player in Explore.space_players[self.ROOM].values():
+            player["active_at"] = self.START + 3600
+        await Explore._growth_tick(self.START + 3600)
+        self.assertEqual(self.got(), [])
+        with patch.object(Explore, "_season_time", lambda: self.WINTER):  # 沒有拜年的活動照舊
+            for player in Explore.space_players[self.ROOM].values():
+                player["active_at"] = self.WINTER
+            await Explore._growth_tick(self.WINTER)
+        self.assertEqual(self.got(), [("sid-2", self.BANNER), ("sid-3", self.BANNER)])
+
+    def test_greetings_are_deleted_a_week_after_the_season(self):
+        Explore.record_season_greeting("lunar_test", 2, 3, self.START)
+        Explore.record_season_greeting("gone", 2, 3, self.START)  # 檔案裡已經沒有的活動
+        with self.assertRaises(ValueError):
+            Explore.record_season_greeting("lunar_test", 2, 2, self.START)
+        week = Explore.SEASON_GREET_KEEP_SECONDS
+        self.assertEqual(Explore.prune_season_greetings(self.END + week - 60), 1)
+        self.assertEqual(Explore.count_season_greetings("lunar_test", 2), 1)
+        self.assertEqual(Explore.prune_season_greetings(self.END + week), 1)
+        self.assertEqual(Explore.count_season_greetings("lunar_test", 2), 0)
+        # 每分鐘的迴圈：一小時最多清一次
+        with patch.object(Explore, "prune_season_greetings") as prune:
+            Explore._maybe_prune_season_greetings(self.START)
+            Explore._maybe_prune_season_greetings(self.START + 3599)
+            Explore._maybe_prune_season_greetings(self.START + 3600)
+        self.assertEqual(prune.call_count, 2)
+
+    def test_the_game_gets_the_greeting_count(self):
+        client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(2, "tester", {self.ROOM})
+        body = client.get("/api/explore/season", headers={"Authorization": f"Bearer {token}"}).get_json()
+        self.assertEqual((body["season"]["id"], body["season"]["greet"], body["season"]["weather"]), ("lunar_test", 3, "lanterns"))
+
+    def test_the_game_has_as_many_phrases_as_the_server_picks_from(self):
+        script = Path(Explore.EXPLORE_GAME_DIR) / "js" / "plugins" / "ExploreSeason.js"
+        if not script.is_file():
+            self.skipTest("Explore 子模組沒有 checkout")
+        text = script.read_text(encoding="utf-8")
+        line = next(line for line in text.splitlines() if "const GREETINGS = [" in line)
+        self.assertEqual(line.count("N_("), Explore.SEASON_GREET_PHRASES)
+
+    def test_metrics_only_take_season_ids(self):
+        explore_metrics.record_season_greet(self.metrics, "lunar_test", True)
+        explore_metrics.record_season_greet(self.metrics, "Not An Id!", True)
+        explore_metrics.record_season_greet(self.metrics, "lunar_test", False)
+        rows = {key: count for key, count in self.metric_rows().items() if key[0] == "season_greet"}
+        self.assertEqual(rows, {("season_greet", "lunar_test", "first"): 1, ("season_greet", "lunar_test", "again"): 1})
 
 
 class ChapterOneTests(ExploreBackendTestCase):

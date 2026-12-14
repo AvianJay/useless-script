@@ -494,6 +494,7 @@ _PEER_EVENTS = (
     "user_seated", "user_stood", "seat_error", "object_placed", "object_moved", "object_removed", "error", "decor_error",
     "note_posted", "note_removed", "note_error", "space_growth", "space_music", "user_status", "space_voice",
     "mascot_petted", "mascot_state", "mascot_error", "souvenir_got",
+    "season_greet", "season_greeted", "season_greet_error",
 )
 
 
@@ -564,6 +565,13 @@ def _test_peer_mascot_pet():
 def _test_peer_mascot_settings():
     """The second player (not an admin) tries to change the mascot. Body: the settings."""
     _peer["client"].emit("mascot_settings", request.get_json(silent=True) or {})
+    return jsonify({"ok": True})
+
+
+@app.route("/__test/peer/greet/<int:user_id>", methods=["POST"])
+def _test_peer_greet(user_id):
+    """The second player greets `user_id` (needs a season with greetings and the two standing close)."""
+    _peer["client"].emit("season_greet", {"user_id": str(user_id)})
     return jsonify({"ok": True})
 
 
@@ -675,6 +683,16 @@ def _test_season_time(timestamp):
     """Pretend the server's clock is at `timestamp` when it decides the season (0: back to the no-event day)."""
     Explore._season_time = (lambda: float(timestamp)) if timestamp else (lambda: SEASON_DEFAULT_TIME)
     return jsonify({"ok": True, "season": Explore._season_payload(Explore.current_season())})
+
+
+@app.route("/__test/greeting/<int:user_id>/<int:other_id>", methods=["POST"])
+def _test_greeting(user_id, other_id):
+    """Record that two people greeted each other in the current season (without anyone on screen)."""
+    season = Explore.current_season()
+    if not season:
+        return jsonify({"ok": False, "error": "no season"}), 409
+    is_new, counts = Explore.record_season_greeting(season["id"], user_id, other_id)
+    return jsonify({"ok": True, "new": is_new, "counts": counts})
 
 
 @app.route("/__test/server-config/<int:guild_id>", methods=["POST"])

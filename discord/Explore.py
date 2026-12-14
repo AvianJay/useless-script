@@ -196,6 +196,17 @@ def init_db():
                 PRIMARY KEY (instance_id, user_id)
             )
         ''')
+        # 季節活動的拜年：活動期間誰和誰拜過年。兩個人只記一列（user_a 是 id 比較小的那個），
+        # 用來數「和幾個不同的人拜過年」；活動結束 7 天後刪掉。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS explore_season_greetings (
+                season_id TEXT NOT NULL,
+                user_a INTEGER NOT NULL,
+                user_b INTEGER NOT NULL,
+                greeted_at REAL NOT NULL,
+                PRIMARY KEY (season_id, user_a, user_b)
+            )
+        ''')
         init_casino_tables(conn)
         explore_metrics.init_metrics_table(conn)
         conn.commit()
@@ -2472,9 +2483,10 @@ async def _growth_tick(now: float | None = None) -> None:
     members = _active_space_members(time.time() if now is None else now)
     if not members:
         return
-    # 季節活動：這一輪有人陪著的空間，裡面算在「一起待著」的人都拿到那一季的紀念品（已經有的什麼都不做）
+    # 季節活動：這一輪有人陪著的空間，裡面算在「一起待著」的人都拿到那一季的紀念品（已經有的什麼都不做）。
+    # 有拜年的活動改成拜年拿（on_season_greet），這裡不給。
     season = current_season(now)
-    if season and season.get("souvenir"):
+    if season and season.get("souvenir") and not season.get("greet"):
         for uids in members.values():
             if len(uids) >= SEASON_TOGETHER:
                 for uid in uids:
@@ -2504,6 +2516,10 @@ async def _growth_loop() -> None:
             await _revalidate_space_sockets()
         except Exception as exc:
             log(f"Explore access check failed: {exc}", level=logging.WARNING, module_name="Explore")
+        try:
+            await asyncio.to_thread(_maybe_prune_season_greetings)
+        except Exception as exc:
+            log(f"Explore greeting cleanup failed: {exc}", level=logging.WARNING, module_name="Explore")
 
 
 def _ensure_background_tasks() -> None:
@@ -2961,12 +2977,13 @@ def grant_quest_souvenirs(user_id, completed) -> list[str]:
 
 # --- 季節活動 ---
 # 活動寫在遊戲端的 data/ExploreSeasons.json（和家具目錄一樣，後端與遊戲讀同一份）。
-# 活動期間：大廳與伺服器空間下雪（遊戲自己畫）；在伺服器空間裡和別人一起待著
+# 活動期間：活動列出的地圖有天氣（下雪、天燈，遊戲自己畫）；在伺服器空間裡和別人一起待著
 # （同一輪共同成長裡至少兩個人有在活動）就拿到那一季的紀念品。
+# 有寫 greet（人數）的活動可以拜年，紀念品改成和那麼多個不同的人拜過年才拿到（見 on_season_greet）。
 # 現在有沒有活動看伺服器的時間（UTC+8 的日期），不看玩家電腦的時鐘。
 
 EXPLORE_SEASONS_PATH = os.path.join(EXPLORE_GAME_DIR, "data", "ExploreSeasons.json")
-SEASON_WEATHERS = ("rain", "storm", "snow")
+SEASON_WEATHERS = ("rain", "storm", "snow", "lanterns")  # lanterns 是遊戲自己加的天燈
 SEASON_TOGETHER = 2  # 同一個空間這一輪至少幾個人有在活動，才算「和別人一起」
 _seasons: list[dict] | None = None
 _season_time = time.time  # 冒煙測試用：把時間撥到活動期間
@@ -3000,6 +3017,9 @@ def _load_seasons(path: str = EXPLORE_SEASONS_PATH) -> list[dict]:
             power = min(9, max(1, int(entry.get("power") or 5)))
         except (TypeError, ValueError):
             power = 5
+        greet = entry.get("greet")
+        if isinstance(greet, bool) or not isinstance(greet, int) or greet < 1:
+            greet = None  # 沒寫或寫錯就沒有拜年（紀念品照舊靠一起待著）
         seasons.append({
             "id": season_id,
             "start": start,
@@ -3010,6 +3030,7 @@ def _load_seasons(path: str = EXPLORE_SEASONS_PATH) -> list[dict]:
             "power": power,
             "maps": [int(m) for m in entry.get("maps") or [] if isinstance(m, int) and not isinstance(m, bool)],
             "souvenir": str(entry.get("souvenir") or "") or None,
+            "greet": greet,
         })
     return seasons
 
@@ -3039,8 +3060,80 @@ def _season_payload(season: dict | None) -> dict | None:
         "power": season["power"],
         "maps": list(season["maps"]),
         "souvenir": season["souvenir"],
+        "greet": season["greet"],
         "ends_at": int(season["end"]),
     }
+
+
+# --- 拜年（有寫 greet 的季節活動） ---
+# 面向站在旁邊的人按確定鍵，就是向他拜年：房間裡的人都看到他頭上冒出一句祝賀的話（遊戲隨機挑的那句由這裡決定，
+# 大家看到的一樣），兩個人的提示列說誰向誰拜年。大廳（world）、伺服器空間、個人房間都可以。
+# 兩個人之間只算一次，誰先拜都一樣、兩個人都算；和 greet 個不同的人拜過年就拿到那一季的紀念品。
+# 只為了數人數記下誰和誰拜過年，活動結束 7 天後刪掉。不給 XP，匿名計數只記次數。
+
+SEASON_GREET_PHRASES = 4  # 遊戲有幾句祝賀的話（ExploreSeason.js 的 GREETINGS）
+SEASON_GREET_RATE_SECONDS = 2.0  # 同一個人兩次拜年至少隔幾秒
+SEASON_GREET_PAIR_SECONDS = 30.0  # 再向同一個人拜年至少隔幾秒（不要拿來一直洗對方的提示列）
+SEASON_GREET_REACH = 2  # 兩個人最多隔幾格（橫加直）。位置是遊戲回報的，留一格給網路延遲
+SEASON_GREET_KEEP_SECONDS = 7 * 86400
+SEASON_GREET_PRUNE_SECONDS = 3600
+_greet_pruned_at = 0.0
+
+
+def _greet_pair(user_id, other_id) -> tuple[int, int]:
+    a, b = int(user_id), int(other_id)
+    return (a, b) if a < b else (b, a)
+
+
+def count_season_greetings(season_id: str, user_id) -> int:
+    """這個人在這個活動裡和幾個不同的人拜過年（向他拜年的也算）。"""
+    uid = int(user_id)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM explore_season_greetings WHERE season_id = ? AND (user_a = ? OR user_b = ?)",
+            (str(season_id), uid, uid),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def record_season_greeting(season_id: str, user_id, other_id, now: float | None = None) -> tuple[bool, dict[str, int]]:
+    """記一次拜年。回傳（這兩個人是不是第一次互相拜年, {兩個人各自: 和幾個不同的人拜過年}）。"""
+    now = time.time() if now is None else float(now)
+    a, b = _greet_pair(user_id, other_id)
+    if a == b:
+        raise ValueError("cannot greet yourself")
+    with db.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO explore_season_greetings (season_id, user_a, user_b, greeted_at) VALUES (?, ?, ?, ?)",
+            (str(season_id), a, b, now),
+        )
+        conn.commit()
+        is_new = cursor.rowcount == 1
+    return is_new, {str(uid): count_season_greetings(season_id, uid) for uid in (a, b)}
+
+
+def prune_season_greetings(now: float | None = None) -> int:
+    """刪掉結束超過 7 天、或檔案裡已經沒有的活動的拜年紀錄；回傳刪了幾列。"""
+    now = time.time() if now is None else float(now)
+    keep = [season["id"] for season in _get_seasons() if season["end"] + SEASON_GREET_KEEP_SECONDS > now]
+    with db.get_connection() as conn:
+        if keep:
+            marks = ",".join("?" * len(keep))
+            cursor = conn.execute(f"DELETE FROM explore_season_greetings WHERE season_id NOT IN ({marks})", keep)
+        else:
+            cursor = conn.execute("DELETE FROM explore_season_greetings")
+        conn.commit()
+    return cursor.rowcount
+
+
+def _maybe_prune_season_greetings(now: float | None = None) -> None:
+    """每分鐘的迴圈呼叫；一小時最多真的清一次。"""
+    global _greet_pruned_at
+    now = time.time() if now is None else float(now)
+    if now - _greet_pruned_at < SEASON_GREET_PRUNE_SECONDS:
+        return
+    _greet_pruned_at = now
+    prune_season_greetings(now)
 
 
 # --- 掛畫：伺服器自己的表情符號掛在牆上 ---
@@ -5489,6 +5582,70 @@ async def on_emote(sid, data=None):
         {"guild_id": guild_id, "user_id": uid, "balloon_id": balloon_id, "map_id": map_id},
         room=guild_id,
     )
+
+
+@sio.on("season_greet")
+async def on_season_greet(sid, data=None):
+    """拜年：user_id 是對象，要在同一個房間、同一張地圖、站在旁邊。只有活動有寫 greet 時才有。"""
+    sess = _get_socket_session(sid)
+    if not sess:
+        return
+    room = _socket_room(sess)
+    season = current_season()
+    if not room or not season or not season.get("greet"):
+        return
+    target = str((data or {}).get("user_id") or "")
+    uid = str(sess["user_id"])
+    if not target.isdigit() or target == uid:
+        return
+    now = time.time()
+    with _xp_lock:
+        per_user = _xp_cooldowns.setdefault(uid, {})
+        if now - per_user.get("greet_rate", 0.0) < SEASON_GREET_RATE_SECONDS:
+            return
+        per_user["greet_rate"] = now
+        too_soon = now - per_user.get(f"greet:{target}", 0.0) < SEASON_GREET_PAIR_SECONDS
+    with _presence_lock:
+        players = space_players.get(room) or {}
+        me, other = players.get(uid), players.get(target)
+        if not me or not other or me.get("map_id") != other.get("map_id"):
+            return
+        try:
+            distance = abs(int(me["x"]) - int(other["x"])) + abs(int(me["y"]) - int(other["y"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        map_id, my_name, other_name = me.get("map_id"), me.get("name"), other.get("name")
+    if distance > SEASON_GREET_REACH:
+        await sio.emit("season_greet_error", {"code": "far", "user_id": target, "name": other_name}, to=sid)
+        return
+    if too_soon:
+        await sio.emit("season_greet_error", {"code": "too_soon", "user_id": target, "name": other_name}, to=sid)
+        return
+    with _xp_lock:
+        _xp_cooldowns.setdefault(uid, {})[f"greet:{target}"] = now
+    try:
+        is_new, counts = await asyncio.to_thread(record_season_greeting, season["id"], uid, target, now)
+    except Exception as exc:
+        log(f"Explore greeting failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return
+    _mark_space_active(room, uid, now)
+    explore_metrics.record_season_greet(_metrics, season["id"], is_new)
+    await sio.emit(
+        "season_greet",
+        {"guild_id": room, "map_id": map_id, "from": uid, "to": target, "phrase": random.randrange(SEASON_GREET_PHRASES)},
+        room=room,
+    )
+    need = int(season["greet"])
+    for user_id, count in counts.items():
+        # 只告訴這兩個人：誰向誰拜年、自己和幾個人拜過年
+        progress = {
+            "season_id": season["id"], "from": uid, "to": target, "from_name": my_name, "to_name": other_name,
+            "count": count, "need": need, "new": is_new,
+        }
+        for user_sid in _user_sids(user_id):
+            await sio.emit("season_greeted", progress, to=user_sid)
+        if season.get("souvenir") and count >= need:
+            await _award_souvenir(user_id, season["souvenir"])
 
 
 # --- 狀態文字：頭上的一行小字（例如「📚 專心中」），不用開口也能讓別人知道自己在做什麼 ---
