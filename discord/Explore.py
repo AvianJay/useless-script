@@ -379,7 +379,9 @@ EXPLORE_SAVE_ALLOWED_SWITCH_IDS = (
     3, 4
 )
 EXPLORE_SAVE_ALLOWED_VARIABLE_IDS = (
-    # Add variable IDs here, for example: 1, 2, 3
+    # 第一章村莊任務的進度（遊戲端 SAVABLE_VARIABLE_IDS 列同樣的編號）：
+    # 13 鼠患、14 快遞、15 高麗菜、16 高麗菜線索。任務完成與否仍以伺服器的 explore_quests 為準。
+    13, 14, 15, 16,
 )
 
 
@@ -2614,10 +2616,12 @@ def is_space_mascot_hidden(guild_id) -> bool:
 
 
 # --- 紀念品 ---
-# 個人持有、不能交易的擺飾。劇情第一章還沒做完，所以先從大家已經在做的事取得：
+# 個人持有、不能交易的擺飾：
 # - 旅人路標：第一次以訪客身分（不是成員）進入別的伺服器的空間。
 # - 連帽熊玩偶：兩週內摸過 3 個不同空間的吉祥物（直接數 explore_mascot_pets，它本來就只留 14 天）。
 # - 慶祝櫻桃派：吉祥物升級的那一輪，人在那個空間裡而且算在「一起待著」。
+# - 金屬管：在管子世界打完第一章（完成 vill_boss）。這個功能上線前就打完的人，下次登入時補發。
+# - 季節活動的限定紀念品（見下方「季節活動」）。
 # 拿到就一直是你的。可以擺在自己能佈置的空間，每人每個空間一件，佔成員的個人額度。
 # 不發幣、不給 XP；資料庫只記誰有哪一件、什麼時候拿到，不記在哪裡拿到。
 
@@ -2625,6 +2629,9 @@ SOUVENIR_TRAVELER = "souvenir_signpost"
 SOUVENIR_MASCOT_FRIEND = "souvenir_hoodie_bear"
 SOUVENIR_PARTY = "souvenir_cherry_pie"
 SOUVENIR_MASCOT_SPACES = 3
+SOUVENIR_CHAPTER_1 = "souvenir_metal_pipe"
+# 完成這個任務（章節的最後一個）就拿到這件紀念品
+QUEST_SOUVENIRS = {"vill_boss": SOUVENIR_CHAPTER_1}
 
 
 def _souvenir_ids() -> set[str]:
@@ -2679,6 +2686,13 @@ def _user_sids(user_id) -> list[str]:
         return [sid for sid, sess in socket_sessions.items() if str(sess.get("user_id")) == str(user_id)]
 
 
+async def _notify_souvenirs(user_id, item_ids) -> None:
+    """告訴這個人的每個連線拿到了哪幾件（遊戲跳卡片）。"""
+    for sid in _user_sids(user_id):
+        for item_id in item_ids:
+            await sio.emit("souvenir_got", {"item_id": item_id}, to=sid)
+
+
 async def _award_souvenir(user_id, item_id: str) -> bool:
     """給紀念品；這次才拿到時通知這個人的每個連線，並記一筆匿名計數。失敗只記 log，不往外丟。"""
     try:
@@ -2689,9 +2703,28 @@ async def _award_souvenir(user_id, item_id: str) -> bool:
     if not granted:
         return False
     explore_metrics.record_souvenir(_metrics, item_id, "got")
-    for sid in _user_sids(user_id):
-        await sio.emit("souvenir_got", {"item_id": item_id}, to=sid)
+    await _notify_souvenirs(user_id, [item_id])
     return True
+
+
+def grant_quest_souvenirs(user_id, completed) -> list[str]:
+    """完成的章節還沒拿到的紀念品補給他；回傳這次才拿到的。失敗只記 log，不往外丟。
+
+    完成任務時呼叫，登入時也呼叫一次（補給這個功能上線前就打完的人）。沒完成任何章節的人不碰資料庫。
+    """
+    done = set(completed or ())
+    pending = [item_id for quest_id, item_id in QUEST_SOUVENIRS.items() if quest_id in done]
+    if not pending:
+        return []
+    try:
+        owned = set(get_user_souvenirs(user_id))
+        granted = [item_id for item_id in pending if item_id not in owned and grant_souvenir(user_id, item_id)]
+    except Exception as exc:
+        log(f"Explore quest souvenir grant failed: {exc}", level=logging.WARNING, module_name="Explore")
+        return []
+    for item_id in granted:
+        explore_metrics.record_souvenir(_metrics, item_id, "got")
+    return granted
 
 
 # --- 季節活動 ---
@@ -2960,6 +2993,17 @@ def _run_async(coro, timeout: float = 10.0):
         raise RuntimeError("Bot event loop is not running")
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     return future.result(timeout=timeout)
+
+
+def _fire_on_bot_loop(coro) -> bool:
+    """從 Flask 執行緒把協程丟到 bot 的事件迴圈，不等結果。排不進去就丟掉並回傳 False（只記 log）。"""
+    try:
+        asyncio.run_coroutine_threadsafe(coro, bot.loop)
+        return True
+    except Exception as exc:
+        coro.close()
+        log(f"Explore could not schedule {getattr(coro, '__name__', 'task')}: {exc}", level=logging.WARNING, module_name="Explore")
+        return False
 
 
 def _get_music_state(guild_id: int) -> dict | None:
@@ -3496,6 +3540,7 @@ def explore_auth_session():
     locale = auth_tokens[auth_token]['locale']
     with i18n.use_locale(locale):
         quests = build_quest_state_payload(user_id)
+    grant_quest_souvenirs(user_id, quests['completed'])
     payload = {
         'auth_token': auth_token,
         'expires_in': AUTH_TOKEN_TTL_SECONDS,
@@ -3911,6 +3956,7 @@ def _normalize_skin_id_for_lookup(skin_id) -> str | None:
 def explore_get_quests():
     user_id = int(g.explore_user['user_id'])
     payload = build_quest_state_payload(user_id)
+    grant_quest_souvenirs(user_id, payload['completed'])
     payload['xp'] = get_user_xp(user_id)
     payload['level'] = get_user_level(user_id)
     return jsonify(payload)
@@ -3928,6 +3974,12 @@ def explore_complete_quest():
     ok, result = complete_user_quest(user_id, quest_id)
     if not ok:
         return jsonify({'error': result}), 400
+
+    # 章節的最後一個任務：給紀念品，遊戲開著的話跳卡片
+    souvenirs = grant_quest_souvenirs(user_id, result.get('completed_quests') or ())
+    result['souvenirs'] = souvenirs
+    if souvenirs and _user_sids(user_id):
+        _fire_on_bot_loop(_notify_souvenirs(user_id, souvenirs))
 
     # 廣播升級事件到玩家目前所在房間
     if isinstance(result, dict) and result.get('leveled_up'):

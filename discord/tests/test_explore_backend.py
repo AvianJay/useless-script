@@ -750,6 +750,9 @@ class FurnitureCatalogFileTests(unittest.TestCase):
         for season in Explore._load_seasons():
             if season["souvenir"]:
                 self.assertIn(season["souvenir"], souvenirs)
+        # 打完章節給的紀念品也在目錄裡
+        for item_id in Explore.QUEST_SOUVENIRS.values():
+            self.assertIn(item_id, souvenirs)
         for item_id in souvenirs:
             self.assertEqual(
                 {key: catalog[item_id][key] for key in ("unlock", "wall", "seat", "board", "fw", "fh")},
@@ -3339,6 +3342,16 @@ def json_dump(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def json_load(text: str):
+    import json
+    return json.loads(text)
+
+
+def re_findall(pattern: str, text: str) -> list[str]:
+    import re
+    return re.findall(pattern, text)
+
+
 async def asgi_post(app, path, chunks, content_length=None):
     """One POST through an ASGI app; the body arrives in `chunks`. Returns (status, body, chunks the app read)."""
     sent = []
@@ -4045,6 +4058,164 @@ class SeasonTests(ExploreBackendTestCase):
             self.assertIn("{date}", season["hint"])
             if season["souvenir"]:
                 self.assertTrue(catalog[season["souvenir"]]["souvenir"])
+
+
+class ChapterOneTests(ExploreBackendTestCase):
+    """第一章：打完迷因大魔王拿到金屬管（之前就打完的人登入時補發）；村莊任務的進度變數會存到伺服器。"""
+
+    PIPE = "souvenir_metal_pipe"
+    SMALL_QUESTS = ("vill_rat", "vill_delivery", "vill_cabbage")
+    CATALOG = {
+        "chair": {"id": "chair", "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0},
+        PIPE: {"id": PIPE, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        token = Explore._issue_explore_auth_token(42, "tester", set())
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.scheduled = []
+        self.real_fire = Explore._fire_on_bot_loop
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            # Flask 執行緒把通知丟到 bot 的事件迴圈；測試先收起來，再在這裡跑
+            ("_fire_on_bot_loop", lambda coro: self.scheduled.append(coro) or True),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def got(self):
+        return [(call.kwargs.get("to"), call.args[1]["item_id"]) for call in self.emitted("souvenir_got")]
+
+    async def run_scheduled(self):
+        while self.scheduled:
+            await self.scheduled.pop(0)
+
+    def finish_small_quests(self, user_id=42):
+        for quest_id in self.SMALL_QUESTS:
+            self.assertTrue(Explore.complete_user_quest(user_id, quest_id)[0])
+
+    async def test_beating_the_boss_gives_the_metal_pipe_once(self):
+        self.add_session("sid-a", "42")
+        self.add_session("sid-b", "42", token="tok-b")
+        self.add_session("sid-other", "7", token="tok-7")
+        self.finish_small_quests()
+
+        response = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_boss"}, headers=self.headers)
+        await self.run_scheduled()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["souvenirs"], [self.PIPE])
+        self.assertTrue(Explore.has_souvenir(42, self.PIPE))
+        self.assertEqual(self.got(), [("sid-a", self.PIPE), ("sid-b", self.PIPE)])  # 只通知本人的每個連線
+        self.assertEqual(self.metric_rows().get(("souvenir", self.PIPE, "got")), 1)
+
+        again = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_boss"}, headers=self.headers)
+        await self.run_scheduled()
+        self.assertEqual(again.status_code, 400)
+        self.assertEqual(len(self.got()), 2)
+        self.assertEqual(self.metric_rows().get(("souvenir", self.PIPE, "got")), 1)
+
+    async def test_other_quests_give_no_souvenir(self):
+        self.add_session("sid-a", "42")
+        response = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_rat"}, headers=self.headers)
+        await self.run_scheduled()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["souvenirs"], [])
+        self.assertEqual(Explore.get_user_souvenirs(42), [])
+        self.assertEqual(self.got(), [])
+
+    async def test_failed_boss_claim_gives_no_souvenir(self):
+        # 前置任務沒做完：任務不算完成，也不給紀念品
+        response = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_boss"}, headers=self.headers)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Explore.get_user_souvenirs(42), [])
+
+    async def test_no_open_game_still_gets_the_souvenir(self):
+        self.finish_small_quests()
+        response = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_boss"}, headers=self.headers)
+
+        self.assertEqual(response.get_json()["souvenirs"], [self.PIPE])
+        self.assertTrue(Explore.has_souvenir(42, self.PIPE))
+        self.assertEqual(self.scheduled, [])  # 沒有連線就不排通知
+
+    async def test_earlier_finishers_get_it_when_they_check_quests(self):
+        Explore.set_user_data(0, 42, Explore.EXPLORE_QUESTS_KEY, sorted((*self.SMALL_QUESTS, "vill_boss")))
+        Explore.set_user_data(0, 7, Explore.EXPLORE_QUESTS_KEY, ["vill_rat"])
+        other = {"Authorization": f"Bearer {Explore._issue_explore_auth_token(7, 'other', set())}"}
+
+        for _ in range(2):
+            self.assertEqual(self.client.get("/api/explore/quests", headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.get("/api/explore/quests", headers=other).status_code, 200)
+
+        self.assertEqual(Explore.get_user_souvenirs(42), [self.PIPE])
+        self.assertEqual(Explore.get_user_souvenirs(7), [])
+        self.assertEqual(self.metric_rows().get(("souvenir", self.PIPE, "got")), 1)
+
+    async def test_earlier_finishers_get_it_on_login(self):
+        Explore.set_user_data(0, 42, Explore.EXPLORE_QUESTS_KEY, sorted((*self.SMALL_QUESTS, "vill_boss")))
+        with patch.object(Explore, "_verify_discord_user_token", return_value={"id": "42", "username": "tester"}), \
+                patch.object(Explore, "_fetch_discord_user_guild_ids", return_value=set()):
+            response = self.client.post("/api/explore/auth/session", json={"discord_token": "discord-abc"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(Explore.has_souvenir(42, self.PIPE))
+
+    async def test_a_broken_grant_does_not_fail_the_quest(self):
+        self.finish_small_quests()
+        with patch.object(Explore, "grant_souvenir", side_effect=sqlite3.OperationalError("locked")):
+            response = self.client.post("/api/explore/quests/complete", json={"quest_id": "vill_boss"}, headers=self.headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["souvenirs"], [])
+        self.assertIn("vill_boss", Explore.get_user_completed_quests(42))
+        # 下次查任務時補發
+        self.client.get("/api/explore/quests", headers=self.headers)
+        self.assertTrue(Explore.has_souvenir(42, self.PIPE))
+
+    def test_a_notice_that_cannot_be_scheduled_is_closed(self):
+        coro = Explore._notify_souvenirs(42, [self.PIPE])
+        with patch.object(Explore, "bot", SimpleNamespace(loop=None)):
+            self.assertFalse(self.real_fire(coro))
+        self.assertIsNone(coro.cr_frame)  # 關掉了，不會留下「從沒 await」的警告
+
+    def test_quest_progress_variables_are_saved(self):
+        Explore.set_explore_save_data(42, {
+            "switches": {"4": True},
+            "variables": {"11": 30, "12": 50, "13": 2, "14": 1, "15": 1, "16": 5, "17": 2},
+        })
+        has_save, saved = Explore.get_explore_save_data(42)
+        self.assertTrue(has_save)
+        # 11、12 是這一次的獎勵、17 是算線索的暫存，不存
+        self.assertEqual(saved["variables"], {"13": 2, "14": 1, "15": 1, "16": 5})
+
+    def test_village_events_only_save_the_listed_variables(self):
+        """Map011 用到的任務變數（換頁條件、設定變數、腳本）都要在伺服器白名單裡，不然重新整理就忘了進度。"""
+        map_path = Path(Explore.EXPLORE_FURNITURE_PATH).with_name("Map011.json")
+        if not map_path.is_file():
+            self.skipTest("game submodule not checked out")
+        village = json_load(map_path.read_text(encoding="utf-8"))
+        used, completes = set(), set()
+        for event in filter(None, village["events"]):
+            for page in event["pages"]:
+                if page["conditions"]["variableValid"]:
+                    used.add(page["conditions"]["variableId"])
+                for command in page["list"]:
+                    params = command["parameters"]
+                    if command["code"] == 122:
+                        used.update(range(params[0], params[1] + 1))
+                    elif command["code"] == 111 and params[0] == 1:
+                        used.add(params[1])
+                    elif command["code"] in (111, 355) and params and isinstance(params[-1], str):
+                        used.update(int(n) for n in re_findall(r"\$gameVariables\.(?:value|setValue)\((\d+)", params[-1]))
+                    elif command["code"] == 357 and params[1] == "CompleteQuest":
+                        completes.add(params[3]["questId"])
+        scratch = {11, 12, 17}  # 獎勵顯示、線索數量
+        self.assertEqual(used - scratch, set(Explore.EXPLORE_SAVE_ALLOWED_VARIABLE_IDS))
+        self.assertEqual(completes, set(Explore.QUEST_CATALOG))
 
 
 class DirectoryTests(ExploreBackendTestCase):
