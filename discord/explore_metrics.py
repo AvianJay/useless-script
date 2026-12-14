@@ -335,6 +335,15 @@ def record_home(buffer: MetricsBuffer, action: str) -> None:
         buffer.incr("home", action, "all")
 
 
+_SEASON_ID_RE = re.compile(r"[a-z0-9_]{1,40}")
+
+
+def record_season_greet(buffer: MetricsBuffer, season_id: str, first: bool) -> None:
+    """季節活動的拜年：每個活動拜了幾次年，其中幾次是兩個人第一次互相拜年。不記是誰、在哪裡。"""
+    if _SEASON_ID_RE.fullmatch(str(season_id)):
+        buffer.incr("season_greet", str(season_id), "first" if first else "again")
+
+
 SOUVENIR_ACTIONS = ("got", "placed")
 _SOUVENIR_ID_RE = re.compile(r"souvenir_[a-z0-9_]{1,40}")
 
