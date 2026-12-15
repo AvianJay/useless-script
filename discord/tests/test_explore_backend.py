@@ -4628,13 +4628,19 @@ class ChapterOneTests(ExploreBackendTestCase):
         self.assertEqual(saved["variables"], {"13": 2, "14": 1, "15": 1, "16": 5})
 
     def test_village_events_only_save_the_listed_variables(self):
-        """Map011 用到的任務變數（換頁條件、設定變數、腳本）都要在伺服器白名單裡，不然重新整理就忘了進度。"""
-        map_path = Path(Explore.EXPLORE_FURNITURE_PATH).with_name("Map011.json")
-        if not map_path.is_file():
+        """劇情地圖用到的任務變數（換頁條件、設定變數、腳本）都要在伺服器白名單裡，不然重新整理就忘了進度。"""
+        data_dir = Path(Explore.EXPLORE_FURNITURE_PATH).parent
+        if not (data_dir / "Map011.json").is_file():
             self.skipTest("game submodule not checked out")
-        village = json_load(map_path.read_text(encoding="utf-8"))
+        # 村莊、旅館（第一章），大草原、工作室、後室（第二章）
+        story_events = [
+            event
+            for map_id in (10, 11, 12, 15, 16)
+            for event in json_load((data_dir / f"Map{map_id:03d}.json").read_text(encoding="utf-8"))["events"]
+            if event
+        ]
         used, completes = set(), set()
-        for event in filter(None, village["events"]):
+        for event in story_events:
             for page in event["pages"]:
                 if page["conditions"]["variableValid"]:
                     used.add(page["conditions"]["variableId"])
@@ -4648,9 +4654,123 @@ class ChapterOneTests(ExploreBackendTestCase):
                         used.update(int(n) for n in re_findall(r"\$gameVariables\.(?:value|setValue)\((\d+)", params[-1]))
                     elif command["code"] == 357 and params[1] == "CompleteQuest":
                         completes.add(params[3]["questId"])
-        scratch = {11, 12, 17}  # 獎勵顯示、線索數量
+        # 台詞卡、功德這些由 ExploreRemix.js 直接寫的變數也要存
+        remix_js = (data_dir.parent / "js" / "plugins" / "ExploreRemix.js").read_text(encoding="utf-8")
+        used.update(int(n) for n in re_findall(r"const V_\w+ = (\d+);", remix_js))
+        scratch = {11, 12, 17, 26}  # 獎勵顯示、線索數量、第二章算數量用的暫存
         self.assertEqual(used - scratch, set(Explore.EXPLORE_SAVE_ALLOWED_VARIABLE_IDS))
         self.assertEqual(completes, set(Explore.QUEST_CATALOG))
+
+
+class ChapterTwoTests(ExploreBackendTestCase):
+    """第二章「原曲不使用」：打完第一章才能拿素材，五個素材湊齊才能首映；首映拿到職人的筆電。大草原的墓碑可以按 F。"""
+
+    LAPTOP = "souvenir_remix_laptop"
+    SAMPLES = ("ch2_band", "ch2_temple", "ch2_number", "ch2_laugh", "ch2_cats")
+    CATALOG = {
+        LAPTOP: {"id": LAPTOP, "fw": 1, "fh": 1, "seat": False, "board": False, "unlock": 0, "souvenir": True},
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.client = Explore.app.test_client()
+        self.headers = self.auth(42)
+        self.scheduled = []
+        for name, value in (
+            ("_furniture_catalog", dict(self.CATALOG)),
+            ("_fire_on_bot_loop", lambda coro: self.scheduled.append(coro) or True),
+        ):
+            patcher = patch.object(Explore, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def auth(user_id):
+        return {"Authorization": f"Bearer {Explore._issue_explore_auth_token(user_id, f'user{user_id}', set())}"}
+
+    def complete(self, quest_id, user_id=42):
+        return Explore.complete_user_quest(user_id, quest_id)
+
+    def finish_chapter_one(self, user_id=42):
+        Explore.set_user_data(0, user_id, Explore.EXPLORE_QUESTS_KEY,
+                              ["vill_boss", "vill_cabbage", "vill_delivery", "vill_rat"])
+
+    def test_samples_need_chapter_one(self):
+        for quest_id in self.SAMPLES:
+            self.assertFalse(self.complete(quest_id)[0], quest_id)
+        self.finish_chapter_one()
+        for quest_id in self.SAMPLES:
+            ok, result = self.complete(quest_id)
+            self.assertTrue(ok, quest_id)
+            self.assertEqual((result["coins"] if Explore._economy_available else 40, result["xp_gained"]), (40, 60))
+
+    def test_the_premiere_needs_every_sample(self):
+        self.finish_chapter_one()
+        for quest_id in self.SAMPLES[:-1]:
+            self.assertTrue(self.complete(quest_id)[0])
+        payload = self.client.get("/api/explore/quests", headers=self.headers).get_json()
+        self.assertFalse(payload["ch2_finale_ready"])
+        self.assertFalse(self.complete("ch2_finale")[0])
+
+        self.assertTrue(self.complete(self.SAMPLES[-1])[0])
+        payload = self.client.get("/api/explore/quests", headers=self.headers).get_json()
+        self.assertTrue(payload["ch2_finale_ready"])
+        self.assertTrue(payload["vill_boss_ready"])
+
+    async def test_the_premiere_gives_the_laptop_once(self):
+        self.add_session("sid-a", "42")
+        self.finish_chapter_one()
+        for quest_id in self.SAMPLES:
+            self.complete(quest_id)
+
+        response = self.client.post("/api/explore/quests/complete", json={"quest_id": "ch2_finale"}, headers=self.headers)
+        while self.scheduled:
+            await self.scheduled.pop(0)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["souvenirs"], [self.LAPTOP])
+        self.assertEqual([call.args[1]["item_id"] for call in self.emitted("souvenir_got")], [self.LAPTOP])
+        self.assertEqual(self.metric_rows().get(("souvenir", self.LAPTOP, "got")), 1)
+
+        again = self.client.post("/api/explore/quests/complete", json={"quest_id": "ch2_finale"}, headers=self.headers)
+        self.assertEqual(again.status_code, 400)
+        self.assertEqual(Explore.get_user_souvenirs(42), [self.LAPTOP])
+
+    def test_samples_alone_give_no_souvenir(self):
+        self.finish_chapter_one()
+        for quest_id in self.SAMPLES:
+            self.complete(quest_id)
+        self.client.get("/api/explore/quests", headers=self.headers)
+        self.assertEqual(Explore.get_user_souvenirs(42), [])
+
+    def test_story_progress_variables_are_saved(self):
+        variables = {str(v): v for v in range(11, 29)}
+        # 台詞卡已擴充到 31 張（位元 0..30），確認高位元也能正常存取
+        variables["20"] = (1 << 31) - 1
+        Explore.set_explore_save_data(42, {"variables": variables})
+        _, saved = Explore.get_explore_save_data(42)
+        # 26 是暫存、28 沒有用到；其他第二章的進度都會存
+        self.assertEqual(sorted(int(v) for v in saved["variables"]),
+                         [13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 27])
+        self.assertEqual(saved["variables"]["20"], (1 << 31) - 1)
+
+    def test_respects_count_each_person_once(self):
+        self.assertEqual(self.client.get("/api/explore/respects", headers=self.headers).get_json(), {"count": 0})
+
+        first = self.client.post("/api/explore/respects", headers=self.headers).get_json()
+        again = self.client.post("/api/explore/respects", headers=self.headers).get_json()
+        other = self.client.post("/api/explore/respects", headers=self.auth(7)).get_json()
+
+        self.assertEqual(first, {"first": True, "count": 1})
+        self.assertEqual(again, {"first": False, "count": 1})
+        self.assertEqual(other, {"first": True, "count": 2})
+        self.assertEqual(self.client.get("/api/explore/respects", headers=self.headers).get_json(), {"count": 2})
+        rows = self.metric_rows()
+        self.assertEqual((rows.get(("respects", "first", "all")), rows.get(("respects", "again", "all"))), (2, 1))
+
+    def test_respects_need_login(self):
+        self.assertEqual(self.client.post("/api/explore/respects").status_code, 401)
+        self.assertEqual(self.client.get("/api/explore/respects").status_code, 401)
+        self.assertEqual(Explore.count_respects(), 0)
 
 
 class DirectoryTests(ExploreBackendTestCase):

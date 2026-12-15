@@ -59,6 +59,30 @@
         "weekly_recap_set": "Weekly recap is on: every Sunday at 8 PM (UTC+8) I'll post the week's recap in {channel}. The next one is {time}. Quiet weeks are skipped."
     },
     "quest": {
+        "ch2_band": {
+            "desc": "The band at the inn broke up for the eleventh time this month. Bring everyone back and borrow tonight's show.",
+            "name": "Lost in Transit!!!!!"
+        },
+        "ch2_cats": {
+            "desc": "Find the three hachimi running around the village whose voices were borrowed.",
+            "name": "The Hachimi Choir"
+        },
+        "ch2_finale": {
+            "desc": "Every sample is on loan. Hold the premiere on the meadow — and you get to cut the last part.",
+            "name": "Pipe Village All-Stars"
+        },
+        "ch2_laugh": {
+            "desc": "The meadow's grass grows from laughter. Make the bald patches grow back.",
+            "name": "Touch Grass"
+        },
+        "ch2_number": {
+            "desc": "Meet the 24-year-old student and the Number Prover: use 1, 1, 4, 5, 1, 4 in order to make the target number.",
+            "name": "24-Year-Old Student's Proof"
+        },
+        "ch2_temple": {
+            "desc": "The wooden fish at the meadow temple only meows. Tap it 108 times, calmly, to bring its sound back.",
+            "name": "Merit, Fully Charged"
+        },
         "vill_boss": {
             "desc": "After the village's three little disasters are solved, the meme demon lord wakes up. Send it back to sleep.",
             "name": "The Meme Demon Lord"

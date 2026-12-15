@@ -678,6 +678,14 @@ def _test_pet_elsewhere(guild_id):
     return jsonify(Explore.pet_space_mascot(guild_id, SMOKE_USER_ID, "smoke", False))
 
 
+@app.route("/__test/quests-done/<quest_ids>", methods=["POST"])
+def _test_quests_done(quest_ids):
+    """The smoke user already finished these quests (e.g. chapter 1 before testing chapter 2)."""
+    done = Explore.get_user_completed_quests(SMOKE_USER_ID) | set(quest_ids.split(","))
+    Explore.set_user_data(0, SMOKE_USER_ID, Explore.EXPLORE_QUESTS_KEY, sorted(done))
+    return jsonify(sorted(Explore.get_user_completed_quests(SMOKE_USER_ID)))
+
+
 @app.route("/__test/season-time/<int:timestamp>", methods=["POST"])
 def _test_season_time(timestamp):
     """Pretend the server's clock is at `timestamp` when it decides the season (0: back to the no-event day)."""

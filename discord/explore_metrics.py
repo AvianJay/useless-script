@@ -363,6 +363,11 @@ def record_souvenir(buffer: MetricsBuffer, item_id: str, action: str) -> None:
         buffer.incr("souvenir", str(item_id), action)
 
 
+def record_respects(buffer: MetricsBuffer, first: bool) -> None:
+    """大草原墓碑的「按 F 致敬」：按了幾次，其中幾次是第一次按。不記是誰。"""
+    buffer.incr("respects", "first" if first else "again", "all")
+
+
 VISITOR_SNAPSHOT = "space_visitors_7d"
 
 
