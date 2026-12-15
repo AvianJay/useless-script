@@ -4743,13 +4743,15 @@ class ChapterTwoTests(ExploreBackendTestCase):
         self.assertEqual(Explore.get_user_souvenirs(42), [])
 
     def test_story_progress_variables_are_saved(self):
-        Explore.set_explore_save_data(42, {
-            "variables": {str(v): v for v in range(11, 29)},
-        })
+        variables = {str(v): v for v in range(11, 29)}
+        # 台詞卡已擴充到 31 張（位元 0..30），確認高位元也能正常存取
+        variables["20"] = (1 << 31) - 1
+        Explore.set_explore_save_data(42, {"variables": variables})
         _, saved = Explore.get_explore_save_data(42)
         # 26 是暫存、28 沒有用到；其他第二章的進度都會存
         self.assertEqual(sorted(int(v) for v in saved["variables"]),
                          [13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 27])
+        self.assertEqual(saved["variables"]["20"], (1 << 31) - 1)
 
     def test_respects_count_each_person_once(self):
         self.assertEqual(self.client.get("/api/explore/respects", headers=self.headers).get_json(), {"count": 0})

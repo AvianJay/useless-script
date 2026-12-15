@@ -180,7 +180,7 @@ export default async (page) => {
     await drive(page, "the meadow intro");
     check(await page.evaluate(variable(V.main)) === 2, "arriving on the meadow moves the story on");
     out.meadowUnreachable = [];
-    for (const name of ["C2:tent_door", "C2:farmer", "C2:monk", "C2:woodfish", "C2:scholar", "C2:sisyphus", "C2:tomb", "C2:shanhai", "C2:mushroom", "C2:truck", "C2:flag", "C2:cat1", "C2:cat2", "C2:softwall"]) {
+    for (const name of ["C2:tent_door", "C2:farmer", "C2:monk", "C2:woodfish", "C2:scholar", "C2:senpai", "C2:tea", "C2:sisyphus", "C2:tomb", "C2:shanhai", "C2:mushroom", "C2:truck", "C2:flag", "C2:cat1", "C2:cat2", "C2:softwall"]) {
       try { await spotFor(page, name); } catch { out.meadowUnreachable.push(name); }
     }
     check(out.meadowUnreachable.length === 0, "every meadow spot is reachable: " + out.meadowUnreachable.join(", "));
@@ -243,12 +243,20 @@ export default async (page) => {
     await talk(page, "C2:monk");
     check(await page.evaluate(sw(SW.temple)), "the abbot lends the wooden fish");
 
-    // 5) The number prover: a wrong answer stops; three right answers in a row.
+    // 5) The number prover and the 24-year-old senpai: a wrong answer stops; three right answers in a row; black tea & roar.
+    await talk(page, "C2:senpai", [0, 3]);
+    check(await page.evaluate(`ExploreRemix.hasCard("student24")`), "meeting the 24-year-old student gives his card");
+    await talk(page, "C2:tea", [0]);
+    await talk(page, "C2:tea", [1]);
+    check(await page.evaluate(`ExploreRemix.hasCard("black_tea") && ExploreRemix.hasCard("stinky")`), "drinking and sniffing the black tea give cards");
     out.number = [];
     await talk(page, "C2:scholar", [0, 0], out.number);
     check(await page.evaluate(variable(V.number)) === 0 && !(await page.evaluate(sw(SW.number))), "a wrong answer does not count");
     await talk(page, "C2:scholar", [1, 1, 2, 0], out.number);
     check(await page.evaluate(sw(SW.number)), "three proofs finish the number sample");
+    await talk(page, "C2:senpai", [1, 3]);
+    check(await page.evaluate(`ExploreRemix.hasCard("yarimasune") && ExploreRemix.hasCard("ahhh")`), "the senpai lends his roar after the proofs");
+    await talk(page, "C2:shanhai", [4, 5]);
 
     // 6) The boulder pusher gives a pebble; two of the three cats live on the meadow.
     await talk(page, "C2:sisyphus", [0]);
@@ -284,6 +292,7 @@ export default async (page) => {
     out.backrooms = [];
     await talk(page, "C2:old_npc", [1], out.backrooms);
     await talk(page, "C2:lorem");
+    await talk(page, "C2:draft_note");
     await talk(page, "C2:exit_door", [0]);
     await page.waitFor(`$gameMap.mapId() === ${MAP.meadow}`, 15000, "the EXIT goes back to the meadow");
     check(await page.evaluate(`ExploreRemix.hasCard("noclip") && ExploreRemix.hasCard("lorem")`), "the backrooms give their cards");
@@ -293,6 +302,7 @@ export default async (page) => {
     await talk(page, "C2:cat3");
     check(await page.evaluate(sw(SW.cats)), "three cats finish the cat sample");
     await step(page, [23, 23], "ArrowUp", MAP.inn);
+    await talk(page, "C2:inn_tea");
     await talk(page, "C2:bassist", [0, 0]);
     check(await page.evaluate(variable(V.band)) === 1, "the bassist asks you to bring the band back");
     await step(page, [5, 11], "ArrowDown", MAP.village);
@@ -366,7 +376,7 @@ export default async (page) => {
     await page.evaluate("document.getElementById('ec-remix-cards').click(); 0");
     await page.waitFor("document.getElementById('explore-remix-album') !== null", 5000, "the album opens");
     out.lit = await page.evaluate("document.querySelectorAll('#explore-remix-album button[data-card]:not([disabled])').length");
-    check(out.lit === out.cards && out.cards >= 15, "the album lights every card you own");
+    check(out.lit === out.cards && out.cards >= 20, "the album lights every card you own");
     await shot("chapter2-album.png");
     await clickElement(page, '#explore-remix-album button[data-card="grass"]');
     await page.waitFor("document.getElementById('explore-remix-album') === null", 5000, "the album closes after a pick");
