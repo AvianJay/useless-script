@@ -264,6 +264,11 @@
           "file": "oxwu"
         },
         {
+          "id": "SocialNotify",
+          "label": "Social notifications",
+          "file": "social-notify"
+        },
+        {
           "id": "dgpa",
           "label": "Work & School Closures",
           "file": "dgpa"

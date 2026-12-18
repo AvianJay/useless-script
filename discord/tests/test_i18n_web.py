@@ -281,10 +281,10 @@ class DocumentationLocaleTests(unittest.TestCase):
         manifest = json.loads(
             (docs_dir / "ja" / "manifest.json").read_text(encoding="utf-8"))
         expected = sum(len(group.get("items", [])) for group in manifest["groups"])
-        self.assertEqual(expected, 46)
+        self.assertEqual(expected, 47)
         groups, sections = doc_markdown.load_docs_site(docs_dir, locale="ja")
         self.assertTrue(groups)
-        self.assertEqual(len(sections), 46)
+        self.assertEqual(len(sections), 47)
         self.assertTrue(all(section["translated"] for section in sections))
 
     def test_locale_manifests_list_the_same_sections(self):

@@ -1,4 +1,23 @@
 {
+    "social": {
+        "root": {
+            "name": "social",
+            "desc": "Social notifications"
+        },
+        "add": {
+            "name": "add",
+            "desc": "Preview a subscription",
+            "param": {
+                "url": "Creator URL, YouTube channel ID or @handle",
+                "channel": "Notification channel",
+                "platform": "Required for @handles"
+            }
+        },
+        "list": {
+            "name": "list",
+            "desc": "Manage subscriptions"
+        }
+    },
     "activityrole": {
         "activity_role": {
             "root": {
