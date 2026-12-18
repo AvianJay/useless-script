@@ -264,6 +264,11 @@
           "file": "oxwu"
         },
         {
+          "id": "SocialNotify",
+          "label": "社群通知",
+          "file": "social-notify"
+        },
+        {
           "id": "dgpa",
           "label": "停班停課",
           "file": "dgpa"

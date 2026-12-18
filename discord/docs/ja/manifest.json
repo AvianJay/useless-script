@@ -264,6 +264,11 @@
           "file": "oxwu"
         },
         {
+          "id": "SocialNotify",
+          "label": "SNS 通知",
+          "file": "social-notify"
+        },
+        {
           "id": "dgpa",
           "label": "休業・休校情報",
           "file": "dgpa"
