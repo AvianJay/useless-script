@@ -8,7 +8,7 @@ import discord
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
-from ai import AIFollowupButton, AIFollowupSelect, AIResponseBuilder
+from ai import AIFollowupButton, AIFollowupSelect, AIResponseBuilder, ConversationManager
 
 
 class AIResponseMediaTests(unittest.TestCase):
@@ -198,6 +198,26 @@ class AIResponseMediaTests(unittest.TestCase):
         select = next(item for item in select_view.walk_children() if isinstance(item, AIFollowupSelect))
         self.assertEqual(select.custom_id, "ai:fs:7:a")
         self.assertEqual([option.value for option in select.item.options], ["0", "1"])
+
+    def test_echoed_legacy_quiz_choices_render_and_replay_as_real_buttons(self):
+        labels = ["是", "否", "應該是", "應該不是"]
+        text = "**Q3：這個人現在還活著嗎？**\n\n" + "\n".join(f"[follow-up: {s}]" for s in labels)
+        history = ConversationManager.format_for_api([
+            {"role": "assistant", "content": text}, {"role": "user", "content": "是"},
+        ])
+        stored = AIResponseBuilder.strip_media_tags_for_history(text)
+        self.assertEqual(history[0]["content"], stored)
+        self.assertNotIn("[follow-up:", stored)
+
+        for reply in (text, stored):
+            view = AIResponseBuilder.create_response_view(
+                reply, user=None, show_cost=False, show_model=False, requester_id=42,
+            )
+            buttons = [i for i in view.walk_children() if isinstance(i, AIFollowupButton)]
+            self.assertEqual([b.item.label for b in buttons], labels)
+            self.assertEqual([b.custom_id for b in buttons], [f"ai:fu:42:a:{n}" for n in range(4)])
+            visible = [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+            self.assertEqual(visible, ["**Q3：這個人現在還活著嗎？**"])
 
     def test_file_name_adds_a_file_component(self):
         view = AIResponseBuilder.create_response_view(

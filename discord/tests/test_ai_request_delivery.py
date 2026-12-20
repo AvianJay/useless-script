@@ -399,17 +399,32 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         question_message.edit.assert_not_awaited()
         question_message.delete.assert_awaited_once_with()
 
-    async def test_slash_prompts_reply_to_tool_notice_and_are_deleted_after_answer(self):
-        approval_message = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
-        question_message = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
-        progress = SimpleNamespace(id=1001, reply=AsyncMock(side_effect=self._prompt_sender([approval_message, question_message])))
+    def _slash_prompt_interaction(self, progress, *, guild=None, send_messages=True):
         interaction = SimpleNamespace(
-            user=self.user, guild=None, channel=self.channel, created_at=self.source.created_at,
+            user=self.user, guild=guild, channel=self.channel, created_at=self.source.created_at,
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
             original_response=AsyncMock(return_value=progress),
             edit_original_response=AsyncMock(return_value=progress),
+            app_permissions=discord.Permissions(send_messages=send_messages),
+            is_guild_integration=lambda: False,
         )
+        return interaction
+
+    @staticmethod
+    def _prompt_guild():
+        return SimpleNamespace(
+            id=300, name="Guild", owner=None, owner_id=42, member_count=2,
+            premium_tier=0, premium_subscription_count=0, description=None,
+        )
+
+    async def test_guild_slash_prompts_reply_to_tool_notice(self):
+        approval_message = SimpleNamespace(delete=AsyncMock())
+        question_message = SimpleNamespace(delete=AsyncMock())
+        progress = SimpleNamespace(
+            id=1001, reply=AsyncMock(side_effect=self._prompt_sender([approval_message, question_message])),
+        )
+        interaction = self._slash_prompt_interaction(progress, guild=self._prompt_guild())
         self.cog._build_tool_usage_notice = AsyncMock(side_effect=["Waiting", "Resuming"])
         self.generate.side_effect = self._generate_with_prompts
 
@@ -421,39 +436,79 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(browser_call.kwargs["mention_author"])
         self.assertFalse(question_call.kwargs["mention_author"])
         interaction.followup.send.assert_not_awaited()
-        for call in interaction.edit_original_response.await_args_list:
-            self.assertIsNot(call.kwargs.get("view"), browser_call.kwargs["view"])
-            self.assertIsNot(call.kwargs.get("view"), question_call.kwargs["view"])
-        status_updates = [call.kwargs.get("content") for call in interaction.edit_original_response.await_args_list]
-        self.assertEqual(status_updates[:2], ["Waiting", "Resuming"])
-        approval_message.edit.assert_not_awaited()
-        question_message.edit.assert_not_awaited()
         approval_message.delete.assert_awaited_once_with()
         question_message.delete.assert_awaited_once_with()
+        self.refund.assert_not_called()
 
-    async def test_slash_prompt_still_works_without_channel_send_permission(self):
-        interaction = SimpleNamespace(
-            user=self.user, guild=None, channel=self.channel, created_at=self.source.created_at,
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
-            followup=SimpleNamespace(send=AsyncMock()),
-            original_response=AsyncMock(),
-            edit_original_response=AsyncMock(return_value=SimpleNamespace(id=1001)),
-            app_permissions=discord.Permissions.none(),
+    async def test_private_slash_prompts_use_webhook_and_keep_original_response(self):
+        for channel_type in (discord.ChannelType.private, discord.ChannelType.group):
+            with self.subTest(channel_type=channel_type):
+                self.channel.type = channel_type
+                approval_message = SimpleNamespace(delete=AsyncMock())
+                question_message = SimpleNamespace(delete=AsyncMock())
+                progress = SimpleNamespace(
+                    id=1001, delete=AsyncMock(), reply=AsyncMock(side_effect=discord.Forbidden(
+                        SimpleNamespace(status=403, reason="Forbidden"),
+                        {"code": 50001, "message": "Missing Access"},
+                    )),
+                )
+                interaction = self._slash_prompt_interaction(progress)
+                interaction.followup.send.side_effect = self._prompt_sender([approval_message, question_message])
+                self.cog._build_tool_usage_notice = AsyncMock(side_effect=["Waiting", "Resuming"])
+                self.generate.side_effect = self._generate_with_prompts
+
+                await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+
+                self.channel.send.assert_not_awaited()
+                interaction.original_response.assert_not_awaited()
+                progress.reply.assert_not_awaited()
+                self.assertEqual(interaction.followup.send.await_count, 2)
+                browser_call, question_call = interaction.followup.send.await_args_list
+                self._assert_prompt_delivery(browser_call, question_call)
+                for call in (browser_call, question_call):
+                    self.assertTrue(call.kwargs["wait"])
+                    self.assertNotIn("reference", call.kwargs)
+                edits = interaction.edit_original_response.await_args_list
+                self.assertEqual([call.kwargs.get("content") for call in edits], ["Waiting", "Resuming", None])
+                self.assertTrue(all(
+                    not isinstance(call.kwargs.get("view"), (AIAskUserView, BrowserApprovalView)) for call in edits
+                ))
+                progress.delete.assert_not_awaited()
+                approval_message.delete.assert_awaited_once_with()
+                question_message.delete.assert_awaited_once_with()
+                self.refund.assert_not_called()
+
+    async def test_slash_prompt_without_channel_permission_materializes_original_before_followup(self):
+        interaction = self._slash_prompt_interaction(
+            SimpleNamespace(id=1001), guild=self._prompt_guild(), send_messages=False,
         )
+        question_message = SimpleNamespace(delete=AsyncMock())
+        interaction.followup.send.side_effect = self._prompt_sender([question_message])
+        delivery = MagicMock()
+        delivery.attach_mock(interaction.edit_original_response, "edit_original")
+        delivery.attach_mock(interaction.followup.send, "send_followup")
+
+        async def generate(_messages, *, tool_context, **_kwargs):
+            result = await self.cog._tool_ask_user({"question": "Which option?"}, tool_context)
+            self.assertEqual(result["answer"], "A")
+            return "answer", "test model", 0.1, None
+
+        self.generate.side_effect = generate
         await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
-        # Exercise the installed-app fallback after collecting its real presenter.
-        interaction.guild = SimpleNamespace(id=300)
-        context = self.generate.await_args.kwargs["tool_context"]
-        question = AIAskUserView(self.user.id, "Question?", [], 60)
-        self.addCleanup(question.stop)
-        await context["_ask_user_presenter"](question)
 
         interaction.original_response.assert_not_awaited()
         interaction.followup.send.assert_awaited_once()
+        self.assertEqual([call[0] for call in delivery.mock_calls], [
+            "edit_original", "send_followup", "edit_original",
+        ])
+        self.assertTrue(delivery.mock_calls[0].kwargs["content"])
+        self.assertIs(delivery.mock_calls[0].kwargs["allowed_mentions"], SAFE_MENTIONS)
         kwargs = interaction.followup.send.await_args.kwargs
-        self.assertIs(kwargs["view"], question)
+        self.assertIsInstance(kwargs["view"], AIAskUserView)
         self.assertTrue(kwargs["wait"])
         self.assertEqual([user.id for user in kwargs["allowed_mentions"].users], [42])
+        question_message.delete.assert_awaited_once_with()
+        self.refund.assert_not_called()
 
     async def test_slash_request_accepts_image2_with_or_without_the_first_slot(self):
         for include_first in (True, False):

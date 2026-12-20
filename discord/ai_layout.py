@@ -76,6 +76,10 @@ TOKEN_PATTERN = re.compile(
 ATTR_PATTERN = re.compile(r"""([A-Za-z_][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?""")
 CODE_FENCE_PATTERN = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_PATTERN = re.compile(r"`[^`\n]+`")
+LEGACY_FOLLOWUP_PATTERN = re.compile(
+    r"^[ \t]*\[follow[- ]?up[ \t]*[:：][ \t]*([^\[\]\r\n]+)\][ \t]*(?=\r?$)",
+    re.IGNORECASE | re.MULTILINE,
+)
 CUSTOM_EMOJI_PATTERN = re.compile(r"<a?:[A-Za-z0-9_]{2,32}:[0-9]{15,21}>")
 _CODE_MARK = chr(1)
 CODE_PLACEHOLDER_PATTERN = re.compile(_CODE_MARK + r"CODE(\d+)" + _CODE_MARK)
@@ -184,6 +188,20 @@ def _restore_code(text: str, fences: list[str]) -> str:
     return CODE_PLACEHOLDER_PATTERN.sub(lambda match: fences[int(match.group(1))], text)
 
 
+def normalize_legacy_followups(text: str) -> str:
+    """Old history used standalone bracket lines, which models sometimes echo."""
+    if "[" not in text or "follow" not in text.lower():
+        return text
+    fences: list[str] = []
+    protected = _protect_code(text, fences)
+
+    def button(match: re.Match) -> str:
+        label = match.group(1).strip()
+        return f"<button>{html.escape(label)}</button>" if label else match.group(0)
+
+    return _restore_code(LEGACY_FOLLOWUP_PATTERN.sub(button, protected), fences)
+
+
 def _parse_attrs(raw: str) -> dict:
     attrs = {}
     for match in ATTR_PATTERN.finditer(raw or ""):
@@ -289,7 +307,7 @@ class _LayoutParser:
         self.block: dict | None = None
 
     def parse(self, text: str) -> Layout:
-        protected = _protect_code(str(text or ""), self.fences)
+        protected = _protect_code(normalize_legacy_followups(str(text or "")), self.fences)
         cursor = 0
         for match in TOKEN_PATTERN.finditer(protected):
             self._add_text(protected[cursor:match.start()])
@@ -820,10 +838,10 @@ def strip_layout_tags(
     """拿掉版面標記，保留內容。
 
     keep_media=True：給版面被 Discord 拒絕時重送用，留下圖片標籤，追問改成清單文字。
-    keep_media=False：存進對話歷史，圖片轉成文字標記，追問改成模型看得懂的標記。
+    keep_media=False：存進對話歷史，圖片轉成文字標記，追問沿用可直接渲染的語法。
     """
     fences: list[str] = []
-    protected = _protect_code(str(text or ""), fences)
+    protected = _protect_code(normalize_legacy_followups(str(text or "")), fences)
 
     def replace_token(match: re.Match) -> str:
         if match.group("hr") is not None:
@@ -836,6 +854,8 @@ def strip_layout_tags(
                 return f"<{name}></{name}>"
             return ""
         if not match.group("leaf"):
+            if not keep_media and (match.group("open") or match.group("close") or "").lower() in ("buttons", "select"):
+                return match.group(0)
             return ""
 
         name = match.group("leaf").lower()
@@ -848,7 +868,7 @@ def strip_layout_tags(
                 return f"[{label or url}]({url})"
             if not label:
                 return ""
-            return f"\n• {label}" if keep_media else f"\n[follow-up: {label}]"
+            return f"\n• {label}" if keep_media else match.group(0)
         if keep_media:
             return f"<{name}>{body.strip()}</{name}>"
         if name not in ("image", "thumbnail") or body.strip().startswith("attachment://"):
@@ -865,7 +885,7 @@ def strip_layout_tags(
 def visible_text_length(text: str) -> int:
     """去掉版面標記後的可見字數，按鈕與選項文字也算進去"""
     fences: list[str] = []
-    protected = _protect_code(str(text or ""), fences)
+    protected = _protect_code(normalize_legacy_followups(str(text or "")), fences)
 
     def replace_token(match: re.Match) -> str:
         if match.group("hr") is not None:

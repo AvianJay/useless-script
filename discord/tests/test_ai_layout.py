@@ -51,6 +51,15 @@ class AILayoutParserTests(unittest.TestCase):
 
         self.assertEqual(layout.nodes, [L.Text(text)])
 
+    def test_legacy_choices_only_convert_standalone_lines_outside_code(self):
+        examples = "Example: [follow-up: no]\n`[follow-up: no]`\n```\n[follow-up: no]\n```"
+        text = examples + "\n[Follow-up： A & B]\r\n[follow-up: <button>X</button>]"
+        body, row = parse(text).nodes
+
+        self.assertEqual(body.content, examples)
+        self.assertEqual([b.label for b in row.buttons], ["A & B", "<button>X</button>"])
+        self.assertNotIn("[follow-up: <button>", L.strip_layout_tags(text, keep_media=True))
+
     def test_separator_variants(self):
         layout = parse('A\n---\nB\n<separator spacing="large" divider="false"/>\nC\n<separator>\nD')
 
@@ -210,7 +219,7 @@ class AILayoutFitTests(unittest.TestCase):
 
 
 class AILayoutTextTests(unittest.TestCase):
-    def test_history_text_keeps_content_and_marks_followups(self):
+    def test_history_keeps_renderable_followups_instead_of_inventing_bracket_markup(self):
         text = (
             f'<container color="red"><section>Title<thumbnail>{CDN}a.png</thumbnail></section>'
             '<separator/><buttons><button url="https://example.com">Docs</button><button>Ask more</button></buttons>'
@@ -224,8 +233,17 @@ class AILayoutTextTests(unittest.TestCase):
         self.assertIn(f"{CDN}a.png", history)
         self.assertIn("---", history)
         self.assertIn("[Docs](https://example.com)", history)
-        self.assertIn("[follow-up: Ask more]", history)
+        self.assertIn("<button>Ask more</button>", history)
+        self.assertNotIn("[follow-up:", history)
         self.assertIn("<button>code</button>", history)
+
+    def test_history_round_trips_requester_only_choices(self):
+        for text in (
+            "<buttons requester_only><button>是</button><button>否</button></buttons>",
+            '<select requester_only placeholder="選擇"><option>是</option><option>否</option></select>',
+        ):
+            history = L.strip_layout_tags(text, keep_media=False)
+            self.assertEqual(parse(history).nodes, parse(text).nodes)
 
     def test_fallback_text_keeps_media_tags_without_attributes(self):
         text = f'<gallery><image alt="x" spoiler>{CDN}a.png</image></gallery><button>Ask</button>'
