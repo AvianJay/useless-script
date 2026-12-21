@@ -6,7 +6,54 @@
   * The new stations also show the current song, artist and cover art on the player panel and in music presence, update when the song changes, and work with lyrics lookup.
   * The panel's station menu now shows each station's genre. `y!radio` accepts short names such as `kpop`, `touhou`, `plaza`, `lofi`, `rp` and `mellow`, and lists every station when the name isn't recognized.
   * The AI can switch to the new stations too.
+* Updated Explore server spaces | /explore
+  * Server spaces can now be decorated with furniture. Members with Manage Server can decorate and can open it to every member in game (up to 5 items per member and 60 per space). Placed items can be moved or picked up again; regular members can only touch their own.
+  * You can sit on beds, chairs and other seats, and other players see you sitting.
+  * Added a guestbook. Server members can leave notes while visitors from other servers can only read them: up to 3 notes per person per space, 140 characters each, one every 30 seconds. Authors and admins can delete notes. When a chat channel is set, new notes are also posted to Discord and deleted there when removed in game.
+  * Added emoji paintings and sticker posters for hanging the server's custom emojis or stickers (PNG, APNG, GIF) on the wall.
+  * Added a voice board showing who is in this server's voice channels, including people who haven't opened Explore. Everyone only sees the channels they can see in Discord, and admins can turn it off.
+  * Added an orchestrion that plays along and shows the song title while the bot plays music in this server's voice channel. Only members who can see that voice channel see the title, and anyone in the same voice channel as the bot can open the music player from it.
+  * Added a nameplate by the door showing the server icon and name. Opening it lists members who visited in the last 7 days, while visitors from other servers are only counted. You can opt out of the list, which also deletes your visit records in every space.
+  * You can show a status above your head: pick one of 7 presets such as Focusing, Working or Listening to music, or write your own line of up to 24 characters.
+* Added shared growth and mascots | /explore
+  * Time spent active in a server space adds up and gradually unlocks 10 new furniture items between 1 and 168 hours. Idle time doesn't count, but sitting still does while someone else is in the space. People without decorating permission can check progress with the 🌱 button in the lower left.
+  * Every server space has a mascot (a Shiba Inu, black cat, Doberman or piglet) that wanders around the room. Everyone can pet it, counted once every 20 hours per person; it grows with shared growth and gets lonely after three days without pets. Admins can rename it, change the animal or hide it.
+* Added souvenirs, personal rooms and a public space directory | /explore
+  * Added 7 souvenirs that you own personally and can't trade, with one per person per space: Traveler's Signpost (visit another server's space as a guest), Hoodie Bear Plush (pet mascots in 3 different spaces within two weeks), Celebration Cherry Pie (be there when a mascot grows), Metal Pipe (Chapter 1), Remixer's Laptop (Chapter 2), Snowman (winter event) and New Year Banner (Lunar New Year event).
+  * Added personal rooms. When opened in a DM, a group DM or a server without Explore, everyone lands in the room of whoever came in first, and only the owner can decorate it. A new door in the lobby leads to your own room or those of others in the same activity.
+  * Added a guide and a random-visit door to the lobby, for browsing public spaces anyone can enter (up to 30, busiest first) or visiting one at random.
+* Added seasonal events | /explore
+  * Winter event (Dec 15 – Jan 4): it snows in the lobby and server spaces, and spending a little time in a space with others earns the Snowman souvenir.
+  * Lunar New Year event (Feb 4 – Feb 20, 2027): lanterns drift across the sky. Face a nearby player and press confirm to send New Year greetings; greeting 3 different people earns the New Year Banner souvenir.
+* Updated the Explore story | /explore
+  * Chapter 1's village quests now have real tasks: find the rat, deliver a letter, gather clues to name the cabbage thief, and choose your own replies in a three-round talk with the Meme Demon Lord. Beating it earns the Metal Pipe souvenir.
+  * Added Chapter 2. The Remixer has borrowed every sound in the village, so you track down the owners of five samples (the band, the wooden fish, the number proof, the laughter and the hachimi cats) and cut the final part yourself at the premiere on the Great Meadow. It adds three maps (the Great Meadow, the Remixer's tent and the Backrooms) and rewards the Remixer's Laptop souvenir.
+  * Added story guidance: the current goal appears in the upper left, the person to find has a "!" above their head, exits are marked when the next step is on another map, and an arrow points to targets off screen.
+  * Story progress is saved to the server automatically, and once you've seen the prologue the lobby portal can take you straight to the village.
+  * Fixed the village's south exit sending players off the map and getting them stuck, and moved the two upper doors in the village back to their houses.
+* Added an Explore status message and weekly recap | /explore-settings status-channel, /explore-settings weekly-recap
+  * `/explore-settings status-channel`: the bot keeps a message in the channel showing who is in the space, what the orchestrion is playing, how long everyone has spent there, how many people visited in the last 7 days and the mascot, with a button to jump straight in. It updates when anything changes and stops if the message is deleted. Visitors from other servers and people who opted out are only counted.
+  * `/explore-settings weekly-recap`: every Sunday at 8 PM (UTC+8) the bot posts a recap of the week in the channel, covering who visited, time spent together, unlocked furniture, the mascot, and new notes and decorations. Quiet weeks are skipped, and the `preview` option shows this week's recap so far.
+* Updated Explore | /explore
+  * The game now follows your bot language setting, and the story, interface and casino are available in English and Japanese. The global currency name in the casino and skin shop also follows your language.
+  * Faster to get in: login now happens in a single step, the game no longer asks you to click to start, and the roughly 10-second transition is gone. Fixed game assets inside Discord never being cached and downloading again every time.
+  * The game locks to landscape on mobile and hides the button bar in picture-in-picture. It lowers the frame rate while you sit still, in picture-in-picture, or when your phone is running hot, to save battery.
+  * The game reconnects automatically after the bot restarts or your login expires, without reopening the activity. Spaces you can't enter now send you back to the lobby instead of leaving you on an empty map.
+* Fixed Explore security issues
+  * Fixed being able to send messages to any server's Explore chat and bridged channel, or appear in spaces you had no permission to enter.
+  * The chat channel bridge now checks each player's own permissions in that channel: people who can't see the channel don't receive its messages, and people who can't post there can't relay messages through the bot.
+  * When a space becomes private, is disabled or starts requiring membership, or when a player leaves the server or their login expires, anyone already inside is removed.
+  * Fixed quests being marked complete when the reward failed to pay out, and skin purchases not being refunded when the skin failed to be granted.
+* Updated the music player | /music
+  * Fixed the card shown after adding a song not displaying correctly when the title contains emoji. The song link is now an "Open track source" button.
+* Updated AI | /ai
+  * The AI remembers what it looked up in earlier replies, such as web searches, bot docs, earthquake and transport information, so follow-up questions don't need a new lookup. Browser, Discord data, file and memory tools are only remembered as having been used, without their content, and results containing words like password or token aren't saved.
+  * Fixed the AI sometimes writing follow-up choices as "[Follow-up: …]" text instead of buttons. Older conversation history is converted to buttons automatically.
+  * Clicking a follow-up button on an older reply now answers that reply, so "Yes" or "No" isn't applied to a different question.
+  * Long conversations now keep the most recent complete exchanges and summarize earlier ones. Longer replies are no longer cut off at 2,000 characters in conversation history, and `/ai-history` no longer shows layout markup.
+* Fixed sticky messages being deleted by the scam trap in channels where it is set up.
 * Updated related docs and translations.
+* Fixed some bugs.
 
 ## 0.25.2
 * Updated music Rich Presence (experimental) | /music-presence
