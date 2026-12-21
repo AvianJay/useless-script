@@ -2171,9 +2171,16 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                     if message.interaction_metadata:
                         target = message.interaction_metadata.user
                     else:
-                        await asyncio.sleep(.5)  # 等待一秒以防訊息作者資訊尚未更新
-                        if message.id not in Moderate.ignore_message_ids:
-                            await message.delete()
+                        await asyncio.sleep(.5)  # 等待既有管理警告的訊息 ID 登記
+                        if message.id in Moderate.ignore_message_ids:
+                            return
+                        # 不能豁免 Yee 自己的所有訊息：前綴指令回覆仍須刪除。
+                        if self.bot.user is not None and message.author.id == self.bot.user.id:
+                            sticky = self.bot.get_cog("StickyMessage")
+                            is_published = getattr(sticky, "is_published_message", None)
+                            if is_published is not None and await is_published(message):
+                                return
+                        await message.delete()
                         return
                 ok, msg = Moderate.check_member_hierarchy(message.guild.me, target, message.guild.me)
                 if not ok:

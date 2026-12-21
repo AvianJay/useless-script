@@ -38,6 +38,7 @@ MAX_INTERVAL_SECONDS = 3600
 MAX_CONTENT_LENGTH = 2000
 MAX_HTTP_RETRIES = 4
 API_REQUEST_INTERVAL_SECONDS = 0.25
+STICKY_SEND_CHECK_TIMEOUT_SECONDS = 10.0
 
 DEFAULT_CONFIG = {
     "quiet_seconds": DEFAULT_QUIET_SECONDS,
@@ -267,6 +268,7 @@ class StickyMessage(commands.GroupCog,
         self._last_activity: dict[tuple[int, int], float] = {}
         self._api_lock = asyncio.Lock()
         self._next_api_request_at = 0.0
+        self._pending_sends: dict[int, asyncio.Future[int | None]] = {}
 
     def cog_unload(self) -> None:
         for task in list(self._channel_tasks.values()):
@@ -414,6 +416,33 @@ class StickyMessage(commands.GroupCog,
                     raise
                 await self._wait_after_http_error(error, attempt)
 
+    async def is_published_message(self, message: discord.Message) -> bool:
+        """Check the exact sticky ID, including a MESSAGE_CREATE before the REST reply."""
+        if (
+            message.guild is None
+            or self.bot.user is None
+            or message.author.id != self.bot.user.id
+            or message.interaction_metadata is not None
+        ):
+            return False
+        channel_id = message.channel.id
+        state = self.get_state(message.guild.id).get(str(channel_id), {})
+        if state.get("message_id") == message.id:
+            return True
+
+        pending = self._pending_sends.get(channel_id)
+        if pending is None:
+            return False
+        try:
+            # Wait only for the in-flight send in this channel. A different
+            # message (including y!help replies) must never be exempted.
+            sent_id = await asyncio.wait_for(
+                asyncio.shield(pending), timeout=STICKY_SEND_CHECK_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            return False
+        return sent_id == message.id
+
     async def _send_with_retry(
         self,
         channel: discord.TextChannel,
@@ -424,7 +453,16 @@ class StickyMessage(commands.GroupCog,
         for attempt in range(MAX_HTTP_RETRIES):
             try:
                 await self._wait_for_api_slot()
-                return await channel.send(content, allowed_mentions=allowed_mentions)
+                pending = asyncio.get_running_loop().create_future()
+                self._pending_sends[channel.id] = pending
+                try:
+                    sent = await channel.send(content, allowed_mentions=allowed_mentions)
+                    pending.set_result(sent.id)
+                    return sent
+                finally:
+                    if not pending.done():
+                        pending.set_result(None)
+                    self._pending_sends.pop(channel.id, None)
             except (discord.Forbidden, discord.NotFound):
                 raise
             except discord.HTTPException as error:
