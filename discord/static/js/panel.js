@@ -45,16 +45,42 @@ async function loadAutoreplyLimit() {
 
 // ---- Saving ----
 
-let saveTimers = {};
+// One writer per field. Changing the draft invalidates older responses immediately,
+// even while the new value is still waiting for its debounce timer.
+const fieldSaves = new Map();
 
 function debounceSave(module, key, value, delay = 600, onComplete = null) {
+    scheduleSave(module, key, value, delay, onComplete);
+}
+
+function doSave(module, key, value) {
+    return scheduleSave(module, key, value, null, null);
+}
+
+function scheduleSave(module, key, value, delay, onComplete) {
     const id = `${module}::${key}`;
-    clearTimeout(saveTimers[id]);
+    const state = fieldSaves.get(id) || { revision: 0, tail: Promise.resolve() };
+    fieldSaves.set(id, state);
+    clearTimeout(state.timer);
+    const revision = ++state.revision;
+    const body = JSON.stringify({ module, key, value });
+    const current = () => state.revision === revision;
     setIndicator(id, 'saving', t('web.js.common.saving'));
-    saveTimers[id] = setTimeout(async () => {
-        const result = await doSave(module, key, value);
-        if (onComplete) onComplete(result);
-    }, delay);
+
+    function enqueue() {
+        const result = state.tail.then(async () => {
+            if (!current()) return { success: false, superseded: true };
+            const data = await sendSetting(module, key, body, current);
+            if (!current()) return { success: false, superseded: true };
+            if (onComplete) onComplete(data);
+            return data;
+        });
+        // A throwing editor callback must not poison the next save.
+        state.tail = result.catch(() => {});
+        return result;
+    }
+    if (delay === null) return enqueue();
+    state.timer = setTimeout(enqueue, delay);
 }
 
 async function loadStickymessageLimit() {
@@ -64,15 +90,16 @@ async function loadStickymessageLimit() {
     return stickymessageLimitCache;
 }
 
-async function doSave(module, key, value) {
+async function sendSetting(module, key, body, current) {
     const id = `${module}::${key}`;
     try {
         const res = await fetch(`/api/panel/guild/${GUILD_ID}/settings`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ module, key, value }),
+            body,
         });
         const data = await res.json();
+        if (!current()) return;
         if (data.success) {
             setIndicator(id, 'saved', '✓ ' + t('web.js.common.saved'));
             // Update local cache
@@ -84,6 +111,7 @@ async function doSave(module, key, value) {
         }
         return data;
     } catch (e) {
+        if (!current()) return;
         setIndicator(id, 'error', '✗ ' + t('web.js.common.network_error'));
         showToast(t('web.js.common.network_error') + ': ' + e.message, 'error');
         return { success: false, error: e.message };
@@ -93,10 +121,11 @@ async function doSave(module, key, value) {
 function setIndicator(id, cls, text) {
     const el = document.querySelector(`.save-indicator[data-id="${id}"]`);
     if (!el) return;
+    clearTimeout(el.clearSaveIndicator);
     el.className = `save-indicator ${cls}`;
     el.textContent = text;
     if (cls === 'saved') {
-        setTimeout(() => { el.className = 'save-indicator'; el.textContent = ''; }, 2500);
+        el.clearSaveIndicator = setTimeout(() => { el.className = 'save-indicator'; el.textContent = ''; }, 2500);
     }
 }
 
@@ -2383,7 +2412,13 @@ function buildNumberInput(mod, s, value) {
     if (s.min != null) input.min = s.min;
     if (s.max != null) input.max = s.max;
     if (s.type === 'float') input.step = '0.01';
-    input.addEventListener('input', () => debounceSave(mod, s.database_key, input.value));
+    input.addEventListener('input', () => {
+        if (input.validity.badInput) return;
+        const raw = input.value;
+        debounceSave(mod, s.database_key, raw, 600, result => {
+            if (result.success && raw === '' && input.value === '') input.value = result.value ?? '';
+        });
+    });
     return input;
 }
 

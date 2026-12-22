@@ -85,7 +85,7 @@
         "cooldown_announce": "⏳ {role} is now on mention cooldown; it recovers {when}.",
         "currently_disabled": "ℹ️ MentionLimit is currently disabled; use `/mentionlimit toggle` to enable it.",
         "disabled": "✅ MentionLimit is now **disabled**, and every role on cooldown has been restored.",
-        "disabled_partial_failure": "⚠️ Some roles failed to restore and will be retried automatically; please check the bot's permissions.",
+        "recovery_pending": "⚠️ Some role or AutoMod changes are still pending. I'll retry automatically. Please check the bot's permissions.",
         "enabled": {
             "one": "✅ MentionLimit is now **enabled**, managing {count} role.",
             "other": "✅ MentionLimit is now **enabled**, managing {count} roles."
@@ -93,7 +93,7 @@
         "enabled_no_roles": "Use `/mentionlimit add` to add the roles you want managed.",
         "role_added": "✅ **{role}** was added to mention cooldown management with a {seconds}s cooldown.",
         "role_removed": "✅ **{role}** is no longer under mention cooldown management.",
-        "role_removed_restore_failed": "⚠️ Failed to restore the mentionable state; please check the role's settings manually.",
+        "role_removed_restore_failed": "⚠️ I couldn't fully lift the mention restriction yet. I'll retry automatically. Please check the bot's permissions.",
         "role_removed_restored": " (it was on cooldown, and has been restored immediately)",
         "role_updated": "✅ **{role}**'s mention cooldown management was updated to a {seconds}s cooldown."
     },

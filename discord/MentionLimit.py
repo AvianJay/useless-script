@@ -29,7 +29,8 @@ MAX_COOLDOWN = 86400
 DEFAULT_COOLDOWN = 600
 MAX_MANAGED_ROLES = 25
 TRIGGER_DEBOUNCE_SECONDS = 2.0
-RESTORE_MAX_FAILURES = 6
+RETRY_MIN_SECONDS = 10
+RETRY_MAX_SECONDS = 600
 GUILD_ABSENT_GRACE_SECONDS = 600
 RULE_LIMIT_DEGRADE_SECONDS = 600
 AUTOMOD_RULE_LIMIT_ERROR_CODES = {30034}
@@ -43,7 +44,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._last_trigger: dict[tuple[int, int], float] = {}
-        self._restore_failures: dict[tuple[int, int], int] = {}
+        # 工作本身持久化；僅退避計時留在記憶體，重啟時可立即重試。None 表示 AutoMod 規則。
+        self._retry_backoff: dict[tuple[int, int | None], tuple[float, int]] = {}
         self._guild_locks: dict[int, asyncio.Lock] = {}
         # AutoMod 規則數達上限而降級改用關閉可提及的伺服器 -> 降級時間，逾時後重試 AutoMod。
         self._rule_limit_degraded: dict[int, float] = {}
@@ -58,6 +60,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
             "count_admins": False,
             "announce": False,
             "rule_id": None,
+            "rule_sync_pending": False,
+            "pending_restores": {},
             "roles": {},
         }
 
@@ -123,6 +127,17 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
         merged["count_admins"] = bool(merged.get("count_admins", False))
         merged["announce"] = bool(merged.get("announce", False))
         merged["roles"] = self._normalize_roles(merged.get("roles", {}))
+        merged["rule_sync_pending"] = bool(merged.get("rule_sync_pending"))
+        pending = merged.get("pending_restores")
+        merged["pending_restores"] = {}
+        if isinstance(pending, dict):
+            for raw_id, before in pending.items():
+                try:
+                    role_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if role_id > 0 and isinstance(before, bool):
+                    merged["pending_restores"][str(role_id)] = before
         return merged
 
     def _active_cooldowns(self, config: dict) -> dict[str, datetime]:
@@ -144,6 +159,15 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
             lock = asyncio.Lock()
             self._guild_locks[guild_id] = lock
         return lock
+
+    def _retry_due(self, key: tuple[int, int | None]) -> bool:
+        retry = self._retry_backoff.get(key)
+        return retry is None or time.monotonic() >= retry[0]
+
+    def _delay_retry(self, key: tuple[int, int | None]):
+        _, previous = self._retry_backoff.get(key, (0, 0))
+        delay = min(RETRY_MAX_SECONDS, previous * 2 or RETRY_MIN_SECONDS)
+        self._retry_backoff[key] = (time.monotonic() + delay, delay)
 
     # ---------- AntiBeast 相容 ----------
 
@@ -174,29 +198,11 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
         if not isinstance(antibeast_config, dict) or not antibeast_config.get("enabled"):
             return False, None
 
-        bypass_ids = set()
-        for raw_role_id in antibeast_config.get("bypass_roles") or []:
-            try:
-                bypass_ids.add(int(raw_role_id))
-            except (TypeError, ValueError):
-                continue
-        if role.id in bypass_ids:
-            return False, None
-
         cog = self.bot.get_cog("antibeast")
         if cog is not None:
             try:
-                cog_config = cog._get_config(guild.id)
-                if role.id not in cog_config["bypass_roles"]:
-                    cog_config["bypass_roles"].append(role.id)
-                await cog._sync_rule(
-                    guild,
-                    cog_config,
-                    enabled=True,
-                    create_if_missing=True,
-                    reason=f"MentionLimit auto-added an AntiBeast bypass: {role.id}",
-                )
-                set_server_config(guild.id, ANTIBEAST_CONFIG_KEY, cog_config)
+                if not await cog.ensure_bypass(guild, role):
+                    return False, None
             except Exception as error:
                 log(
                     f"MentionLimit failed to add the AntiBeast bypass: {error}",
@@ -207,6 +213,14 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 return False, t("mentionlimit.antibeast.bypass_failed", role=role.name)
             return True, t("mentionlimit.antibeast.bypass_added_synced", role=role.name)
 
+        bypass_ids = set()
+        for raw_role_id in antibeast_config.get("bypass_roles") or []:
+            try:
+                bypass_ids.add(int(raw_role_id))
+            except (TypeError, ValueError):
+                continue
+        if role.id in bypass_ids:
+            return False, None
         bypass_ids.add(role.id)
         antibeast_config["bypass_roles"] = list(bypass_ids)
         set_server_config(guild.id, ANTIBEAST_CONFIG_KEY, antibeast_config)
@@ -265,7 +279,7 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
         return None
 
     def _build_keyword_filter(self, guild_id: int, config: dict) -> list[str]:
-        if not self._effective_automod(guild_id, config):
+        if not config["enabled"] or not self._effective_automod(guild_id, config):
             return []
         return [f"<@&{role_id}>" for role_id in self._active_cooldowns(config)]
 
@@ -273,7 +287,7 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
         keywords = self._build_keyword_filter(guild.id, config)
         if not keywords:
             # keyword_filter 不能是空的，冷卻全數結束時只停用既有規則。
-            if not config.get("rule_id"):
+            if not config.get("rule_id") and not config.get("rule_sync_pending"):
                 return None
             rule = await self._find_rule(guild, config)
             if rule is not None and rule.enabled:
@@ -309,6 +323,20 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
         config["rule_id"] = rule.id
         self._rule_limit_degraded.pop(guild.id, None)
         return rule
+
+    async def _sync_or_defer(self, guild: discord.Guild, config: dict, *, reason: str) -> Exception | None:
+        """呼叫端在 guild 鎖內儲存 config；重試時重新計算最新規則，不重播舊的停用請求。"""
+        key = (guild.id, None)
+        try:
+            await self._sync_rule(guild, config, reason=reason)
+        except Exception as error:
+            config["rule_sync_pending"] = True
+            self._delay_retry(key)
+            self._log_rule_sync_failure(guild, error)
+            return error
+        config["rule_sync_pending"] = False
+        self._retry_backoff.pop(key, None)
+        return None
 
     @staticmethod
     def _is_automod_rule_limit_error(error: discord.HTTPException) -> bool:
@@ -349,44 +377,52 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
 
     # ---------- 冷卻執法 ----------
 
-    async def _end_cooldown(self, guild: discord.Guild, role_id: str, config: dict, *, reason: str) -> bool:
-        entry = config["roles"].get(role_id)
-        if entry is None or not self._entry_has_state(entry):
-            return False
-
-        role = guild.get_role(int(role_id))
-        key = (guild.id, int(role_id))
-        before = entry.get("mentionable_before")
-        if role is not None and before is not None and bool(role.mentionable) != bool(before):
+    async def _set_mentionable(self, role: discord.Role, value: bool, *, reason: str) -> bool:
+        key = (role.guild.id, role.id)
+        if role.mentionable != value:
+            if not self._retry_due(key):
+                return False
             try:
-                await role.edit(mentionable=bool(before), reason=reason)
-            except (discord.Forbidden, discord.HTTPException) as error:
-                failures = self._restore_failures.get(key, 0) + 1
-                self._restore_failures[key] = failures
-                if failures == 1:
-                    log(
-                        f"MentionLimit failed to restore the mentionable state of {role.name} ({role.id}): {error}",
-                        level=logging.ERROR,
-                        module_name="MentionLimit",
-                        guild=guild,
-                    )
-                if failures < RESTORE_MAX_FAILURES:
-                    return False
+                await role.edit(mentionable=value, reason=reason)
+            except (discord.HTTPException, OSError) as error:
+                self._delay_retry(key)
                 log(
-                    f"MentionLimit failed to restore {role.name} ({role.id}) {failures} times in a row; "
-                    "giving up on automatic restore, please adjust the role's mentionable setting manually.",
+                    f"MentionLimit failed to set mentionable={value} for {role.name} ({role.id}): {error}",
                     level=logging.ERROR,
                     module_name="MentionLimit",
-                    guild=guild,
+                    guild=role.guild,
                 )
+                return False
+        self._retry_backoff.pop(key, None)
+        return True
 
-        self._restore_failures.pop(key, None)
+    async def _restore_pending(self, guild: discord.Guild, role_id: str, config: dict, *, reason: str) -> bool:
+        pending = config["pending_restores"]
+        role = guild.get_role(int(role_id))
+        if role is not None and not await self._set_mentionable(role, pending[role_id], reason=reason):
+            return False
+        self._retry_backoff.pop((guild.id, int(role_id)), None)
+        del pending[role_id]
+        return True
+
+    async def _end_cooldown(self, guild: discord.Guild, role_id: str, config: dict, *, reason: str) -> bool:
+        # 還原工作獨立於管理清單，移除身分組、停用或重設清單後仍可補做。
+        self._last_trigger.pop((guild.id, int(role_id)), None)
+        entry = config["roles"][role_id]
+        before = entry.get("mentionable_before")
         entry["cooldown_until"] = None
         entry["mentionable_before"] = None
+        if before is not None:
+            config["pending_restores"][role_id] = before
+        if role_id in config["pending_restores"]:
+            return await self._restore_pending(guild, role_id, config, reason=reason)
+        self._retry_backoff.pop((guild.id, int(role_id)), None)
         return True
 
     async def _reconcile_enforcement(self, guild: discord.Guild, config: dict, *, reason: str) -> tuple[bool, bool]:
         """讓進行中冷卻的執法方式跟上 _effective_automod（AntiBeast 或 automod_mode 中途切換）。"""
+        if not config["enabled"]:
+            return False, False
         changed = False
         need_sync = False
         effective = self._effective_automod(guild.id, config)
@@ -396,24 +432,10 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
             role = guild.get_role(int(role_id))
             if role is None:
                 continue
-            key = (guild.id, int(role_id))
 
             if effective and entry.get("mentionable_before") is not None:
-                try:
-                    if bool(role.mentionable) != bool(entry["mentionable_before"]):
-                        await role.edit(mentionable=bool(entry["mentionable_before"]), reason=reason)
-                except (discord.Forbidden, discord.HTTPException) as error:
-                    failures = self._restore_failures.get(key, 0) + 1
-                    self._restore_failures[key] = failures
-                    if failures == 1:
-                        log(
-                            f"MentionLimit failed to restore {role.name} ({role.id}) while switching enforcement mode: {error}",
-                            level=logging.ERROR,
-                            module_name="MentionLimit",
-                            guild=guild,
-                        )
+                if not await self._set_mentionable(role, entry["mentionable_before"], reason=reason):
                     continue
-                self._restore_failures.pop(key, None)
                 entry["mentionable_before"] = None
                 changed = True
                 need_sync = True
@@ -421,21 +443,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 await self._ensure_antibeast_bypass(guild, role)
             elif not effective and entry.get("mentionable_before") is None:
                 before = bool(role.mentionable)
-                try:
-                    if role.mentionable:
-                        await role.edit(mentionable=False, reason=reason)
-                except (discord.Forbidden, discord.HTTPException) as error:
-                    failures = self._restore_failures.get(key, 0) + 1
-                    self._restore_failures[key] = failures
-                    if failures == 1:
-                        log(
-                            f"MentionLimit failed to disable mentionable on {role.name} ({role.id}) while switching enforcement mode: {error}",
-                            level=logging.ERROR,
-                            module_name="MentionLimit",
-                            guild=guild,
-                        )
+                if not await self._set_mentionable(role, False, reason=reason):
                     continue
-                self._restore_failures.pop(key, None)
                 entry["mentionable_before"] = before
                 changed = True
                 need_sync = True
@@ -444,22 +453,11 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
 
     async def _restore_all(self, guild: discord.Guild, config: dict, *, reason: str) -> list[str]:
         """結束所有冷卻並停用規則，回傳還原失敗的 role id。"""
-        need_sync = False
-        for role_id in list(config["roles"].keys()):
-            ended = await self._end_cooldown(guild, role_id, config, reason=reason)
-            need_sync = need_sync or ended
-
-        if need_sync or config.get("rule_id"):
-            try:
-                await self._sync_rule(guild, config, reason=reason)
-            except Exception as error:
-                self._log_rule_sync_failure(guild, error)
-
-        return [
-            role_id
-            for role_id, entry in config["roles"].items()
-            if self._entry_has_state(entry)
-        ]
+        for role_id in config["roles"]:
+            await self._end_cooldown(guild, role_id, config, reason=reason)
+        if config.get("rule_id") or config["rule_sync_pending"]:
+            await self._sync_or_defer(guild, config, reason=reason)
+        return list(config["pending_restores"])
 
     # ---------- 觸發 ----------
 
@@ -515,6 +513,10 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 until = discord.utils.utcnow() + timedelta(seconds=entry["cooldown"])
                 entry["cooldown_until"] = until.isoformat()
 
+                # 重新加入後若又觸發冷卻，接手原始狀態，不能讓舊的重試提前解除新冷卻。
+                if str(role.id) in config["pending_restores"]:
+                    entry["mentionable_before"] = config["pending_restores"].pop(str(role.id))
+                    self._retry_backoff.pop(key, None)
                 if effective_automod:
                     need_rule_sync = True
                 else:
@@ -538,37 +540,35 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
             if not started:
                 return
 
-            if need_rule_sync:
-                try:
-                    await self._sync_rule(guild, config, reason=t("mentionlimit.audit.cooldown_started"))
-                except discord.HTTPException as error:
-                    if self._is_automod_rule_limit_error(error) and not self._antibeast_enabled(guild.id):
-                        # AutoMod 規則已達上限且 AntiBeast 未啟用：降級改用關閉可提及。
-                        self._rule_limit_degraded[guild.id] = time.monotonic()
-                        log(
-                            "MentionLimit hit the AutoMod rule limit; falling back to disabling mentionable.",
-                            level=logging.WARNING,
-                            module_name="MentionLimit",
-                            guild=guild,
-                        )
-                        for role, _until in started:
-                            entry = config["roles"][str(role.id)]
-                            if entry.get("mentionable_before") is None:
-                                entry["mentionable_before"] = bool(role.mentionable)
-                            if role.mentionable:
-                                try:
-                                    await role.edit(mentionable=False, reason=t("mentionlimit.audit.cooldown_started_degraded"))
-                                except (discord.Forbidden, discord.HTTPException) as edit_error:
-                                    log(
-                                        f"MentionLimit degraded enforcement failed: {edit_error}",
-                                        level=logging.ERROR,
-                                        module_name="MentionLimit",
-                                        guild=guild,
-                                    )
-                    else:
-                        self._log_rule_sync_failure(guild, error)
-                except Exception as error:
-                    self._log_rule_sync_failure(guild, error)
+            if need_rule_sync and self._retry_due((guild.id, None)):
+                error = await self._sync_or_defer(guild, config, reason=t("mentionlimit.audit.cooldown_started"))
+                if (
+                    isinstance(error, discord.HTTPException)
+                    and self._is_automod_rule_limit_error(error)
+                    and not self._antibeast_enabled(guild.id)
+                ):
+                    # AutoMod 規則已達上限且 AntiBeast 未啟用：降級改用關閉可提及。
+                    self._rule_limit_degraded[guild.id] = time.monotonic()
+                    log(
+                        "MentionLimit hit the AutoMod rule limit; falling back to disabling mentionable.",
+                        level=logging.WARNING,
+                        module_name="MentionLimit",
+                        guild=guild,
+                    )
+                    for role, _until in started:
+                        entry = config["roles"][str(role.id)]
+                        if entry.get("mentionable_before") is None:
+                            entry["mentionable_before"] = bool(role.mentionable)
+                        if role.mentionable:
+                            try:
+                                await role.edit(mentionable=False, reason=t("mentionlimit.audit.cooldown_started_degraded"))
+                            except (discord.Forbidden, discord.HTTPException) as edit_error:
+                                log(
+                                    f"MentionLimit degraded enforcement failed: {edit_error}",
+                                    level=logging.ERROR,
+                                    module_name="MentionLimit",
+                                    guild=guild,
+                                )
 
             set_server_config(guild.id, CONFIG_KEY, config)
 
@@ -595,6 +595,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
     def _raw_config_has_state(self, raw_config) -> bool:
         if not isinstance(raw_config, dict):
             return False
+        if raw_config.get("rule_sync_pending") or raw_config.get("pending_restores"):
+            return True
         roles = raw_config.get("roles")
         if not isinstance(roles, dict):
             return False
@@ -613,12 +615,16 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 return
 
         changed = False
-        for entry in config["roles"].values():
+        for role_id, entry in config["roles"].items():
             if self._entry_has_state(entry):
+                if entry.get("mentionable_before") is not None:
+                    config["pending_restores"][role_id] = entry["mentionable_before"]
                 entry["cooldown_until"] = None
                 entry["mentionable_before"] = None
                 changed = True
         if changed:
+            if config.get("rule_id"):
+                config["rule_sync_pending"] = True
             set_server_config(guild_id, CONFIG_KEY, config)
             log(
                 f"MentionLimit cleared leftover cooldown state for absent guild {guild_id}.",
@@ -627,10 +633,18 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
 
     async def _process_guild_cooldowns(self, guild: discord.Guild, *, force_rule_sync: bool = False):
         async with self._guild_lock(guild.id):
+            if getattr(guild, "unavailable", False) is True:
+                return
             config = self._get_config(guild.id)
             changed = False
-            need_sync = force_rule_sync
+            need_sync = force_rule_sync or config["rule_sync_pending"]
             now = discord.utils.utcnow()
+            locale = i18n.resolve_locale(guild_id=guild.id)
+            reason = t("mentionlimit.audit.cooldown_ended", locale=locale)
+
+            for role_id in list(config["pending_restores"]):
+                if await self._restore_pending(guild, role_id, config, reason=reason):
+                    changed = True
 
             for role_id in list(config["roles"].keys()):
                 entry = config["roles"][role_id]
@@ -638,6 +652,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 if role is None:
                     if self._entry_has_state(entry):
                         need_sync = True
+                    self._last_trigger.pop((guild.id, int(role_id)), None)
+                    self._retry_backoff.pop((guild.id, int(role_id)), None)
                     del config["roles"][role_id]
                     changed = True
                     continue
@@ -645,26 +661,23 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 until = self._parse_datetime(entry.get("cooldown_until"))
                 expired = until is not None and until <= now
                 leftover = until is None and entry.get("mentionable_before") is not None
-                if expired or leftover:
-                    ended = await self._end_cooldown(guild, role_id, config, reason=t("mentionlimit.audit.cooldown_ended", locale=i18n.resolve_locale(guild_id=guild.id)))
-                    if ended:
-                        changed = True
-                        need_sync = True
+                if expired or leftover or (not config["enabled"] and until is not None):
+                    await self._end_cooldown(guild, role_id, config, reason=reason)
+                    changed = True
+                    need_sync = True
 
             drift_changed, drift_sync = await self._reconcile_enforcement(
                 guild,
                 config,
-                reason=t("mentionlimit.audit.enforcement_reconcile", locale=i18n.resolve_locale(guild_id=guild.id)),
+                reason=t("mentionlimit.audit.enforcement_reconcile", locale=locale),
             )
             changed = changed or drift_changed
             need_sync = need_sync or drift_sync
 
-            if need_sync:
-                try:
-                    await self._sync_rule(guild, config, reason=t("mentionlimit.audit.cooldown_sync", locale=i18n.resolve_locale(guild_id=guild.id)))
-                except Exception as error:
-                    self._log_rule_sync_failure(guild, error)
-                changed = True
+            if need_sync and self._retry_due((guild.id, None)):
+                old_state = (config["rule_sync_pending"], config.get("rule_id"))
+                await self._sync_or_defer(guild, config, reason=t("mentionlimit.audit.cooldown_sync", locale=locale))
+                changed = changed or old_state != (config["rule_sync_pending"], config.get("rule_id"))
 
             if changed:
                 set_server_config(guild.id, CONFIG_KEY, config)
@@ -763,20 +776,17 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role):
-        config = self._get_config(role.guild.id)
-        if str(role.id) not in config["roles"]:
-            return
-
         async with self._guild_lock(role.guild.id):
             config = self._get_config(role.guild.id)
             entry = config["roles"].pop(str(role.id), None)
-            if entry is None:
+            pending = config["pending_restores"].pop(str(role.id), None)
+            key = (role.guild.id, role.id)
+            self._retry_backoff.pop(key, None)
+            self._last_trigger.pop(key, None)
+            if entry is None and pending is None:
                 return
-            if self._entry_has_state(entry):
-                try:
-                    await self._sync_rule(role.guild, config, reason=f"MentionLimit role deleted: {role.id}")
-                except Exception as error:
-                    self._log_rule_sync_failure(role.guild, error)
+            if entry and self._entry_has_state(entry) and self._retry_due((role.guild.id, None)):
+                await self._sync_or_defer(role.guild, config, reason=f"MentionLimit role deleted: {role.id}")
             set_server_config(role.guild.id, CONFIG_KEY, config)
 
         log(
@@ -926,8 +936,8 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 )
                 set_server_config(guild.id, CONFIG_KEY, config)
                 message = t("mentionlimit.msg.disabled")
-                if failed:
-                    message += "\n" + t("mentionlimit.msg.disabled_partial_failure")
+                if failed or config["rule_sync_pending"]:
+                    message += "\n" + t("mentionlimit.msg.recovery_pending")
 
         log(
             f"MentionLimit {'enabled' if enabled else 'disabled'}",
@@ -1036,7 +1046,7 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                 )
                 return
 
-            was_cooling = self._entry_has_state(entry)
+            was_cooling = self._entry_has_state(entry) or str(role.id) in config["pending_restores"]
             restored = True
             if was_cooling:
                 restored = await self._end_cooldown(
@@ -1046,11 +1056,10 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                     reason=f"MentionLimit role removed by {interaction.user} ({interaction.user.id})",
                 )
             config["roles"].pop(str(role.id), None)
+            self._last_trigger.pop((guild.id, role.id), None)
             if was_cooling:
-                try:
-                    await self._sync_rule(guild, config, reason=f"MentionLimit removed role {role.id}")
-                except Exception as error:
-                    self._log_rule_sync_failure(guild, error)
+                error = await self._sync_or_defer(guild, config, reason=f"MentionLimit removed role {role.id}")
+                restored = restored and error is None
             set_server_config(guild.id, CONFIG_KEY, config)
 
         message = t("mentionlimit.msg.role_removed", role=role.name)
@@ -1119,11 +1128,9 @@ class MentionLimit(commands.GroupCog, name=app_commands.locale_str("mentionlimit
                     config,
                     reason=f"MentionLimit mode switch by {interaction.user} ({interaction.user.id})",
                 )
-                if need_sync or config.get("rule_id"):
-                    try:
-                        await self._sync_rule(guild, config, reason="MentionLimit mode switch")
-                    except Exception as error:
-                        self._log_rule_sync_failure(guild, error)
+                if need_sync or config.get("rule_id") or config["rule_sync_pending"]:
+                    error = await self._sync_or_defer(guild, config, reason="MentionLimit mode switch")
+                    if error is not None:
                         notes.append(self._rule_sync_error_message(error))
 
             if changed:
@@ -1357,20 +1364,15 @@ class MentionLimitSetupView(i18n.I18nView):
 
             config["enabled"] = True
             _, need_sync = await cog._reconcile_enforcement(guild, config, reason=reason)
-            if need_sync or config.get("rule_id"):
-                try:
-                    await cog._sync_rule(guild, config, reason=reason)
-                except Exception as error:
-                    cog._log_rule_sync_failure(guild, error)
-                    await interaction.followup.send(
-                        cog._rule_sync_error_message(error),
-                        ephemeral=True,
-                    )
-                    return
+            if need_sync or config.get("rule_id") or config["rule_sync_pending"]:
+                await cog._sync_or_defer(guild, config, reason=reason)
+            # 前面可能已改動 Discord 端的角色；同步失敗也必須記下最新清單與待重試工作。
             set_server_config(guild.id, CONFIG_KEY, config)
 
         embed = cog._build_config_embed(guild, config)
         embed.title = t("mentionlimit.setup.enabled_title")
+        if config["pending_restores"] or config["rule_sync_pending"]:
+            embed.description = t("mentionlimit.msg.recovery_pending")
         if bypass_notes:
             embed.add_field(name="AntiBeast", value="\n".join(bypass_notes), inline=False)
         if hierarchy_warnings:

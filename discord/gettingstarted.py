@@ -31,6 +31,7 @@ from logger import log
 import i18n
 from automod_invites import AllowedServerIdsModal, format_allowed_server_ids
 from i18n import t
+from panel_values import coerce_number
 
 
 if "Moderate" in modules:
@@ -211,28 +212,12 @@ def format_setting_value(guild: discord.Guild, setting: dict, value: Any) -> str
 
 
 def coerce_scalar_setting_value(setting: dict, raw: str) -> Any:
-    raw = raw.strip()
-    if not raw:
-        return None
-
     stype = setting.get("type", "string")
-    try:
-        if stype == "number":
-            value: Any = int(raw)
-        elif stype == "float":
-            value = float(raw)
-        else:
-            value = raw
-    except ValueError as error:
-        raise ValueError(t("gettingstarted.err.invalid_number")) from error
-
-    minimum = setting.get("min")
-    maximum = setting.get("max")
-    if minimum is not None and isinstance(value, (int, float)) and value < minimum:
-        raise ValueError(t("gettingstarted.err.value_too_small", minimum=minimum))
-    if maximum is not None and isinstance(value, (int, float)) and value > maximum:
-        raise ValueError(t("gettingstarted.err.value_too_large", maximum=maximum))
-    return value
+    if stype in ("number", "float"):
+        return coerce_number(setting, raw, t)
+    if stype == "moderation_announcement_config":
+        raise ValueError(t("gettingstarted.compound.announcement_editor"))
+    return raw.strip() or None
 
 
 async def apply_registered_setting(
@@ -241,6 +226,11 @@ async def apply_registered_setting(
     setting: dict,
     value: Any,
 ) -> str | None:
+    if setting.get("type") in ("number", "float"):
+        # The clear button bypasses the text modal.
+        value = coerce_number(setting, value, t)
+    if setting.get("type") == "moderation_announcement_config":
+        raise ValueError(t("gettingstarted.compound.announcement_editor"))
     if setting.get("action_context") == "member_join":
         moderate = get_moderate_module()
         if value is None or not str(value).strip():
@@ -253,11 +243,17 @@ async def apply_registered_setting(
                 raise ValueError(analysis["confirmation"])
             value = analysis["normalized"]
 
+    trigger = setting.get("trigger")
+    if setting.get("type") == "antibeast_config":
+        # The shared trigger performs the write under AntiBeast's guild lock.
+        if not callable(trigger):
+            raise RuntimeError(t("gettingstarted.antibeast.module_not_loaded"))
+        await trigger(guild_id, value, load_antibeast_config(guild_id))
+        return None
     previous_value = get_server_config(guild_id, setting["database_key"], setting.get("default"))
     if not set_server_config(guild_id, setting["database_key"], value):
         raise RuntimeError(t("gettingstarted.err.save_failed"))
 
-    trigger = setting.get("trigger")
     if not callable(trigger):
         return None
 
@@ -501,6 +497,12 @@ class SettingSelect(discord.ui.Select):
                 self.parent_view.session,
                 self.parent_view.module_name,
             )
+        elif stype == "moderation_announcement_config":
+            target = CompoundSettingUnavailableView(
+                self.parent_view.session,
+                self.parent_view.module_name,
+                t("gettingstarted.compound.announcement_editor"),
+            )
         elif stype in ("channel_list", "role_list"):
             target = ListSettingView(
                 self.parent_view.session,
@@ -707,17 +709,35 @@ def load_stickymessage_config(guild_id: int) -> dict:
     return module.normalize_config(get_server_config(guild_id, module.CONFIG_KEY, module.DEFAULT_CONFIG))
 
 
+def _snapshot_index(entries: list, snapshot: dict | None) -> int | None:
+    """A list index identifies a row only within the snapshot the user saw.
+
+    Compare full rules (including the channel ID on sticky entries). Reordering
+    is harmless; changed, removed or indistinguishable rows require a refresh.
+    """
+    if snapshot is None:
+        return None
+    matches = [index for index, entry in enumerate(entries) if entry == snapshot]
+    return matches[0] if len(matches) == 1 else None
+
+
 class StickyMessageEntrySelect(discord.ui.Select):
     def __init__(self, parent: "StickyMessageManagerView", options: list[discord.SelectOption]):
         self.parent_view = parent
         super().__init__(placeholder=t("gettingstarted.stickymessage.select_entry_ph"), options=options, row=0)
 
     async def callback(self, interaction: discord.Interaction):
-        index = int(self.values[0])
+        snapshot = self.parent_view.entries[int(self.values[0])]
+        entries = load_stickymessage_config(self.parent_view.session.guild.id)["entries"]
+        index = _snapshot_index(entries, snapshot)
+        if index is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
         target = StickyMessageEditorView(
             self.parent_view.session,
             self.parent_view.module_name,
             index=index,
+            original=snapshot,
         )
         await self.parent_view.session.render(interaction, embed=target.build_embed(), view=target)
 
@@ -727,10 +747,11 @@ class StickyMessageManagerView(SetupView):
         super().__init__(session)
         self.module_name = module_name
         config_value = load_stickymessage_config(session.guild.id)
+        self.entries = copy.deepcopy(config_value["entries"])
         module = get_stickymessage_module()
         limit = module.get_stickymessage_limit(session.guild.id) if module else 5
         options = []
-        for index, entry in enumerate(config_value["entries"][:PAGE_SIZE]):
+        for index, entry in enumerate(self.entries[:PAGE_SIZE]):
             channel = session.guild.get_channel(entry["channel_id"])
             channel_name = f"#{channel.name}" if channel else t("gettingstarted.stickymessage.unknown_channel", channel_id=entry["channel_id"])
             content = entry["content"].replace("\n", " ")
@@ -862,6 +883,7 @@ class StickyMessageContentModal(i18n.I18nModal, title=i18n.K("gettingstarted.sti
             index=self.parent_view.index,
             channel_id=self.parent_view.entry["channel_id"],
             entry=self.parent_view.entry,
+            original=self.parent_view.original,
         )
         await self.parent_view.session.render(
             interaction,
@@ -879,17 +901,21 @@ class StickyMessageEditorView(SetupView):
         index: int | None = None,
         channel_id: int | None = None,
         entry: dict | None = None,
+        original: dict | None = None,
     ):
         super().__init__(session)
         self.module_name = module_name
         self.index = index
         config_value = load_stickymessage_config(session.guild.id)
+        if index is not None and original is None:
+            original = config_value["entries"][index]
+        self.original = copy.deepcopy(original)
         if entry is not None:
             self.entry = copy.deepcopy(entry)
         elif index is None:
             self.entry = {"channel_id": int(channel_id), "content": "", "allow_mentions": False}
         else:
-            self.entry = copy.deepcopy(config_value["entries"][index])
+            self.entry = copy.deepcopy(self.original)
 
         content = discord.ui.Button(label=t("gettingstarted.stickymessage.btn.edit_content"), style=discord.ButtonStyle.primary, row=0)
         content.callback = self.edit_content
@@ -958,6 +984,7 @@ class StickyMessageEditorView(SetupView):
             index=self.index,
             channel_id=self.entry["channel_id"],
             entry=self.entry,
+            original=self.original,
         )
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
@@ -966,18 +993,22 @@ class StickyMessageEditorView(SetupView):
             await interaction.response.send_message(t("gettingstarted.stickymessage.err.no_content"), ephemeral=True)
             return
         module = get_stickymessage_module()
-        config_value = load_stickymessage_config(self.session.guild.id)
+        config_value = copy.deepcopy(load_stickymessage_config(self.session.guild.id))
         if self.index is None:
+            if any(item["channel_id"] == self.entry["channel_id"] for item in config_value["entries"]):
+                await interaction.response.send_message(t("gettingstarted.stickymessage.err.channel_taken"), ephemeral=True)
+                return
             limit = module.get_stickymessage_limit(self.session.guild.id) if module else 5
             if len(config_value["entries"]) >= limit:
                 await interaction.response.send_message(t("gettingstarted.stickymessage.err.quota_reached", count=limit), ephemeral=True)
                 return
             config_value["entries"].append(copy.deepcopy(self.entry))
         else:
-            if self.index >= len(config_value["entries"]):
-                await interaction.response.send_message(t("gettingstarted.stickymessage.err.entry_gone"), ephemeral=True)
+            index = _snapshot_index(config_value["entries"], self.original)
+            if index is None:
+                await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
                 return
-            config_value["entries"][self.index] = copy.deepcopy(self.entry)
+            config_value["entries"][index] = copy.deepcopy(self.entry)
         if not await self.session.save(
             interaction,
             self.module_name,
@@ -989,6 +1020,10 @@ class StickyMessageEditorView(SetupView):
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
     async def publish(self, interaction: discord.Interaction):
+        entries = load_stickymessage_config(self.session.guild.id)["entries"]
+        if _snapshot_index(entries, self.original) is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
         cog = bot.get_cog("StickyMessage")
         if cog is None:
             await interaction.response.send_message(t("gettingstarted.stickymessage.err.module_unavailable"), ephemeral=True)
@@ -1002,21 +1037,23 @@ class StickyMessageEditorView(SetupView):
 
     async def _move(self, interaction: discord.Interaction, offset: int):
         module = get_stickymessage_module()
-        config_value = load_stickymessage_config(self.session.guild.id)
-        target_index = self.index + offset
-        if self.index is None or target_index < 0 or target_index >= len(config_value["entries"]):
+        config_value = copy.deepcopy(load_stickymessage_config(self.session.guild.id))
+        entries = config_value["entries"]
+        index = _snapshot_index(entries, self.original)
+        if index is None or not 0 <= index + offset < len(entries):
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
             return
-        config_value["entries"][self.index], config_value["entries"][target_index] = (
-            config_value["entries"][target_index],
-            config_value["entries"][self.index],
-        )
+        target_index = index + offset
+        entries[index], entries[target_index] = entries[target_index], entries[index]
         if await self.session.save(
             interaction,
             self.module_name,
             get_stickymessage_setting(self.module_name),
             module.normalize_config(config_value, strict=True) if module else config_value,
         ):
-            target = StickyMessageEditorView(self.session, self.module_name, index=target_index)
+            target = StickyMessageEditorView(
+                self.session, self.module_name, index=target_index, entry=self.entry, original=self.original,
+            )
             await self.session.render(interaction, embed=target.build_embed(), view=target)
 
     async def move_up(self, interaction: discord.Interaction):
@@ -1027,9 +1064,12 @@ class StickyMessageEditorView(SetupView):
 
     async def remove(self, interaction: discord.Interaction):
         module = get_stickymessage_module()
-        config_value = load_stickymessage_config(self.session.guild.id)
-        if self.index is not None and self.index < len(config_value["entries"]):
-            config_value["entries"].pop(self.index)
+        config_value = copy.deepcopy(load_stickymessage_config(self.session.guild.id))
+        index = _snapshot_index(config_value["entries"], self.original)
+        if index is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
+        config_value["entries"].pop(index)
         if await self.session.save(
             interaction,
             self.module_name,
@@ -1107,8 +1147,17 @@ async def save_antibeast_config(
     session: GettingStartedSession,
     interaction: discord.Interaction,
     module_name: str,
-    config_value: dict,
+    snapshot: dict,
+    field_name: str,
+    value: Any,
 ) -> bool:
+    # Re-read just before the write. The trigger will acquire the guild lock
+    # for the asynchronous Discord sync; do not hold it while calling save().
+    config_value = copy.deepcopy(load_antibeast_config(session.guild.id))
+    if config_value[field_name] != snapshot[field_name]:
+        await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+        return False
+    config_value[field_name] = value
     return await session.save(
         interaction,
         module_name,
@@ -1189,9 +1238,9 @@ class AntiBeastManagerView(SetupView):
         return embed
 
     async def toggle_enabled(self, interaction: discord.Interaction):
-        config_value = copy.deepcopy(load_antibeast_config(self.session.guild.id))
-        config_value["enabled"] = not config_value["enabled"]
-        if await save_antibeast_config(self.session, interaction, self.module_name, config_value):
+        if await save_antibeast_config(
+            self.session, interaction, self.module_name, self.config, "enabled", not self.config["enabled"],
+        ):
             target = AntiBeastManagerView(self.session, self.module_name)
             await self.session.render(interaction, embed=target.build_embed(), view=target)
 
@@ -1254,9 +1303,9 @@ class AntiBeastBypassView(SetupView):
         )
 
     async def save_roles(self, interaction: discord.Interaction, role_ids: list[int]):
-        config_value = copy.deepcopy(load_antibeast_config(self.session.guild.id))
-        config_value["bypass_roles"] = role_ids
-        if await save_antibeast_config(self.session, interaction, self.module_name, config_value):
+        if await save_antibeast_config(
+            self.session, interaction, self.module_name, self.config, "bypass_roles", role_ids,
+        ):
             target = AntiBeastBypassView(self.session, self.module_name)
             await self.session.render(interaction, embed=target.build_embed(), view=target)
 
@@ -1347,9 +1396,9 @@ class AntiBeastActionView(SetupView):
 
     async def save_kick(self, interaction: discord.Interaction, kick: dict):
         cog = get_antibeast_cog()
-        config_value = copy.deepcopy(load_antibeast_config(self.session.guild.id))
-        config_value["kick"] = cog._normalize_kick_config(kick)
-        if await save_antibeast_config(self.session, interaction, self.module_name, config_value):
+        if await save_antibeast_config(
+            self.session, interaction, self.module_name, self.config, "kick", cog._normalize_kick_config(kick),
+        ):
             target = AntiBeastActionView(self.session, self.module_name)
             await self.session.render(interaction, embed=target.build_embed(saved=True), view=target)
 
@@ -1957,17 +2006,34 @@ class ListSettingView(SetupView):
         )
 
 
+def _quick_rules(guild_id: int) -> list[dict]:
+    rules = get_server_config(guild_id, "autoreplies", [])
+    return [rule for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else []
+
+
+def _rule_snapshot(guild_id: int, index: int, snapshot: dict | None) -> dict | None:
+    if snapshot is None:
+        rules = _quick_rules(guild_id)
+        snapshot = rules[index] if 0 <= index < len(rules) else None
+    return copy.deepcopy(snapshot)
+
+
 class AutoReplyRuleSelect(discord.ui.Select):
     def __init__(self, parent: "AutoReplyManagerView", options: list[discord.SelectOption]):
         self.parent_view = parent
         super().__init__(placeholder=t("gettingstarted.autoreply.select_rule_ph"), options=options, row=0)
 
     async def callback(self, interaction: discord.Interaction):
-        rule_index = int(self.values[0])
+        snapshot = self.parent_view.rules[int(self.values[0])]
+        rule_index = _snapshot_index(_quick_rules(self.parent_view.session.guild.id), snapshot)
+        if rule_index is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
         target = AutoReplyRuleView(
             self.parent_view.session,
             self.parent_view.module_name,
             rule_index,
+            snapshot=snapshot,
         )
         await self.parent_view.session.render(
             interaction,
@@ -1980,7 +2046,7 @@ class AutoReplyManagerView(SetupView):
     def __init__(self, session: GettingStartedSession, module_name: str, page: int = 0):
         super().__init__(session)
         self.module_name = module_name
-        self.rules = get_server_config(session.guild.id, "autoreplies", []) or []
+        self.rules = copy.deepcopy(_quick_rules(session.guild.id))
         indexed = list(enumerate(self.rules))
         current, self.page, self.total_pages = paginate(indexed, page)
         options = []
@@ -2041,7 +2107,7 @@ class AutoReplyManagerView(SetupView):
         await self.session.render(interaction, embed=builder.build_embed(), view=builder)
 
     async def clear_rules(self, interaction: discord.Interaction):
-        target = AutoReplyClearConfirmView(self.session, self.module_name)
+        target = AutoReplyClearConfirmView(self.session, self.module_name, snapshot=self.rules)
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
     async def previous_page(self, interaction: discord.Interaction):
@@ -2062,10 +2128,11 @@ class AutoReplyManagerView(SetupView):
 
 
 class AutoReplyRuleView(SetupView):
-    def __init__(self, session: GettingStartedSession, module_name: str, rule_index: int):
+    def __init__(self, session: GettingStartedSession, module_name: str, rule_index: int, *, snapshot=None):
         super().__init__(session)
         self.module_name = module_name
         self.rule_index = rule_index
+        self.snapshot = _rule_snapshot(session.guild.id, rule_index, snapshot)
 
         edit = discord.ui.Button(label=t("gettingstarted.btn.edit"), style=discord.ButtonStyle.primary, row=0)
         edit.callback = self.edit
@@ -2078,10 +2145,12 @@ class AutoReplyRuleView(SetupView):
         self.add_item(back)
 
     def get_rule(self) -> dict | None:
-        rules = get_server_config(self.session.guild.id, "autoreplies", []) or []
-        if 0 <= self.rule_index < len(rules):
-            return rules[self.rule_index]
-        return None
+        rules = _quick_rules(self.session.guild.id)
+        index = _snapshot_index(rules, self.snapshot)
+        if index is None:
+            return None
+        self.rule_index = index
+        return rules[index]
 
     def build_embed(self) -> discord.Embed:
         rule = self.get_rule()
@@ -2112,14 +2181,19 @@ class AutoReplyRuleView(SetupView):
             cog,
             interaction,
             rule_index=self.rule_index,
+            snapshot=rule,
         )
         await self.session.render(interaction, embed=builder.build_embed(title=t("gettingstarted.autoreply.edit_rule_title")), view=builder)
 
     async def delete(self, interaction: discord.Interaction):
+        if self.get_rule() is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
         target = AutoReplyDeleteConfirmView(
             self.session,
             self.module_name,
             self.rule_index,
+            snapshot=self.snapshot,
         )
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
@@ -2128,11 +2202,15 @@ class AutoReplyRuleView(SetupView):
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
 
-def save_autoreply_rule(cog, guild_id: int, rule: dict, rule_index: int | None = None):
+def save_autoreply_rule(cog, guild_id: int, rule: dict, rule_index: int | None = None, *, snapshot=None):
     if rule_index is None:
         return cog._save_new_autoreply_rule(guild_id, rule)
 
-    rules = get_server_config(guild_id, "autoreplies", []) or []
+    rules = _quick_rules(guild_id)
+    if snapshot is not None:
+        rule_index = _snapshot_index(rules, snapshot)
+        if rule_index is None:
+            raise ValueError(t("gettingstarted.err.setting_changed"))
     if not 0 <= rule_index < len(rules):
         raise ValueError(t("gettingstarted.autoreply.err.edit_target_gone"))
 
@@ -2163,6 +2241,8 @@ class GettingStartedAutoReplyBuilderView(AutoReplyBuilderView):
         cog,
         interaction: discord.Interaction,
         rule_index: int | None = None,
+        *,
+        snapshot: dict | None = None,
     ):
         self.session = session
         self.module_name = module_name
@@ -2172,9 +2252,9 @@ class GettingStartedAutoReplyBuilderView(AutoReplyBuilderView):
         self.message = session.message
 
         if rule_index is not None:
-            rules = get_server_config(session.guild.id, "autoreplies", []) or []
-            if 0 <= rule_index < len(rules):
-                rule = rules[rule_index]
+            self.snapshot = _rule_snapshot(session.guild.id, rule_index, snapshot)
+            if self.snapshot is not None:
+                rule = self.snapshot
                 self.state = {
                     "trigger_text": "\n".join(str(value) for value in rule.get("trigger", [])),
                     "response_text": "\n".join(str(value) for value in rule.get("response", [])),
@@ -2206,7 +2286,12 @@ class GettingStartedAutoReplyBuilderView(AutoReplyBuilderView):
                 channels_input=self.state["channels"],
                 random_chance=self.state["random_chance"],
             )
-            save_autoreply_rule(self.cog, self.guild.id, rule, self.rule_index)
+            if self.rule_index is None:
+                save_autoreply_rule(self.cog, self.guild.id, rule)
+            elif self.snapshot is None:
+                raise ValueError(t("gettingstarted.err.setting_changed"))
+            else:
+                save_autoreply_rule(self.cog, self.guild.id, rule, self.rule_index, snapshot=self.snapshot)
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
@@ -2241,10 +2326,11 @@ class GettingStartedAutoReplyBuilderView(AutoReplyBuilderView):
 
 
 class AutoReplyDeleteConfirmView(SetupView):
-    def __init__(self, session: GettingStartedSession, module_name: str, rule_index: int):
+    def __init__(self, session: GettingStartedSession, module_name: str, rule_index: int, *, snapshot=None):
         super().__init__(session)
         self.module_name = module_name
         self.rule_index = rule_index
+        self.snapshot = _rule_snapshot(session.guild.id, rule_index, snapshot)
         confirm = discord.ui.Button(label=t("gettingstarted.autoreply.btn.confirm_delete"), style=discord.ButtonStyle.danger)
         confirm.callback = self.confirm
         self.add_item(confirm)
@@ -2260,23 +2346,29 @@ class AutoReplyDeleteConfirmView(SetupView):
         )
 
     async def confirm(self, interaction: discord.Interaction):
-        rules = get_server_config(self.session.guild.id, "autoreplies", []) or []
-        if 0 <= self.rule_index < len(rules):
-            rules.pop(self.rule_index)
-            set_server_config(self.session.guild.id, "autoreplies", rules)
-            self.session.mark_changed(self.module_name, "autoreplies")
+        rules = _quick_rules(self.session.guild.id)
+        index = _snapshot_index(rules, self.snapshot)
+        if index is None:
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
+        rules.pop(index)
+        if not set_server_config(self.session.guild.id, "autoreplies", rules):
+            await interaction.response.send_message(t("gettingstarted.autoreply.err.save_failed"), ephemeral=True)
+            return
+        self.session.mark_changed(self.module_name, "autoreplies")
         target = AutoReplyManagerView(self.session, self.module_name)
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
     async def cancel(self, interaction: discord.Interaction):
-        target = AutoReplyRuleView(self.session, self.module_name, self.rule_index)
+        target = AutoReplyRuleView(self.session, self.module_name, self.rule_index, snapshot=self.snapshot)
         await self.session.render(interaction, embed=target.build_embed(), view=target)
 
 
 class AutoReplyClearConfirmView(SetupView):
-    def __init__(self, session: GettingStartedSession, module_name: str):
+    def __init__(self, session: GettingStartedSession, module_name: str, *, snapshot=None):
         super().__init__(session)
         self.module_name = module_name
+        self.snapshot = copy.deepcopy(snapshot if snapshot is not None else _quick_rules(session.guild.id))
         confirm = discord.ui.Button(label=t("gettingstarted.autoreply.btn.confirm_clear_all"), style=discord.ButtonStyle.danger)
         confirm.callback = self.confirm
         self.add_item(confirm)
@@ -2285,7 +2377,7 @@ class AutoReplyClearConfirmView(SetupView):
         self.add_item(cancel)
 
     def build_embed(self) -> discord.Embed:
-        count = len(get_server_config(self.session.guild.id, "autoreplies", []) or [])
+        count = len(self.snapshot)
         return discord.Embed(
             title=t("gettingstarted.autoreply.clear_confirm_title"),
             description=t("gettingstarted.autoreply.clear_confirm_desc", count=count),
@@ -2293,7 +2385,12 @@ class AutoReplyClearConfirmView(SetupView):
         )
 
     async def confirm(self, interaction: discord.Interaction):
-        set_server_config(self.session.guild.id, "autoreplies", [])
+        if self.snapshot != _quick_rules(self.session.guild.id):
+            await interaction.response.send_message(t("gettingstarted.err.setting_changed"), ephemeral=True)
+            return
+        if not set_server_config(self.session.guild.id, "autoreplies", []):
+            await interaction.response.send_message(t("gettingstarted.autoreply.err.save_failed"), ephemeral=True)
+            return
         self.session.mark_changed(self.module_name, "autoreplies")
         target = AutoReplyManagerView(self.session, self.module_name)
         await self.session.render(interaction, embed=target.build_embed(), view=target)

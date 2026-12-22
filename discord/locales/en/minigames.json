@@ -23,6 +23,8 @@
         },
         "game_ended": "This game has ended.",
         "game_ended_refunded": "🛑 The host ended this game. All stakes have been refunded.",
+        "opening_refunded": "The game could not start. All stakes have been refunded.",
+        "payment_pending": "Payment is pending. The bot will retry automatically. If your balance is at its limit, make room for the payment.",
         "hand_footer": {
             "one": "{count} card | Pick cards from the dropdown, then hit Play, or just Pass.",
             "other": "{count} cards | Pick cards from the dropdown, then hit Play, or just Pass."
@@ -210,7 +212,7 @@
             "last_result": "Last draw"
         },
         "not_scheduled": "not scheduled yet",
-        "result_hit": "Winning number: **{number}**\nWinners: **{winners}**\nTotal paid: **{total}** {currency}",
+        "result_hit": "Winning number: **{number}**\nWinners: **{winners}**\nTotal prizes: **{total}** {currency}",
         "result_rollover": "Winning number: **{number}**\nNo winners; **{jackpot}** {currency} rolls over to the next round.",
         "round_footer": "Round: {round_id}",
         "status_desc": "Current jackpot: **{jackpot}** {currency}\nStaked this round: **{stake}** {currency}\nPlayers: **{players}**\n{timing}",

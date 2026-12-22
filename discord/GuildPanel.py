@@ -6,6 +6,7 @@ from logger import log
 import i18n
 from automod_invites import INVITE_ALLOW_FLAGS, parse_allowed_server_ids
 from i18n import t
+from panel_values import coerce_number, number_setting
 
 if "Website" not in modules:
     raise ImportError("Website module is required for GuildPanel")
@@ -338,7 +339,7 @@ def _coerce_antibeast_config(value, guild_id=None):
     }
 
 
-async def _apply_antibeast_panel_config(guild_id, value):
+async def _apply_antibeast_panel_config(guild_id, value, previous_value=None):
     cog = bot.get_cog("antibeast")
     if cog is None:
         importlib.import_module("AntiBeast")
@@ -350,20 +351,35 @@ async def _apply_antibeast_panel_config(guild_id, value):
     if guild is None:
         raise RuntimeError(t("err.panel.guild_not_found"))
 
-    config = cog._get_config(int(guild_id))
-    should_sync = (
-        config["enabled"]
-        or config.get("rule_id") is not None
-        or config.get("everyone_mention_before") is not None
-    )
-    if should_sync:
-        await cog._apply_state(
-            guild,
-            config,
-            enabled=config["enabled"],
-            reason="AntiBeast updated from server settings panel",
+    async with cog._guild_lock(guild.id):
+        config = cog._get_config(guild.id)
+        # Do not store the whole POST before taking this lock: a role sync or
+        # slash command may have been saving its own changes at the same time.
+        previous = _serialize_antibeast_config(previous_value if previous_value is not None else config)
+        latest = _serialize_antibeast_config(config)
+        submitted = _serialize_antibeast_config(value)
+        edits = {}
+        for key in ("enabled", "bypass_roles", "kick"):
+            if key not in value or submitted[key] == previous[key]:
+                continue
+            if latest[key] != previous[key] and latest[key] != submitted[key]:
+                raise ValueError(t("antibeast.err.save_conflict"))
+            edits[key] = value[key]
+        was_enabled = config["enabled"]
+        config.update(edits)
+        should_sync = (
+            was_enabled or config["enabled"]
+            or config.get("rule_id") is not None
+            or config.get("everyone_mention_before") is not None
         )
-    set_server_config(int(guild_id), "antibeast", config)
+        if should_sync:
+            await cog._apply_state(
+                guild,
+                config,
+                enabled=config["enabled"],
+                reason="AntiBeast updated from server settings panel",
+            )
+        return cog._save_sync_fields(guild.id, config, **{key: config[key] for key in edits})
 
 # ============= Server-side guild cache =============
 # Keyed by user ID -> list of {id, permissions}
@@ -601,6 +617,11 @@ def api_get_settings(guild_id):
         ms = {}
         for s in data["settings"]:
             val = get_server_config(gid, s["database_key"], s.get("default"))
+            if s.get("type") in ("number", "float"):
+                try:
+                    val = coerce_number(s, val, t)
+                except ValueError:
+                    val = s.get("default")
             if s.get("type") == "automod_config":
                 val = dict(val) if isinstance(val, dict) else {}
                 if "flagged_user" not in val:
@@ -643,7 +664,7 @@ def api_set_settings(guild_id):
     previous_value = get_server_config(gid, key, setting.get("default"))
 
     try:
-        value = _coerce(value, setting.get("type", "string"), guild_id=gid)
+        value = _coerce(value, setting.get("type", "string"), guild_id=gid, setting=setting)
     except (ValueError, TypeError) as e:
         return jsonify({"error": str(e)}), 400
 
@@ -729,11 +750,18 @@ def api_set_settings(guild_id):
         except Exception as error:
             return jsonify({"error": str(error)}), 400
 
-    if not set_server_config(gid, key, value):
-        return jsonify({"error": t("err.panel.save_failed")}), 500
-
     trigger = setting.get("trigger")
-    if callable(trigger):
+    if setting.get("type") == "antibeast_config":
+        try:
+            value = _run_panel_coroutine(trigger(gid, value, previous_value))
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 409
+        except Exception as error:
+            log(f"AntiBeast sync failed: {type(error).__name__}", module_name="GuildPanel")
+            return jsonify({"error": t("err.panel.save_failed")}), 500
+    elif not set_server_config(gid, key, value):
+        return jsonify({"error": t("err.panel.save_failed")}), 500
+    elif callable(trigger):
         try:
             import asyncio, inspect
             trigger_args = (gid, value, previous_value) if setting.get("trigger_with_previous") else (gid, value)
@@ -983,7 +1011,13 @@ def _serialize(value, stype, guild_id=None):
 
 # ============= Value coercion =============
 
-def _coerce(value, stype, guild_id=None):
+def _coerce(value, stype, guild_id=None, *, setting=None):
+    if stype in ("number", "float"):
+        return coerce_number(setting or {"type": stype}, value, t)
+    if stype == "moderation_announcement_config" and not isinstance(value, dict):
+        raise ValueError(t("gettingstarted.compound.announcement_editor"))
+    if stype == "antibeast_config":
+        return _coerce_antibeast_config(value, guild_id=guild_id)
     if value is None or value == "" or value == "none":
         return None
 
@@ -1002,9 +1036,6 @@ def _coerce(value, stype, guild_id=None):
 
     if stype == "fixlink_config":
         return _coerce_fixlink_config(value)
-
-    if stype == "antibeast_config":
-        return _coerce_antibeast_config(value, guild_id=guild_id)
 
     if stype == "stickymessage_config":
         return _coerce_stickymessage_config(value, guild_id=guild_id)
@@ -1109,12 +1140,6 @@ def _coerce(value, stype, guild_id=None):
         if isinstance(value, bool):
             return value
         return str(value).lower() in ("true", "1", "yes")
-
-    if stype == "number":
-        return int(value)
-
-    if stype == "float":
-        return float(value)
 
     if stype in ("string", "text", "select"):
         return str(value) if value is not None else None
@@ -1247,7 +1272,7 @@ def _register_all():
     if "ReportSystem" in modules:
         register_settings("ReportSystem", "檢舉系統", [
             {"display": "檢舉通知頻道", "description": "檢舉訊息將發送到此頻道", "database_key": "REPORT_CHANNEL_ID", "type": "channel", "default": None},
-            {"display": "檢舉頻率限制 (秒)", "description": "同一用戶連續檢舉的冷卻時間", "database_key": "REPORT_RATE_LIMIT", "type": "number", "default": 300, "min": 0},
+            {"display": "檢舉頻率限制 (秒)", "description": "同一用戶連續檢舉的冷卻時間", **number_setting("REPORT_RATE_LIMIT")},
             {"display": "檢舉成功回覆訊息", "description": "檢舉成功後回覆給檢舉者的訊息", "database_key": "REPORTED_MESSAGE", "type": "string", "default": None, "default_i18n_key": "panel.reportsystem.reported_message.default"},
             {"display": "檢舉頻道提及文字", "description": "發送到檢舉頻道的提及/通知文字", "database_key": "REPORT_MESSAGE", "type": "string", "default": "@Admin"},
             {"display": "檢舉黑名單身分組", "description": "擁有這些身分組的用戶無法檢舉", "database_key": "REPORT_BLACKLIST", "type": "role_list", "default": []},
@@ -1301,10 +1326,10 @@ def _register_all():
 
     if "dsize" in modules:
         register_settings("dsize", "dsize", [
-            {"display": "最大尺寸上限", "database_key": "dsize_max", "type": "number", "default": 30, "min": 1},
-            {"display": "手術成功率 (%)", "database_key": "dsize_surgery_percent", "type": "number", "default": 10, "min": 0, "max": 100},
-            {"display": "手術結果最大值", "database_key": "dsize_surgery_max", "type": "number", "default": 10, "min": 1},
-            {"display": "掉落物品機率 (%)", "database_key": "dsize_drop_item_chance", "type": "number", "default": 5, "min": 0, "max": 100},
+            {"display": "最大尺寸上限", **number_setting("dsize_max")},
+            {"display": "手術成功率 (%)", **number_setting("dsize_surgery_percent")},
+            {"display": "手術結果最大值", **number_setting("dsize_surgery_max")},
+            {"display": "掉落物品機率 (%)", **number_setting("dsize_drop_item_chance")},
         ], description="dsize 數值設定", icon="📏")
 
     if "Economy" in modules:

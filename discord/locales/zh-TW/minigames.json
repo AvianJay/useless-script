@@ -23,6 +23,8 @@
         },
         "game_ended": "此局已結束。",
         "game_ended_refunded": "🛑 房主結束了這局，底注已全數退還。",
+        "opening_refunded": "開局失敗，所有玩家的底注已退還。",
+        "payment_pending": "款項尚未入帳，系統會自動重試。若餘額已達上限，請先騰出收款空間。",
         "hand_footer": "共 {count} 張｜用下拉選牌後按「出牌」或直接「Pass」。",
         "joined": "加入成功！",
         "lobby_desc": "規則：**{rule}**｜人數：{count}/4",
@@ -204,7 +206,7 @@
             "last_result": "上期結果"
         },
         "not_scheduled": "尚未排定",
-        "result_hit": "中獎號碼：**{number}**\n中獎人數：**{winners}**\n派彩總額：**{total}** {currency}",
+        "result_hit": "中獎號碼：**{number}**\n中獎人數：**{winners}**\n獎金總額：**{total}** {currency}",
         "result_rollover": "中獎號碼：**{number}**\n無人命中，**{jackpot}** {currency} 已累積至下一輪。",
         "round_footer": "輪次：{round_id}",
         "status_desc": "目前獎池：**{jackpot}** {currency}\n本輪新增投注：**{stake}** {currency}\n參與玩家：**{players}** 人\n{timing}",

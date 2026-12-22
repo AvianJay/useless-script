@@ -11,8 +11,6 @@
 import discord
 from Economy import (
     get_balance,
-    add_balance,
-    remove_balance,
     mutate_balance_atomic,
     mutate_balances_atomic,
     display_currency,
@@ -85,6 +83,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Tuple, Any
 from collections import Counter
+from contextlib import asynccontextmanager
 
 import i18n
 from i18n import t
@@ -177,6 +176,8 @@ class Game:
     lobby_message: Optional[discord.Message] = None  # 存參考，user-install 時 fetch_message 常失敗
     finish_order: List[int] = field(default_factory=list)  # 依出完牌順序：第 1 名、第 2 名…
     stake_paid: bool = False  # 賭注局獎金是否已發放（只發一次）
+    settlement_id: str = field(default_factory=lambda: f"big2:{uuid.uuid4().hex}", init=False)
+    closing: bool = field(default=False, init=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_view: Optional[discord.ui.View] = field(default=None, init=False, repr=False)
 
@@ -373,6 +374,27 @@ def _has_3d(cards: List[Card]) -> bool:
     """用數字索引判斷，避免字元比對問題。"""
     return any(r_value(c.rank) == 0 and s_value(c.suit) == 1 for c in cards)
 
+
+def deal_big2(game: Game) -> None:
+    deck = [Card(r, s) for r in RANKS for s in SUITS]
+    random.shuffle(deck)
+    count = len(game.players) * 13
+    if game.rules.must_start_with_3d:
+        # If 3♦ landed in the undealt tail, swap with a uniformly chosen dealt card.
+        index = deck.index(Card("3", "♦"))
+        if index >= count:
+            target = random.randrange(count)
+            deck[index], deck[target] = deck[target], deck[index]
+    game.turn_index = max(0, game.index_of(game.owner_id))
+    for i, player in enumerate(game.players):
+        player.hand = sort_cards(deck[i * 13 : (i + 1) * 13])
+        player.passed = player.finished = False
+        if game.rules.must_start_with_3d and _has_3d(player.hand):
+            game.turn_index = i
+    game.first_trick = True
+    game.reset_trick()
+
+
 def is_first_move_requires_3d(game: Game, chosen: List[Card]) -> Tuple[bool, str]:
     if game.rules.must_start_with_3d and game.first_trick and game.table_cards is None:
         if not _has_3d(chosen):
@@ -561,6 +583,8 @@ class LobbyView(i18n.I18nView):
         )
 
     async def on_rule_change(self, interaction: discord.Interaction):
+        if self.game.started or self.game.closing:
+            return await interaction.response.send_message(t("minigames.err.game_over"), ephemeral=True)
         if interaction.user.id != self.game.owner_id:
             return await interaction.response.send_message(t("minigames.err.host_only_rules"), ephemeral=True)
 
@@ -574,6 +598,8 @@ class LobbyView(i18n.I18nView):
         await self.cog.edit_lobby_message(interaction, self.game)
 
     async def on_stake_change(self, interaction: discord.Interaction):
+        if self.game.started or self.game.closing:
+            return await interaction.response.send_message(t("minigames.err.game_over"), ephemeral=True)
         if interaction.user.id != self.game.owner_id:
             return await interaction.response.send_message(t("minigames.err.host_only_stake"), ephemeral=True)
         v = self.stake_select.values[0]
@@ -593,13 +619,17 @@ class LobbyView(i18n.I18nView):
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.game.owner_id:
             return await interaction.response.send_message(t("minigames.err.host_only_cancel"), ephemeral=True)
+        if self.game.started or self.game.closing:
+            return await interaction.response.send_message(t("minigames.err.game_over"), ephemeral=True)
+        self.game.closing = True
         self.cog.games.pop(self.game.channel_id, None)
         await interaction.response.edit_message(content=t("minigames.bigtwo.table_cancelled"), embed=None, view=None)
         self.stop()
 
     async def on_timeout(self):
-        if self.game.active_view is not self:
+        if self.game.active_view is not self or self.game.started or self.game.closing:
             return
+        self.game.closing = True
         self.game.active_view = None
         self.cog.games.pop(self.game.channel_id, None)
         for child in self.children:
@@ -768,6 +798,8 @@ class TableView(i18n.I18nView):
 
     @discord.ui.button(label=i18n.K("minigames.btn.my_hand"), style=discord.ButtonStyle.primary)
     async def myhand_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.game.closing or self.game.active_view is not self:
+            return await interaction.response.send_message(t("minigames.err.game_over"), ephemeral=True)
         if not self.game.started:
             return await interaction.response.send_message(t("minigames.err.not_started"), ephemeral=True)
         if not any(p.user_id == interaction.user.id for p in self.game.players):
@@ -796,33 +828,40 @@ class TableView(i18n.I18nView):
     async def end_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.game.owner_id:
             return await interaction.response.send_message(t("minigames.err.host_only_end"), ephemeral=True)
+        if self.game.active_view is not self or self.game.closing or self.game.lock.locked():
+            return await interaction.response.send_message(t("minigames.err.game_over"), ephemeral=True)
+        self.game.closing = True
         # 先退還已收取的底注，否則房主一按結束就把全桌的錢銷毀了。
-        refunded = self.cog.refund_big2_stakes(
-            self.game, reason_detail=f"Host {interaction.user.id} ended the Big2 table early.")
         self.cog.games.pop(self.game.channel_id, None)
+        refunded = await self.cog.refund_big2_stakes(
+            self.game, reason_detail=f"Host {interaction.user.id} ended the Big2 table early.")
         content = (t("minigames.bigtwo.game_ended_refunded")
                    if refunded else t("minigames.bigtwo.game_ended"))
+        if self.game.stake and not refunded:
+            content += "\n" + t("minigames.bigtwo.payment_pending")
         await interaction.response.edit_message(content=content, embed=None, view=None)
         self.stop()
 
     async def on_timeout(self):
-        if self.game.active_view is not self:
-            return
-        self.game.active_view = None
-        # timeout=600，輪到的玩家掛機就會走到這裡；同樣必須退還底注。
-        refunded = self.cog.refund_big2_stakes(
-            self.game, reason_detail="Big2 table timed out before a winner was decided.")
+        async with self.game.lock:
+            if self.game.active_view is not self or self.game.closing:
+                return
+            self.game.closing = True
+            self.game.active_view = None
+            self.cog.games.pop(self.game.channel_id, None)
+            refunded = await self.cog.refund_big2_stakes(
+                self.game, reason_detail="Big2 table timed out before a winner was decided.")
         for child in self.children:
             child.disabled = True
         if self.game.lobby_message is not None:
             try:
                 content = (t("minigames.bigtwo.timeout_refunded")
                            if refunded else t("minigames.msg.ended_by_timeout"))
+                if self.game.stake and not refunded:
+                    content += "\n" + t("minigames.bigtwo.payment_pending")
                 await self.game.lobby_message.edit(content=content, view=self)
             except (discord.NotFound, discord.HTTPException):
                 pass
-        # 不論訊息能否編輯成功，牌局都必須從 games 移除，否則頻道會卡住無法開新局。
-        self.cog.games.pop(self.game.channel_id, None)
         self.stop()
 
 
@@ -892,6 +931,8 @@ class HandView(i18n.I18nView):
     async def play_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         async with self.game.lock:
+            if self.game.closing or self.game.is_game_over():
+                return await self._edit_ephemeral_result(interaction, t("minigames.err.game_over"), is_error=True)
             if interaction.user.id != self.player_id:
                 return await self._edit_ephemeral_result(interaction, t("minigames.err.not_your_ui"), is_error=True)
 
@@ -949,14 +990,18 @@ class HandView(i18n.I18nView):
                         self.game.finish_order.append(p.user_id)
                         break
 
-            await self._edit_ephemeral_result(interaction, t("minigames.bigtwo.you_played", cards=' '.join(map(str, chosen))))
-            await self.cog.update_table_message(interaction.channel, self.game)
+            try:
+                await self._edit_ephemeral_result(interaction, t("minigames.bigtwo.you_played", cards=' '.join(map(str, chosen))))
+            finally:
+                await self.cog.update_table_message(interaction.channel, self.game)
             self.stop()
 
     @discord.ui.button(label="Pass", style=discord.ButtonStyle.secondary)
     async def pass_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         async with self.game.lock:
+            if self.game.closing or self.game.is_game_over():
+                return await self._edit_ephemeral_result(interaction, t("minigames.err.game_over"), is_error=True)
             if interaction.user.id != self.player_id:
                 return await self._edit_ephemeral_result(interaction, t("minigames.err.not_your_ui"), is_error=True)
 
@@ -1247,6 +1292,7 @@ class MiniGamesCog(
         self.scratchcard_games: Dict[Tuple[int, int], ScratchcardGame] = {}
         self.slots_spinning: set = set()  # (channel_id, user_id) 轉動中防連點
         self.lottery_locks: Dict[int, asyncio.Lock] = {}
+        self._unstored_credits: dict[str, tuple] = {}
 
     async def cog_load(self):
         # 模組由 asyncio.run(add_cog) 載入；只有 bot 已在正式 loop ready 時才在這裡啟動。
@@ -1261,6 +1307,88 @@ class MiniGamesCog(
     async def on_ready(self):
         if not self.lottery_draw_task.is_running():
             self.lottery_draw_task.start()
+
+    def _audit_credit(self, receipt: dict | None) -> None:
+        """Only a new credit has a receipt; audit failures must never replay money."""
+        if receipt is None:
+            return
+        guild_id, event = receipt["guild_id"], receipt["event"]
+        for uid, (amount, before, after) in receipt["balances"].items():
+            try:
+                if event == "lottery_payout":
+                    round_id = receipt["credit_id"].split(":", 3)[2]
+                    asyncio.create_task(self._notify_lottery_winner(guild_id, uid, receipt["number"], amount, round_id))
+                queue_economy_audit_log(
+                    event, guild_id=guild_id, target=self._resolve_audit_user(guild_id, uid),
+                    currency=receipt["currency"], amount=amount, balance_before=before,
+                    balance_after=after, detail=receipt["detail"],
+                    color=0x95A5A6 if event.endswith("_refund") else 0xF1C40F,
+                )
+            except Exception as exc:
+                log(f"Game credit notification failed: {type(exc).__name__}", module_name="MiniGames", level=logging.WARNING)
+
+    async def _issue_credit(self, credit_id: str, guild_id: int, event: str, amounts: dict, label: str, detail: str) -> bool:
+        args = (guild_id, event, amounts, label, detail)
+        # Preserve intent even when cancelled while waiting for the database.
+        self._unstored_credits.setdefault(credit_id, args)
+        try:
+            await asyncio.to_thread(default_casino_service.queue_credit, credit_id, *args, _raw_currency_name(guild_id))
+            self._unstored_credits.pop(credit_id, None)
+        except Exception as exc:
+            log(f"Unable to persist {credit_id}; retrying: {type(exc).__name__}", module_name="MiniGames", level=logging.ERROR)
+            return False
+        return await self._pay_credit(credit_id)
+
+    async def _pay_credit(self, credit_id: str) -> bool:
+        try:
+            receipt = await asyncio.to_thread(default_casino_service.pay_credit, credit_id)
+        except Exception as exc:
+            log(f"Payment pending for {credit_id}: {type(exc).__name__}", module_name="MiniGames", level=logging.WARNING)
+            return False
+        self._audit_credit(receipt)
+        return True
+
+    async def _pay_pending(self, credit_ids: list[str]) -> None:
+        for credit_id in credit_ids:
+            # One capped wallet or failed write must not block any other winner.
+            await self._pay_credit(credit_id)
+
+    @asynccontextmanager
+    async def _opening_round(self, registry, game, kind):
+        """Compensate only a failed first send, never a later original_response() fetch."""
+        key = (game.channel_id, game.user_id)
+        registry[key] = game
+        try:
+            yield
+        except (Exception, asyncio.CancelledError):
+            if registry.get(key) is game:
+                registry.pop(key)
+                await self._issue_credit(
+                    f"{kind}:{uuid.uuid4().hex}", game.guild_id, f"{kind}_refund",
+                    {game.user_id: game.bet}, "開局失敗退還",  # i18n: skip (stored tx data)
+                    f"{kind} opening message failed; refunded original stake.",
+                )
+            raise
+
+    @staticmethod
+    async def _bind_opening(interaction, game, view):
+        game.active_view = view
+        try:
+            message = await interaction.original_response()
+        except Exception:
+            # The view is already registered. Its callbacks and timeout remain valid.
+            message = getattr(interaction, "message", None)
+        if game.active_view is not view or message is None:
+            return
+        if isinstance(game, Game):
+            game.lobby_message_id = message.id
+            game.lobby_message = message
+        else:
+            game.message = message
+            if isinstance(game, TowerGame):
+                game.message_id = message.id
+        if view is not None:
+            view.message = message
 
     async def _edit_game_message(
         self,
@@ -1319,21 +1447,25 @@ class MiniGamesCog(
         )
         if not success:
             return False
-        self._log_economy_history(guild_id, interaction.user.id, tx_label, -bet, detail)
-        queue_economy_audit_log(
-            audit_event,
-            guild_id=guild_id,
-            actor=interaction.user,
-            interaction=interaction,
-            currency=currency,
-            amount=bet,
-            balance_before=balance_before,
-            balance_after=balance_after,
-            detail=detail,
-            color=0xE67E22,
-        )
-        if guild_id != GLOBAL_GUILD_ID:
-            record_transaction(guild_id)
+        # The debit is committed. A failed audit must not abort opening or skip compensation.
+        try:
+            self._log_economy_history(guild_id, interaction.user.id, tx_label, -bet, detail)
+            queue_economy_audit_log(
+                audit_event,
+                guild_id=guild_id,
+                actor=interaction.user,
+                interaction=interaction,
+                currency=currency,
+                amount=bet,
+                balance_before=balance_before,
+                balance_after=balance_after,
+                detail=detail,
+                color=0xE67E22,
+            )
+            if guild_id != GLOBAL_GUILD_ID:
+                record_transaction(guild_id)
+        except Exception as exc:
+            log(f"Bet audit failed for {audit_event}: {type(exc).__name__}", module_name="MiniGames", level=logging.WARNING)
         return True
 
     def _pay_out(
@@ -1401,17 +1533,6 @@ class MiniGamesCog(
         if guild_id == GLOBAL_GUILD_ID:
             return default_casino_service.save_lottery_state(guild_id, state)
         return set_server_config(guild_id, LOTTERY_CONFIG_KEY, state)
-
-    @staticmethod
-    def _lottery_payout_recorded(guild_id: int, user_id: int, round_id: str) -> bool:
-        history = get_user_data(guild_id, user_id, "economy_history", []) or []
-        marker = f"彩票輪次 {round_id}"  # i18n: skip (legacy history reader)
-        return any(
-            isinstance(entry, dict)
-            and entry.get("type") == "彩票派彩"  # i18n: skip (legacy history reader)
-            and marker in str(entry.get("detail", ""))
-            for entry in history
-        )
 
     def _lottery_status_embed(self, guild_id: int, state: Dict[str, Any]) -> discord.Embed:
         currency = get_currency_name(guild_id)
@@ -1504,74 +1625,11 @@ class MiniGamesCog(
                 level=logging.WARNING,
             )
 
-    async def _resume_lottery_settlement_locked(self, guild_id: int, state: Dict[str, Any]) -> None:
-        pending = state.get("pending_settlement")
-        if not isinstance(pending, dict):
-            return
-        round_id = str(pending.get("round_id", ""))
-        number = str(pending.get("number", "??")).zfill(2)
-        raw_payouts = pending.get("payouts", {})
-        if not round_id or not isinstance(raw_payouts, dict):
-            log(
-                f"Discarding malformed lottery settlement in scope {guild_id}.",
-                module_name="MiniGames",
-                level=logging.ERROR,
-            )
-            state["pending_settlement"] = None
-            self._save_lottery_state(guild_id, state)
-            return
-
-        paid_user_ids = {str(user_id) for user_id in pending.get("paid_user_ids", [])}
-        currency = get_currency_name(guild_id)
-        for raw_user_id, raw_payout in sorted(raw_payouts.items(), key=lambda item: str(item[0])):
-            try:
-                user_id = int(raw_user_id)
-                payout = round(float(raw_payout), 2)
-            except (TypeError, ValueError):
-                continue
-            if payout <= 0:
-                continue
-            user_key = str(user_id)
-            if user_key not in paid_user_ids and self._lottery_payout_recorded(guild_id, user_id, round_id):
-                paid_user_ids.add(user_key)
-            if user_key in paid_user_ids:
-                continue
-            try:
-                self._pay_out(
-                    guild_id,
-                    user_id,
-                    payout,
-                    "彩票派彩",  # i18n: skip (stored tx data)
-                    "lottery_payout",
-                    f"彩票輪次 {round_id}，中獎號碼 {number}，派彩 {payout:,.2f} {currency}",  # i18n: skip (stored tx data)
-                )
-            except Exception as exc:
-                log(
-                    f"Lottery payout failed in scope {guild_id}, round {round_id}, user {user_id}: {exc}",
-                    module_name="MiniGames",
-                    level=logging.ERROR,
-                )
-                return
-            paid_user_ids.add(user_key)
-            pending["paid_user_ids"] = sorted(paid_user_ids, key=int)
-            state["pending_settlement"] = pending
-            if not self._save_lottery_state(guild_id, state):
-                log(
-                    f"Failed to persist lottery payout progress in scope {guild_id}, round {round_id}.",
-                    module_name="MiniGames",
-                    level=logging.ERROR,
-                )
-                return
-            asyncio.create_task(self._notify_lottery_winner(guild_id, user_id, number, payout, round_id))
-
-        state["last_result"] = pending.get("last_result")
-        state["pending_settlement"] = None
-        if not self._save_lottery_state(guild_id, state):
-            log(
-                f"Failed to finalize lottery settlement in scope {guild_id}, round {round_id}.",
-                module_name="MiniGames",
-                level=logging.ERROR,
-            )
+    async def _resume_lottery_settlement_locked(self, guild_id: int) -> None:
+        ids = await asyncio.to_thread(
+            default_casino_service.queue_lottery_credits, guild_id, _raw_currency_name(guild_id),
+        )
+        await self._pay_pending(ids)
 
     async def _settle_lottery_scope(self, guild_id: int) -> None:
         async with self._lottery_lock(guild_id):
@@ -1581,7 +1639,7 @@ class MiniGamesCog(
                     secrets.randbelow(100),
                 )
                 if state.get("pending_settlement"):
-                    await self._resume_lottery_settlement_locked(guild_id, state)
+                    await self._resume_lottery_settlement_locked(guild_id)
                 elif prepared:
                     last_result = state.get("last_result") or {}
                     log(
@@ -1594,7 +1652,7 @@ class MiniGamesCog(
 
             state = self._load_lottery_state(guild_id)
             if state.get("pending_settlement"):
-                await self._resume_lottery_settlement_locked(guild_id, state)
+                await self._resume_lottery_settlement_locked(guild_id)
                 return
 
             draw_at = parse_lottery_draw_at(state.get("draw_at"))
@@ -1669,10 +1727,16 @@ class MiniGamesCog(
                     level=logging.ERROR,
                 )
                 return
-            await self._resume_lottery_settlement_locked(guild_id, state)
+            await self._resume_lottery_settlement_locked(guild_id)
 
     @tasks.loop(minutes=1)
     async def lottery_draw_task(self):
+        for credit_id, args in list(self._unstored_credits.items()):
+            await self._issue_credit(credit_id, *args)
+        try:
+            await self._pay_pending(await asyncio.to_thread(default_casino_service.pending_credit_ids))
+        except Exception as exc:
+            log(f"Failed to scan game credits: {type(exc).__name__}", module_name="MiniGames", level=logging.ERROR)
         try:
             states = get_all_server_config_key(LOTTERY_CONFIG_KEY) or {}
         except Exception as exc:
@@ -2047,6 +2111,17 @@ class MiniGamesCog(
 
         guild_id = resolve_game_guild_id(interaction, use_global)
         currency = get_currency_name(guild_id)
+        scratch_result = play_scratchcard()
+        game = ScratchcardGame(
+            user_id=interaction.user.id,
+            channel_id=interaction.channel_id,
+            guild_id=guild_id,
+            bet=float(bet),
+            prize_key=str(scratch_result["prize_key"]),
+            prize_name=str(scratch_result["prize_name"]),
+            multiplier=float(scratch_result["multiplier"]),
+            grid=list(scratch_result["grid"]),
+        )
         if not self._charge_bet(
             interaction,
             guild_id,
@@ -2062,32 +2137,18 @@ class MiniGamesCog(
                 ephemeral=True,
             )
 
-        scratch_result = play_scratchcard()
-        game = ScratchcardGame(
-            user_id=interaction.user.id,
-            channel_id=interaction.channel_id,
-            guild_id=guild_id,
-            bet=float(bet),
-            prize_key=str(scratch_result["prize_key"]),
-            prize_name=str(scratch_result["prize_name"]),
-            multiplier=float(scratch_result["multiplier"]),
-            grid=list(scratch_result["grid"]),
-        )
-        self.scratchcard_games[key] = game
-        view = ScratchcardView(self, game)
-        embed = discord.Embed(
-            title=t("minigames.scratch.title"),
-            description=("# " + scratch_grid_text(game.grid, hidden=True) + "\n\n"
-                         + t("minigames.scratch.reveal_prompt")),
-            color=discord.Color.gold(),
-        )
-        embed.set_footer(text=t("minigames.scratch.pending_footer",
-                                bet=i18n.fmt_num(bet, decimals=0), currency=currency))
-        await interaction.response.send_message(embed=embed, view=view)
-        message = await interaction.original_response()
-        game.message = message
-        game.active_view = view
-        view.message = message
+        async with self._opening_round(self.scratchcard_games, game, "scratchcard"):
+            view = ScratchcardView(self, game)
+            embed = discord.Embed(
+                title=t("minigames.scratch.title"),
+                description=("# " + scratch_grid_text(game.grid, hidden=True) + "\n\n"
+                             + t("minigames.scratch.reveal_prompt")),
+                color=discord.Color.gold(),
+            )
+            embed.set_footer(text=t("minigames.scratch.pending_footer",
+                                    bet=i18n.fmt_num(bet, decimals=0), currency=currency))
+            await interaction.response.send_message(embed=embed, view=view)
+        await self._bind_opening(interaction, game, view)
 
     def _settle_scratchcard_finances(
         self,
@@ -2315,13 +2376,13 @@ class MiniGamesCog(
         g.players.append(PlayerState(user_id=interaction.user.id))
         self.games[cid] = g
 
-        view = LobbyView(self, g)
-        await interaction.response.send_message(embed=self.lobby_embed(g), view=view)
-        sent = await interaction.original_response()
-        g.lobby_message_id = sent.id
-        g.lobby_message = sent  # 存參考，之後都用 .edit() 不 fetch，user-install 才穩
-        g.active_view = view
-        view.message = sent
+        try:
+            view = LobbyView(self, g)
+            await interaction.response.send_message(embed=self.lobby_embed(g), view=view)
+        except (Exception, asyncio.CancelledError):
+            self.games.pop(cid, None)
+            raise
+        await self._bind_opening(interaction, g, view)
 
     # -----------------------------
     # Tower 遊戲
@@ -2377,38 +2438,6 @@ class MiniGamesCog(
             await interaction.response.send_message(t("minigames.tower.err.already_playing"), ephemeral=True)
             return False
 
-        success, balance_before, balance_after = mutate_balance_atomic(
-            guild_id,
-            interaction.user.id,
-            -bet,
-        )
-        if not success:
-            await interaction.response.send_message(
-                t("minigames.tower.err.insufficient", bet=i18n.fmt_num(bet, decimals=0), currency=currency),
-                ephemeral=True)
-            return False
-        self._log_economy_history(
-            guild_id,
-            interaction.user.id,
-            "Tower 下注",  # i18n: skip (stored tx data)
-            -bet,
-            f"下注 {bet:,.0f} {currency}",  # i18n: skip (stored tx data)
-        )
-        queue_economy_audit_log(
-            "tower_bet",
-            guild_id=guild_id,
-            actor=interaction.user,
-            interaction=interaction,
-            currency=currency,
-            amount=bet,
-            balance_before=balance_before,
-            balance_after=balance_after,
-            detail=f"Tower game started with bet {bet:,.0f} {currency}.",
-            color=0xE67E22,
-        )
-        if guild_id != GLOBAL_GUILD_ID:
-            record_transaction(guild_id)
-
         game = TowerGame(
             user_id=interaction.user.id,
             channel_id=interaction.channel_id,
@@ -2417,16 +2446,22 @@ class MiniGamesCog(
             current_level=1,
             grid=create_tower_grid(),
         )
-        self.tower_games[key] = game
+        if not self._charge_bet(
+            interaction, guild_id, bet,
+            "Tower 下注",  # i18n: skip (stored tx data)
+            "tower_bet",
+            f"下注 {bet:,.0f} {currency}",  # i18n: skip (stored tx data)
+        ):
+            await interaction.response.send_message(
+                t("minigames.tower.err.insufficient", bet=i18n.fmt_num(bet, decimals=0), currency=currency),
+                ephemeral=True)
+            return False
 
-        embed = self._tower_embed(game, phase="pick")
-        view = TowerGameView(self, game)
-        await interaction.response.edit_message(embed=embed, view=view)
-        msg = await interaction.original_response()
-        game.message_id = msg.id
-        game.message = msg
-        game.active_view = view
-        view.message = msg
+        async with self._opening_round(self.tower_games, game, "tower"):
+            embed = self._tower_embed(game, phase="pick")
+            view = TowerGameView(self, game)
+            await interaction.response.edit_message(embed=embed, view=view)
+        await self._bind_opening(interaction, game, view)
         return True
 
     def _tower_embed(self, game: TowerGame, phase: str = "pick") -> discord.Embed:
@@ -2760,6 +2795,15 @@ class MiniGamesCog(
 
         guild_id = resolve_game_guild_id(interaction, use_global)
         currency = get_currency_name(guild_id)
+        game = HighLowGame(
+            user_id=interaction.user.id,
+            channel_id=interaction.channel_id,
+            guild_id=guild_id,
+            bet=float(bet),
+            current_rank=random.randint(1, 13),
+            current_suit=random.choice(BJ_SUITS),
+            pot=float(bet),
+        )
         if not self._charge_bet(
             interaction, guild_id, float(bet),
             "比大小下注", "highlow_bet",  # i18n: skip (stored tx data)
@@ -2772,23 +2816,10 @@ class MiniGamesCog(
                 ephemeral=True,
             )
 
-        game = HighLowGame(
-            user_id=interaction.user.id,
-            channel_id=interaction.channel_id,
-            guild_id=guild_id,
-            bet=float(bet),
-            current_rank=random.randint(1, 13),
-            current_suit=random.choice(BJ_SUITS),
-            pot=float(bet),
-        )
-        self.highlow_games[key] = game
-
-        view = HighLowView(self, game)
-        await interaction.response.send_message(embed=self._highlow_embed(game), view=view)
-        sent = await interaction.original_response()
-        game.message = sent
-        game.active_view = view
-        view.message = sent
+        async with self._opening_round(self.highlow_games, game, "highlow"):
+            view = HighLowView(self, game)
+            await interaction.response.send_message(embed=self._highlow_embed(game), view=view)
+        await self._bind_opening(interaction, game, view)
 
     def _highlow_embed(self, game: HighLowGame, result_text: str = "") -> discord.Embed:
         currency = get_currency_name(game.guild_id)
@@ -2959,6 +2990,17 @@ class MiniGamesCog(
 
         guild_id = resolve_game_guild_id(interaction, use_global)
         currency = get_currency_name(guild_id)
+        deck = bj_new_deck()
+        game = BlackjackGame(
+            user_id=interaction.user.id,
+            channel_id=interaction.channel_id,
+            guild_id=guild_id,
+            bet=float(bet),
+            deck=deck,
+        )
+        game.player_hand = [deck.pop(), deck.pop()]
+        game.dealer_hand = [deck.pop(), deck.pop()]
+        immediate = bj_is_blackjack(game.player_hand) or bj_is_blackjack(game.dealer_hand)
         if not self._charge_bet(
             interaction, guild_id, float(bet),
             "21點下注", "blackjack_bet",  # i18n: skip (stored tx data)
@@ -2971,35 +3013,19 @@ class MiniGamesCog(
                 ephemeral=True,
             )
 
-        deck = bj_new_deck()
-        game = BlackjackGame(
-            user_id=interaction.user.id,
-            channel_id=interaction.channel_id,
-            guild_id=guild_id,
-            bet=float(bet),
-            deck=deck,
-        )
-        game.player_hand = [deck.pop(), deck.pop()]
-        game.dealer_hand = [deck.pop(), deck.pop()]
-        self.blackjack_games[key] = game
-
-        # 任一方 Blackjack：立即結算
-        if bj_is_blackjack(game.player_hand) or bj_is_blackjack(game.dealer_hand):
-            await interaction.response.send_message(embed=discord.Embed(
-                title=t("minigames.blackjack.title"),
-                description=t("minigames.blackjack.dealing"),
-                color=discord.Color.blue()))
-            sent = await interaction.original_response()
-            game.message = sent
+        async with self._opening_round(self.blackjack_games, game, "blackjack"):
+            if immediate:
+                view = None
+                await interaction.response.send_message(embed=discord.Embed(
+                    title=t("minigames.blackjack.title"), description=t("minigames.blackjack.dealing"),
+                    color=discord.Color.blue()))
+            else:
+                view = BlackjackView(self, game)
+                await interaction.response.send_message(embed=await self._bj_embed(game, reveal=False), view=view)
+        if immediate:
             await self._bj_settle(interaction, game, view=None, immediate=True)
-            return
-
-        view = BlackjackView(self, game)
-        await interaction.response.send_message(embed=await self._bj_embed(game, reveal=False), view=view)
-        sent = await interaction.original_response()
-        game.message = sent
-        game.active_view = view
-        view.message = sent
+        else:
+            await self._bind_opening(interaction, game, view)
 
     async def _bj_embed(self, game: BlackjackGame, reveal: bool, result_text: str = "", color: Optional[discord.Color] = None) -> discord.Embed:
         currency = get_currency_name(game.guild_id)
@@ -3139,7 +3165,9 @@ class MiniGamesCog(
                            currency=currency)
         embed = await self._bj_embed(game, reveal=True, result_text=result, color=color)
 
-        if interaction is not None and not interaction.response.is_done():
+        if immediate:
+            await interaction.edit_original_response(embed=embed, view=None)
+        elif interaction is not None and not interaction.response.is_done():
             await interaction.response.edit_message(embed=embed, view=None)
         elif game.message is not None:
             try:
@@ -3206,24 +3234,44 @@ class MiniGamesCog(
         return embed
 
     async def edit_lobby_message(self, interaction: discord.Interaction, g: Game):
+        async with g.lock:
+            if g.started or g.closing:
+                return
+            try:
+                message = g.lobby_message or getattr(interaction, "message", None)
+                if message is None and g.lobby_message_id and hasattr(interaction.channel, "fetch_message"):
+                    message = await interaction.channel.fetch_message(g.lobby_message_id)
+                    if g.started or g.closing:
+                        return
+                if message is None:
+                    raise RuntimeError("Missing Big2 lobby message")
+                await self._edit_game_message(g, message, embed=self.lobby_embed(g), view=LobbyView(self, g))
+                return
+            except (Exception, asyncio.CancelledError) as exc:
+                # The old view can no longer time out. If start() already charged the
+                # stakes while the edit was pending, it owns the table and any refund.
+                release = not g.started and not g.closing and self.games.get(g.channel_id) is g
+                if release:
+                    g.closing = True
+                    self.games.pop(g.channel_id)
+                    if g.active_view is not None:
+                        g.active_view.stop()
+                        g.active_view = None
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                log(f"Big2 lobby update failed: {type(exc).__name__}", module_name="MiniGames", level=logging.WARNING)
+                if not release:
+                    return
         try:
-            if g.lobby_message is not None:
-                view = LobbyView(self, g)
-                await self._edit_game_message(g, g.lobby_message, embed=self.lobby_embed(g), view=view)
-                return
-            if g.lobby_message_id is None:
-                return
-            channel = interaction.channel
-            if hasattr(channel, "fetch_message"):
-                msg = await channel.fetch_message(g.lobby_message_id)
-                g.lobby_message = msg
-                view = LobbyView(self, g)
-                await self._edit_game_message(g, msg, embed=self.lobby_embed(g), view=view)
-        except Exception:
+            await interaction.followup.send(
+                t("minigames.bigtwo.err.table_update_failed") + "\n" + t("minigames.bigtwo.table_cancelled"),
+                ephemeral=True,
+            )
+        except discord.HTTPException:
             pass
 
     async def join(self, interaction: discord.Interaction, g: Game):
-        if g.started:
+        if g.started or g.closing:
             return await interaction.response.send_message(t("minigames.bigtwo.err.already_started"), ephemeral=True)
         if any(p.user_id == interaction.user.id for p in g.players):
             return await interaction.response.send_message(t("minigames.bigtwo.err.already_joined"), ephemeral=True)
@@ -3237,7 +3285,7 @@ class MiniGamesCog(
     async def start(self, interaction: discord.Interaction, g: Game):
         if interaction.user.id != g.owner_id:
             return await interaction.response.send_message(t("minigames.err.host_only_start"), ephemeral=True)
-        if g.started:
+        if g.started or g.closing:
             return await interaction.response.send_message(t("minigames.bigtwo.err.already_started_short"), ephemeral=True)
         if len(g.players) < 2:
             return await interaction.response.send_message(t("minigames.bigtwo.err.need_two"), ephemeral=True)
@@ -3266,71 +3314,59 @@ class MiniGamesCog(
                     t("minigames.bigtwo.err.charge_failed"),
                     ephemeral=True,
                 )
-            for p in g.players:
-                balance_before, balance_after = settlements[p.user_id]
-                self._log_economy_history(
-                    g.guild_id,
-                    p.user_id,
-                    "大老二下注",  # i18n: skip (stored tx data)
-                    -g.stake,
-                    f"房主 {g.owner_id} 開局，下注 {g.stake:,.0f} {currency}",  # i18n: skip (stored tx data)
-                )
-                queue_economy_audit_log(
-                    "big2_bet",
-                    guild_id=g.guild_id,
-                    actor=interaction.user,
-                    target=self._resolve_audit_user(g.guild_id, p.user_id),
-                    interaction=interaction,
-                    currency=currency,
-                    amount=g.stake,
-                    balance_before=balance_before,
-                    balance_after=balance_after,
-                    detail=f"Collected Big2 stake from player {p.user_id}.",
-                    color=0xF39C12,
-                )
-            if g.guild_id != GLOBAL_GUILD_ID:
-                record_transaction(g.guild_id)
-
-        # 發牌：每人 13 張，若規則必出 3♦ 則保證至少一人手上有 3♦（重發至多 10 次）
-        deck = [Card(r, s) for r in RANKS for s in SUITS]
-        for _ in range(10):
-            random.shuffle(deck)
-            for i, p in enumerate(g.players):
-                p.hand = sorted(deck[i * 13 : (i + 1) * 13], key=lambda c: c.power)
-                p.passed = False
-                p.finished = False
-            if not g.rules.must_start_with_3d or any(_has_3d(p.hand) for p in g.players):
-                break
-
         g.started = True
-        g.first_trick = True
-        g.reset_trick()
-
-        # 先手：有 3♦ 的人先出（用 _has_3d 判斷）
-        g.turn_index = 0
-        if g.rules.must_start_with_3d:
-            for idx, p in enumerate(g.players):
-                if _has_3d(p.hand):
-                    g.turn_index = idx
-                    break
-        else:
-            g.turn_index = g.index_of(g.owner_id) if g.index_of(g.owner_id) >= 0 else 0
-
-        # 用已存的 lobby_message 編輯，不 fetch，user-install 才穩
-        await interaction.response.send_message(t("minigames.bigtwo.started"), ephemeral=True)
         try:
-            if g.lobby_message is not None:
-                view = TableView(self, g)
-                await self._edit_game_message(g, g.lobby_message, embed=self.table_embed(g), view=view)
-            elif g.lobby_message_id is not None and hasattr(interaction.channel, "fetch_message"):
-                msg = await interaction.channel.fetch_message(g.lobby_message_id)
-                g.lobby_message = msg
-                view = TableView(self, g)
-                await self._edit_game_message(g, msg, embed=self.table_embed(g), view=view)
-            else:
-                await interaction.followup.send(t("minigames.bigtwo.err.no_table_message"), ephemeral=True)
-        except Exception:
-            await interaction.followup.send(t("minigames.bigtwo.err.table_update_failed"), ephemeral=True)
+            if g.stake > 0:
+                self._record_big2_bets(interaction, g, settlements, currency)
+            deal_big2(g)
+            message = g.lobby_message or getattr(interaction, "message", None)
+            if message is None and g.lobby_message_id and hasattr(interaction.channel, "fetch_message"):
+                message = await interaction.channel.fetch_message(g.lobby_message_id)
+            if message is None:
+                raise RuntimeError("Missing Big2 table message")
+            async with g.lock:
+                await self._edit_game_message(g, message, embed=self.table_embed(g), view=TableView(self, g))
+        except (Exception, asyncio.CancelledError) as error:
+            g.closing = True
+            self.games.pop(g.channel_id, None)
+            if g.active_view is not None:
+                g.active_view.stop()
+            refunded = await self.refund_big2_stakes(g, reason_detail="Opening table failed.")
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            log(f"Big2 opening failed: {type(error).__name__}", module_name="MiniGames", level=logging.WARNING)
+            result = t("minigames.bigtwo.err.table_update_failed")
+            if g.stake:
+                result += "\n" + t("minigames.bigtwo.opening_refunded" if refunded else "minigames.bigtwo.payment_pending")
+            return await interaction.response.send_message(result, ephemeral=True)
+        # A failed private acknowledgement cannot undo a successfully delivered table.
+        await interaction.response.send_message(t("minigames.bigtwo.started"), ephemeral=True)
+
+    def _record_big2_bets(self, interaction, g, settlements, currency):
+        for p in g.players:
+            balance_before, balance_after = settlements[p.user_id]
+            self._log_economy_history(
+                g.guild_id,
+                p.user_id,
+                "大老二下注",  # i18n: skip (stored tx data)
+                -g.stake,
+                f"房主 {g.owner_id} 開局，下注 {g.stake:,.0f} {currency}",  # i18n: skip (stored tx data)
+            )
+            queue_economy_audit_log(
+                "big2_bet",
+                guild_id=g.guild_id,
+                actor=interaction.user,
+                target=self._resolve_audit_user(g.guild_id, p.user_id),
+                interaction=interaction,
+                currency=currency,
+                amount=g.stake,
+                balance_before=balance_before,
+                balance_after=balance_after,
+                detail=f"Collected Big2 stake from player {p.user_id}.",
+                color=0xF39C12,
+            )
+        if g.guild_id != GLOBAL_GUILD_ID:
+            record_transaction(g.guild_id)
 
     def table_embed(self, g: Game) -> discord.Embed:
         if g.is_game_over() and g.finish_order:
@@ -3351,8 +3387,9 @@ class MiniGamesCog(
                 currency = get_currency_name(g.guild_id)
                 embed.add_field(
                     name=t("minigames.bigtwo.field.prize"),
-                    value=t("minigames.bigtwo.prize_line", user=f"<@{winner_id}>",
-                            prize=i18n.fmt_num(prize, decimals=0), currency=currency),
+                    value=(t("minigames.bigtwo.prize_line", user=f"<@{winner_id}>",
+                             prize=i18n.fmt_num(prize, decimals=0), currency=currency)
+                           if g.stake_paid else t("minigames.bigtwo.payment_pending")),
                     inline=False,
                 )
             embed.set_footer(text=t("minigames.bigtwo.over_footer"))
@@ -3385,109 +3422,48 @@ class MiniGamesCog(
         embed.set_footer(text=t("minigames.bigtwo.table_footer"))
         return embed
 
-    def refund_big2_stakes(self, g: Game, *, reason_detail: str) -> bool:
-        """把已收取但還沒結算的大老二賭注退還給全部玩家。
-
-        開局時每位玩家都會先被扣掉底注（見 start 的扣款區塊），獎金則要等
-        update_table_message() 判定分出勝負才發放。中途把牌局丟掉（房主按
-        「結束」或 view 超時）而不退款，等於把所有人的錢憑空銷毀，房主還能
-        重複操作來燒別人的餘額。
-
-        回傳是否真的退了款；stake 為 0 或已結算過都會回傳 False。
-        """
-        if g.stake <= 0 or g.stake_paid or not g.players:
+    async def refund_big2_stakes(self, g: Game, *, reason_detail: str) -> bool:
+        if g.stake <= 0 or g.stake_paid or not g.players or (g.is_game_over() and g.finish_order):
             return False
-        # 和發獎金共用 stake_paid 旗標，確保退款與發獎二選一且各自只做一次。
-        g.stake_paid = True
-        currency = get_currency_name(g.guild_id)
-        try:
-            settlements = mutate_balances_atomic(
-                g.guild_id,
-                {p.user_id: g.stake for p in g.players},
-            )
-        except Exception as exc:
-            g.stake_paid = False  # 沒退成功就讓後續路徑還有機會補退
-            log(f"Big2 stake refund failed for channel {g.channel_id}: {exc}",
-                level=logging.ERROR, module_name="MiniGames")
-            return False
-
-        for p in g.players:
-            balance_before, balance_after = settlements[p.user_id]
-            self._log_economy_history(
-                g.guild_id,
-                p.user_id,
-                "大老二退還",  # i18n: skip (stored tx data)
-                g.stake,
-                f"牌局未完成，退還底注 {g.stake:,.0f} {currency}",  # i18n: skip (stored tx data)
-            )
-            queue_economy_audit_log(
-                "big2_refund",
-                guild_id=g.guild_id,
-                target=self._resolve_audit_user(g.guild_id, p.user_id),
-                currency=currency,
-                amount=g.stake,
-                balance_before=balance_before,
-                balance_after=balance_after,
-                detail=reason_detail,
-                color=0x95A5A6,
-            )
-        if g.guild_id != GLOBAL_GUILD_ID:
-            record_transaction(g.guild_id)
-        return True
+        g.stake_paid = await self._issue_credit(
+            g.settlement_id, g.guild_id, "big2_refund", {p.user_id: g.stake for p in g.players},
+            "大老二退還", reason_detail,  # i18n: skip (stored tx data)
+        )
+        return g.stake_paid
 
     async def update_table_message(self, channel: discord.abc.Messageable, g: Game):
+        game_over = g.is_game_over() and bool(g.finish_order)
         try:
-            game_over = g.is_game_over() and g.finish_order
-            if game_over and g.stake > 0 and g.finish_order and not g.stake_paid:
-                # 賭注局：獎金發給冠軍（只發一次）
-                g.stake_paid = True
-                winner_id = g.finish_order[0]
-                prize = g.stake * len(g.players)
-                currency = get_currency_name(g.guild_id)
-                balance_before = get_balance(g.guild_id, winner_id)
-                add_balance(g.guild_id, winner_id, prize)
-                balance_after = get_balance(g.guild_id, winner_id)
-                self._log_economy_history(
-                    g.guild_id,
-                    winner_id,
-                    "大老二獎金",  # i18n: skip (stored tx data)
-                    prize,
-                    f"冠軍獎金，{len(g.players)} 人局，底注 {g.stake:,.0f} {currency}",  # i18n: skip (stored tx data)
-                )
-                queue_economy_audit_log(
-                    "big2_payout",
-                    guild_id=g.guild_id,
-                    target=self._resolve_audit_user(g.guild_id, winner_id),
-                    currency=currency,
-                    amount=prize,
-                    balance_before=balance_before,
-                    balance_after=balance_after,
-                    detail=f"Big2 payout sent to winner {winner_id}.",
-                    color=0xF1C40F,
-                    extra_fields=[
-                        ("Winner", f"<@{winner_id}>", False),
-                        ("Stake / Player", f"{g.stake:,.0f} {currency}", True),
-                        ("Players", str(len(g.players)), True),
-                    ],
-                )
-                if g.guild_id != GLOBAL_GUILD_ID:
-                    record_transaction(g.guild_id)
+            if game_over:
+                g.closing = True
+                if g.stake > 0 and not g.stake_paid:
+                    winner_id = g.finish_order[0]
+                    g.stake_paid = await self._issue_credit(
+                        g.settlement_id, g.guild_id, "big2_payout", {winner_id: g.stake * len(g.players)},
+                        "大老二獎金",  # i18n: skip (stored tx data)
+                        f"Big2 winner {winner_id}, players={len(g.players)}, stake={g.stake}.",
+                    )
+            message = g.lobby_message
+            if message is None and g.lobby_message_id and hasattr(channel, "fetch_message"):
+                message = await channel.fetch_message(g.lobby_message_id)
+            if message is None:
+                raise RuntimeError("Missing Big2 table message")
             view = None if game_over else TableView(self, g)
-            if g.lobby_message is not None:
-                await self._edit_game_message(g, g.lobby_message, embed=self.table_embed(g), view=view)
-                if game_over:
-                    self.games.pop(g.channel_id, None)
-                return
-            if g.lobby_message_id is None:
-                return
-            if hasattr(channel, "fetch_message"):
-                msg = await channel.fetch_message(g.lobby_message_id)
-                g.lobby_message = msg
-                await self._edit_game_message(g, msg, embed=self.table_embed(g), view=view)
-                if game_over:
-                    self.games.pop(g.channel_id, None)
-        except Exception:
-            pass
+            await self._edit_game_message(g, message, embed=self.table_embed(g), view=view)
+        except (Exception, asyncio.CancelledError) as exc:
+            # The old view has already been stopped; it cannot refund on timeout.
+            if not game_over:
+                g.closing = True
+                await self.refund_big2_stakes(g, reason_detail="Big2 table could not be updated.")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            log(f"Big2 table update failed: {type(exc).__name__}", module_name="MiniGames", level=logging.WARNING)
+        finally:
+            if g.closing:
+                if self.games.get(g.channel_id) is g:
+                    self.games.pop(g.channel_id)
+                if g.active_view:
+                    g.active_view.stop()
 
     # -----------------------------
     # DOOM Command

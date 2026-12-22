@@ -42,6 +42,7 @@
         "action_empty": "アクションを空にすることはできません。",
         "action_too_long": "アクションは最大 500 文字にすることができます。",
         "bot_missing_perms": "ボットに権限がありません: {perms}",
+        "save_conflict": "設定が変更されたか、保存に失敗しました。設定を開き直して再試行してください。",
         "cannot_bypass_everyone": "⚠️ @everyone をバイパスリストに追加することはできません。",
         "modal_not_int": "⚠️ トリガー数と時間ウィンドウは両方とも整数である必要があります。",
         "rule_limit_reached": "⚠️ AntiBeast は AutoMod ルールを作成できませんでした。このサーバーは Discord の AutoMod ルールの制限に達しました。使用されていない AutoMod ルールを削除するか、古い AntiBeast ルールを削除して、再試行してください。",

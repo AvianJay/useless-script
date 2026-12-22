@@ -57,6 +57,84 @@ class FakeInteraction:
         self.edits.append(payload)
 
 
+class DSizeBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def test_legacy_invalid_settings_are_safe_and_zero_drop_is_valid(self):
+        for key, invalid, default in (
+            ("dsize_max", None, 30),
+            ("dsize_max", -10, 30),
+            ("dsize_surgery_percent", 120, 10),
+            ("dsize_surgery_max", 0, 10),
+            ("dsize_drop_item_chance", "invalid", 5),
+            ("dsize_drop_item_chance", 0, 0),
+        ):
+            with self.subTest(key=key, value=invalid), patch.object(dsize, "get_server_config", return_value=invalid):
+                self.assertEqual(dsize._numeric_setting(123, key), default)
+
+    async def test_minimum_size_side_effect_completes_before_daily_use_is_consumed(self):
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        interaction = FakeInteraction()
+        data = {(123, 7, "dsize_anti_surgery"): today}
+
+        def read(gid, uid, key, default=None):
+            return data.get((gid, uid, key), default)
+
+        def write(gid, uid, key, value):
+            data[gid, uid, key] = value
+
+        with (
+            patch.object(dsize, "get_server_config", return_value=1),
+            patch.object(dsize, "get_user_data", side_effect=read),
+            patch.object(dsize, "set_user_data", side_effect=write),
+            patch.object(dsize, "interaction_uses_guild_scope", return_value=True),
+            patch.object(dsize, "process_checkin", return_value=(False, 1, False, None, 0)),
+            patch.object(dsize, "percent_random", return_value=False),
+            patch.object(dsize, "log"),
+        ):
+            with patch.object(dsize.random, "randint", side_effect=ValueError("fixture")), self.assertRaises(ValueError):
+                await dsize.dsize.callback(interaction)
+            self.assertNotIn((123, 7, "last_dsize"), data)
+            await dsize.dsize.callback(interaction)
+        self.assertEqual(data[123, 7, "last_dsize"], today)
+        self.assertEqual(data[123, 7, "last_dsize_size"], -1)
+        self.assertEqual(data[0, 7, "dsize_statistics"]["total_uses"], 1)
+        self.assertEqual(interaction.response.messages[0]["embed"].fields[0].name, "-1 cm")
+
+    async def test_minimum_size_battle_with_both_side_effects_finishes_once(self):
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        challenger = FakeInteraction()
+        challenger.user.name = "challenger"
+        challenger.response = AsyncMock()
+        opponent = types.SimpleNamespace(id=9, bot=False, display_name="Other", mention="<@9>")
+        challenger.guild.get_member = lambda _: opponent
+        message = types.SimpleNamespace(edit=AsyncMock())
+        accept = types.SimpleNamespace(
+            guild=challenger.guild, user=opponent, response=AsyncMock(), followup=AsyncMock(),
+            edit_original_response=AsyncMock(), original_response=AsyncMock(return_value=message),
+        )
+        accept.response.is_done = lambda: True
+        data = {(123, uid, "dsize_anti_surgery"): today for uid in (7, 9)}
+        with (
+            patch.object(dsize, "user_using_dsize_battle", set()) as busy,
+            patch.object(dsize, "get_server_config", return_value=1),
+            patch.object(dsize, "get_user_data", side_effect=lambda g, u, k, d=None: data.get((g, u, k), d)),
+            patch.object(dsize, "set_user_data", side_effect=lambda g, u, k, v: data.__setitem__((g, u, k), v)),
+            patch.object(dsize, "interaction_uses_guild_scope", return_value=True),
+            patch.object(dsize, "process_checkin", return_value=(False, 1, False, None, 0)),
+            patch.object(dsize, "log"),
+        ):
+            await dsize.dsize_battle(challenger, opponent)
+            view = challenger.response.send_message.await_args.kwargs["view"]
+            await view.confirm.callback(accept)
+            await view.confirm.callback(accept)
+            self.assertFalse(busy)
+        accept.followup.send.assert_not_awaited()
+        message.edit.assert_awaited_once()
+        for uid in (7, 9):
+            self.assertEqual(data[123, uid, "last_dsize_size"], -1)
+            self.assertEqual(data[123, uid, "dsize_history"][-1]["size"], -1)
+            self.assertEqual(data[0, uid, "dsize_statistics"]["total_uses"], 1)
+
+
 class DSizeScalpelTests(unittest.IsolatedAsyncioTestCase):
     async def test_scalpel_uses_same_final_size_for_record_display_and_history(self):
         today = datetime.now(timezone(timedelta(hours=8))).date()

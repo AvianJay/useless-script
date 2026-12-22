@@ -644,6 +644,102 @@ class LyraLikePlayer(FakePlayer):
 
 
 class ReviewRegressionTests(MusicSessionTestCase):
+    async def test_stop_aborts_if_playback_was_replaced_during_ack(self):
+        replacement = FakePlayer(self.voice, self.guild, current=make_track("new"))
+
+        async def replace():
+            self.guild.voice_client = replacement
+            music.sessions[self.guild.id] = music.MusicSession(self.guild.id)
+
+        reply = await self.cog.op_stop(self.guild, self.owner, ack=replace)
+        self.assertFalse(reply.ok)
+        self.assertFalse(music.get_session(self.guild.id).closing)
+        self.player.stop.assert_not_awaited()
+        replacement.stop.assert_not_awaited()
+        replacement.destroy.assert_not_awaited()
+
+    async def test_stop_rechecks_owner_inside_lock(self):
+        listener = self.join(2)
+        async with self.cog._lock_for(self.guild.id):
+            task = asyncio.create_task(self.cog.op_stop(self.guild, self.owner))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.session.owner_id = listener.id
+        self.assertEqual((await task).code, "not_dj")
+        self.player.stop.assert_not_awaited()
+        self.assertTrue((await self.cog.op_stop(self.guild, listener)).ok)
+        self.player.destroy.assert_awaited_once()
+
+    async def test_late_events_cannot_affect_a_replacement_player(self):
+        old = FakePlayer(self.voice, self.guild, current=make_track("old"))
+        self.player.current = make_track("current")
+        self.session.skip_votes.add(5)
+        next_track = make_track("next")
+        self.session.queue.add(next_track)
+        await self.cog._on_lyra_track_start_impl(old, old.current)
+        await self.cog.on_lyra_track_exception(old, old.current, "stale")
+        await self.cog._on_lyra_track_stuck_impl(old, old.current, 10000)
+        old.current = None
+        await self.cog._on_lyra_track_end_impl(old, None, "finished")
+        self.assertEqual(self.session.skip_votes, {5})
+        self.assertIsNone(self.session.last_error)
+        self.assertEqual(list(self.session.queue), [next_track])
+        old.play.assert_not_awaited()
+        self.cog._schedule_panel.assert_not_called()
+
+    async def test_stuck_event_rechecks_session_after_waiting_for_lock(self):
+        self.player.current = make_track("track")
+        self.session.queue.add(make_track("next"))
+        async with self.cog._lock_for(self.guild.id):
+            task = asyncio.create_task(self.cog._on_lyra_track_stuck_impl(self.player, self.player.current, 10000))
+            await asyncio.sleep(0)
+            music.sessions[self.guild.id] = music.MusicSession(self.guild.id)
+        await task
+        self.assertEqual(len(self.session.queue), 1)
+        self.player.play.assert_not_awaited()
+
+    async def test_failed_radio_reconnects_restore_normal_playback_and_clear_presence(self):
+        self.session.radio_station = "listenmoe"
+        self.player.get_tracks = AsyncMock(return_value=[])
+        self.cog._radio_last_announced[self.guild.id] = "old"
+        self.assertFalse(self.cog._presence_snapshot(self.guild.id).active)
+        with patch.object(music, "RADIO_RETRY_DELAYS", (0, 0, 0)):
+            await self.cog._on_lyra_track_end_impl(self.player, None, "loadFailed")
+        self.assertEqual(self.player.get_tracks.await_count, 3)
+        self.assertIsNone(self.session.radio_station)
+        self.assertNotIn(self.guild.id, self.cog._radio_last_announced)
+        self.assertIsNotNone(self.session.idle_deadline)
+        self.assertEqual(self.session.active_notice()[0], "music.notice.radio_interrupted")
+        self.assertIsNone(self.cog._precheck_add(self.guild, self.owner))
+        self.assertFalse(self.cog._presence_snapshot(self.guild.id).active)
+
+    async def test_radio_retries_are_single_flight_and_resume_on_success(self):
+        self.session.radio_station = "listenmoe"
+        stream = make_track("live", stream=True)
+        self.player.get_tracks = AsyncMock(side_effect=[[], [stream]])
+        with patch.object(music, "RADIO_RETRY_DELAYS", (0, 0, 0)), \
+                patch.object(self.cog, "_ensure_radio_listener") as listen:
+            await asyncio.gather(*(self.cog._on_lyra_track_end_impl(self.player, None, "finished") for _ in range(2)))
+        self.assertEqual(self.player.get_tracks.await_count, 2)
+        self.player.play.assert_awaited_once_with(stream)
+        self.assertIs(self.player.current, stream)
+        self.assertEqual(self.session.radio_station, "listenmoe")
+        self.assertTrue(self.cog._presence_snapshot(self.guild.id).active)
+        listen.assert_called_once_with("listenmoe")
+
+    async def test_late_radio_recovery_cannot_play_after_replacement(self):
+        self.session.radio_station = "listenmoe"
+        self.player.get_tracks = AsyncMock()
+        with patch.object(music, "RADIO_RETRY_DELAYS", (0,)):
+            async with self.cog._lock_for(self.guild.id):
+                task = asyncio.create_task(self.cog._on_lyra_track_end_impl(self.player, None, "finished"))
+                await asyncio.sleep(0)
+                self.assertTrue(self.session.radio_recovering)
+                self.guild.voice_client = FakePlayer(self.voice, self.guild, current=make_track("new"))
+            await task
+        self.player.get_tracks.assert_not_awaited()
+        self.assertFalse(self.session.radio_recovering)
+
     async def test_failed_jump_preserves_current_queue_votes_and_history(self):
         current, old = make_track("playing"), make_track("old")
         player = LyraLikePlayer(self.voice, self.guild, current=current)

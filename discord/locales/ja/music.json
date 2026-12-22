@@ -68,6 +68,7 @@
         "panel_expired": "⌛ このプレイヤーパネルは古くなっています。最新のパネルか `/music now-playing` を使ってください",
         "pause_failed": "❌ 一時停止に失敗しました: {error}",
         "jump_failed": "❌ 指定した曲を再生できませんでした。曲はスキップされていません。",
+        "session_changed": "再生セッションまたはボイスチャンネルが変わったため、停止をキャンセルしました。",
         "previous_failed": "❌ 前の曲を再生できませんでした",
         "queue_empty": "❌ キューは空です",
         "queue_full": "❌ キューがいっぱいです（上限 {limit} 曲）",
@@ -219,6 +220,7 @@
         "owner_transferred": "🤝 {previous} が {user} にセッションを譲渡しました",
         "owner_transferred_auto": "🔄 {previous} が退出したため、{user} がオーナーになりました",
         "track_failed": "⚠️ {title} を再生できませんでした: {error}",
+        "radio_interrupted": "⚠️ {station} に再接続できず、ラジオモードを終了しました。再び曲を追加できます。",
         "track_stuck": "⚠️ {title} が止まったため次の曲へスキップしました"
     },
     "panel": {

@@ -39,6 +39,7 @@
         "action_empty": "action 不能是空的。",
         "action_too_long": "action 最多 500 個字。",
         "bot_missing_perms": "機器人缺少權限：{perms}",
+        "save_conflict": "設定已變更或儲存失敗，請重新開啟設定再試一次。",
         "cannot_bypass_everyone": "⚠️ 不能把 @everyone 加入繞過清單。",
         "modal_not_int": "⚠️ 觸發次數與時間窗口都必須是整數。",
         "rule_limit_reached": "⚠️ AntiBeast 無法建立 AutoMod 規則：這個伺服器的 Discord AutoMod 規則數量已達上限。請先刪除不需要的 AutoMod 規則，或移除舊的 AntiBeast 規則後再試。",

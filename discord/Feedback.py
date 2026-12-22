@@ -13,6 +13,12 @@ from i18n import t
 # 解析，欄位「名稱」只是顯示文字。
 
 
+def _add_feedback_text(embed: discord.Embed, label: str, text: str) -> None:
+    # Preserve the ID at fields[0] on submissions and keep the full modal input.
+    for start in range(0, len(text), 1024):
+        embed.add_field(name=label if start == 0 else "\u200b", value=text[start:start + 1024], inline=False)
+
+
 class ReplyFeedbackView(i18n.I18nView):
     def __init__(self):
         super().__init__(timeout=None)
@@ -49,9 +55,8 @@ class ReplyFeedbackView(i18n.I18nView):
                     embed = discord.Embed(
                         title=t("feedback.embed.reply_title", locale=recipient_locale),
                         color=discord.Color.green())
-                    embed.add_field(
-                        name=t("feedback.embed.reply_content", locale=recipient_locale),
-                        value=self.reply_input.value, inline=False)
+                    _add_feedback_text(embed, t("feedback.embed.reply_content", locale=recipient_locale),
+                                       self.reply_input.value)
                     embed.timestamp = datetime.now(timezone.utc)
                     embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)
                     embed.set_footer(text=t("feedback.embed.reply_footer", locale=recipient_locale))
@@ -98,9 +103,8 @@ class FeedbackCog(commands.Cog):
                 embed.add_field(
                     name=t("feedback.embed.user_id", locale=i18n.SOURCE_LOCALE),
                     value=interaction.user.id, inline=False)
-                embed.add_field(
-                    name=t("feedback.embed.content", locale=i18n.SOURCE_LOCALE),
-                    value=self.feedback_input.value, inline=False)
+                _add_feedback_text(embed, t("feedback.embed.content", locale=i18n.SOURCE_LOCALE),
+                                   self.feedback_input.value)
                 embed.timestamp = datetime.now(timezone.utc)
                 to_show_name = f"{interaction.user.display_name} ({interaction.user.name})" if interaction.user.display_name != interaction.user.name else interaction.user.name
                 embed.set_author(name=to_show_name, icon_url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)

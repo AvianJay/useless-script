@@ -71,6 +71,7 @@
         "panel_expired": "⌛ This player panel is outdated — use the latest one or `/music now-playing`",
         "pause_failed": "❌ Failed to pause: {error}",
         "jump_failed": "❌ Couldn't play the selected track. No tracks were skipped.",
+        "session_changed": "The session or voice channel changed. The stop request was cancelled.",
         "previous_failed": "❌ Couldn't play the previous track",
         "queue_empty": "❌ The queue is empty",
         "queue_full": "❌ The queue is full (limit {limit})",
@@ -227,6 +228,7 @@
         "owner_transferred": "🤝 {previous} handed the session to {user}",
         "owner_transferred_auto": "🔄 {previous} left, so {user} is now the owner",
         "track_failed": "⚠️ Couldn't play {title}: {error}",
+        "radio_interrupted": "⚠️ Could not reconnect to {station}. Radio mode ended. You can queue music again.",
         "track_stuck": "⚠️ {title} got stuck, so it was skipped"
     },
     "panel": {

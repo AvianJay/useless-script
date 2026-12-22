@@ -7,6 +7,7 @@ from globalenv import bot, start_bot, get_server_config, set_server_config, get_
 from logger import log
 import logging
 import asyncio
+from weakref import WeakValueDictionary
 
 import i18n
 from i18n import t
@@ -14,19 +15,43 @@ from i18n import t
 
 ignore = {}
 IGNORE_WINDOW_SECONDS = 30
+_notification_locks = WeakValueDictionary()
 
-def ignore_user(user_id: int):
-    ignore[user_id] = time.time()
 
-def is_ignored(user_id: int) -> bool:
-    # 避免重複觸發通知
-    ts = ignore.get(user_id)
-    if ts is None:
-        return False
-    if time.time() - ts > IGNORE_WINDOW_SECONDS:
-        ignore.pop(user_id, None)
-        return False
-    return True
+def _expire_ignores():
+    now = time.monotonic()
+    for key, deadline in list(ignore.items()):
+        if deadline <= now:
+            ignore.pop(key, None)
+
+
+def _notice_key(guild_id, user_id, action, until):
+    if until is not None:
+        # Match the precision of the deadline returned in the gateway event.
+        until = until.replace(microsecond=until.microsecond // 1000 * 1000)
+    return guild_id, user_id, action, until
+
+
+def ignore_user(user_id: int, guild_id: int, action: str, *, until=None):
+    """Reserve one matching gateway notification, never all actions for a user."""
+    _expire_ignores()
+    key = _notice_key(guild_id, user_id, action, until)
+    ignore[key] = time.monotonic() + IGNORE_WINDOW_SECONDS
+    return key
+
+
+def forget_ignore(key):
+    ignore.pop(key, None)
+
+
+def is_ignored(user_id: int, guild_id: int, action: str, *, until=None) -> bool:
+    _expire_ignores()
+    key = _notice_key(guild_id, user_id, action, until)
+    return ignore.pop(key, None) is not None
+
+
+def _notification_lock(guild_id, user_id):
+    return _notification_locks.setdefault((guild_id, user_id), asyncio.Lock())
 
 
 
@@ -138,6 +163,24 @@ class ResponseAppealView(i18n.I18nView):
         self.stop()
 
 
+async def _appeal_error(guild_id, user):
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        return t("moderationnotify.msg.guild_not_found")
+    if user.id in get_server_config(guild_id, "appeal_blacklist", []):
+        return t("moderationnotify.msg.appeal_blacklisted_hint")
+    member = guild.get_member(user.id)
+    if member is not None:
+        return None if member.is_timed_out() else t("moderationnotify.msg.not_muted")
+    try:
+        ban = await guild.fetch_ban(user)
+    except discord.NotFound:
+        return t("moderationnotify.msg.not_banned")
+    except (discord.HTTPException, OSError):
+        return t("common.err.generic")
+    return None if ban is not None else t("moderationnotify.msg.not_banned")
+
+
 class AppealView(i18n.I18nView):
     def __init__(self):
         super().__init__(timeout=None)
@@ -151,10 +194,15 @@ class AppealView(i18n.I18nView):
             async def on_submit(self, modal_interaction: discord.Interaction):
                 message = interaction.message  # 直接使用 interaction.message (DM 中也能用)
                 guild_id = int(message.embeds[0].fields[0].value)  # 機器約定：DM 通知的 fields[0] 是伺服器 ID
+                await modal_interaction.response.defer(ephemeral=True, thinking=True)
+                error = await _appeal_error(guild_id, modal_interaction.user)
+                if error:
+                    await modal_interaction.edit_original_response(content=error)
+                    return
                 appeal_channel_id = get_server_config(guild_id, "user_appeal_channel")
                 appeal_channel = bot.get_channel(appeal_channel_id) if appeal_channel_id else None
                 if not appeal_channel:
-                    await modal_interaction.response.send_message(t("moderationnotify.msg.appeal_channel_missing"), ephemeral=True)
+                    await modal_interaction.edit_original_response(content=t("moderationnotify.msg.appeal_channel_missing"))
                     return
                 # 申訴 embed 發到伺服器的申訴頻道（guild 共享），以伺服器語言渲染。
                 # 機器約定：fields[0] 是用戶 ID、fields[1] 是伺服器 ID。
@@ -172,8 +220,12 @@ class AppealView(i18n.I18nView):
                 embed.set_author(name=modal_interaction.user.display_name, icon_url=modal_interaction.user.display_avatar.url)
                 with i18n.use_locale(guild_loc):
                     response_view = ResponseAppealView()
-                await appeal_channel.send(embed=embed, view=response_view)
-                await modal_interaction.response.send_message(t("moderationnotify.msg.appeal_submitted"), ephemeral=True)
+                try:
+                    await appeal_channel.send(embed=embed, view=response_view)
+                except discord.HTTPException:
+                    await modal_interaction.edit_original_response(content=t("common.err.generic"))
+                    return
+                await modal_interaction.edit_original_response(content=t("moderationnotify.msg.appeal_submitted"))
                 for child in origself.children:
                     child.disabled = True
                 await interaction.edit_original_response(view=origself)
@@ -181,37 +233,17 @@ class AppealView(i18n.I18nView):
         # check if banned or muted
         message = interaction.message  # 直接使用 interaction.message (DM 中也能用)
         guild_id = int(message.embeds[0].fields[0].value)  # 機器約定：DM 通知的 fields[0] 是伺服器 ID
-        guild = bot.get_guild(guild_id)
-        if not guild:
-            await interaction.response.send_message(t("moderationnotify.msg.guild_not_found"), ephemeral=True)
+        error = await _appeal_error(guild_id, interaction.user)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True)
             return
-        # 舊的私訊按鈕在被加入黑名單後仍然存在，送出前要再檢查一次
-        if interaction.user.id in get_server_config(guild_id, "appeal_blacklist", []):
-            await interaction.response.send_message(t("moderationnotify.msg.appeal_blacklisted_hint"), ephemeral=True)
-            return
-        if guild.get_member(interaction.user.id) is None:
-            if not guild.fetch_ban(interaction.user.id):
-                await interaction.response.send_message(t("moderationnotify.msg.not_banned"), ephemeral=True)
-                return
-        if guild.get_member(interaction.user.id):
-            if not guild.get_member(interaction.user.id).is_timed_out():
-                await interaction.response.send_message(t("moderationnotify.msg.not_muted"), ephemeral=True)
-                return
         await interaction.response.send_modal(AppealModal())
 
 async def notify_user(user: discord.User, guild: discord.Guild, action: str, reason: str = None, end_time=None, moderator: discord.Member = None):
     en_action = ch2en_map.get(action, action.lower())
     if not get_server_config(guild.id, f"notify_user_on_{en_action}", True):
         return
-    if guild.get_member(user.id) is None:
-        # user is not in the guild, check if they are banned
-        try:
-            ban_entry = await guild.fetch_ban(user)
-            if ban_entry:
-                # already banned
-                return
-        except discord.NotFound:
-            return
+    # A confirmed kick/ban arrives after the member has already left the cache.
     # 私訊通知以收件人語言渲染（listener 呼叫時沒有 interaction scope）
     loc = i18n.resolve_locale(user_id=user.id, guild_id=guild.id)
     if en_action in _KNOWN_ACTIONS:
@@ -261,60 +293,73 @@ async def notify_user(user: discord.User, guild: discord.Guild, action: str, rea
         log(f"Could not DM {user}", level=logging.ERROR, module_name="ModerationNotify", guild=guild)
 
 
+async def _recent_action(member, *, until=None):
+    """Match recent audit evidence, never attribute an unrelated member update."""
+    guild = member.guild
+    if not guild.me or not guild.me.guild_permissions.view_audit_log:
+        return None
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=IGNORE_WINDOW_SECONDS)
+    joined = getattr(member, "joined_at", None)
+    if joined and joined > cutoff:
+        cutoff = joined
+    try:
+        async for entry in guild.audit_logs(limit=12, after=cutoff, oldest_first=False):
+            if getattr(entry.target, "id", None) != member.id:
+                continue
+            if until is None:
+                if entry.action in (discord.AuditLogAction.kick, discord.AuditLogAction.ban):
+                    return entry
+            elif entry.action == discord.AuditLogAction.member_update:
+                deadline = getattr(getattr(entry, "after", None), "timed_out_until", None)
+                if deadline and abs((deadline - until).total_seconds()) < 1:
+                    return entry
+    except (discord.HTTPException, OSError) as error:
+        log(f"Audit lookup failed: {type(error).__name__}", level=logging.WARNING,
+            module_name="ModerationNotify", guild=guild)
+    return None
+
+
 @bot.event
 async def on_member_remove(member: discord.Member):
-    if member.bot:
-        return
-    if is_ignored(member.id):
-        return
     guild = member.guild
-    # check bot permissions
-    if not guild.me.guild_permissions.view_audit_log:
+    if member.bot or not guild.me or not guild.me.guild_permissions.view_audit_log:
         return
-    try:
-        async for entry in guild.audit_logs(limit=1):
-            if entry.target.id != member.id:
-                continue
-
-            if entry.action == discord.AuditLogAction.kick:  # kick
-                if not get_server_config(guild.id, "notify_user_on_kick", True):
-                    return
-                await notify_user(member, guild, "kick", entry.reason, moderator=entry.user)
-            elif entry.action == discord.AuditLogAction.ban:  # ban
-                if not get_server_config(guild.id, "notify_user_on_ban", True):
-                    return
-                await notify_user(member, guild, "ban", entry.reason, moderator=entry.user)
-            else:
-                pass
-    except Exception as e:
-        log(f"Error fetching audit logs: {e}", level=logging.ERROR, module_name="ModerationNotify", guild=guild)
+    # The audit entry can appear shortly after the removal event.
+    async with _notification_lock(guild.id, member.id):
+        entry = await _recent_action(member)
+        if entry is None:
+            await asyncio.sleep(1)
+            entry = await _recent_action(member)
+        if entry is None:
+            return  # A voluntary departure is not a punishment.
+        action = "kick" if entry.action == discord.AuditLogAction.kick else "ban"
+        if getattr(entry, "user_id", None) in (None, guild.me.id) and is_ignored(member.id, guild.id, action):
+            return
+        await notify_user(member, guild, action, entry.reason, moderator=entry.user)
 
 
-# timeout
 @bot.event
 async def on_member_update(before, after):
-    if after.bot:
+    guild = after.guild
+    until = after.timed_out_until
+    if after.bot or before.timed_out_until == until:
         return
-    if not get_server_config(after.guild.id, "notify_user_on_mute", True):
-        return
-    if is_ignored(after.id):
-        return
-    if before.timed_out_until != after.timed_out_until and after.timed_out_until is not None:
-        # 檢查database的值避免重複
-        if get_user_data(after.guild.id, after.id, "muted_until") == after.timed_out_until.isoformat():
+    async with _notification_lock(guild.id, after.id):
+        if until is None:
+            if get_user_data(guild.id, after.id, "muted_until"):
+                set_user_data(guild.id, after.id, "muted_until", None)
             return
-        if after.timed_out_until <= datetime.now(timezone.utc):
+        if until <= datetime.now(timezone.utc) or is_ignored(after.id, guild.id, "mute", until=until):
             return
-        set_user_data(after.guild.id, after.id, "muted_until", after.timed_out_until.isoformat())
-        guild = after.guild
-        try:
-            async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.member_update):
-                if entry.target.id == after.id:
-                    end_time = after.timed_out_until.astimezone(timezone(timedelta(hours=8)))  # 台灣時間
-                    await notify_user(after, guild, "mute", entry.reason, end_time, moderator=entry.user)
-        except Exception as e:
-            log(f"Error fetching audit logs: {e}", level=logging.ERROR, module_name="ModerationNotify", guild=guild)
-            await notify_user(after, guild, "mute", None, after.timed_out_until)
+        if not get_server_config(guild.id, "notify_user_on_mute", True):
+            return
+        if get_user_data(guild.id, after.id, "muted_until") == until.isoformat():
+            return
+        entry = await _recent_action(after, until=until)
+        sent = await notify_user(after, guild, "mute", entry.reason if entry else None,
+                                 until, moderator=entry.user if entry else None)
+        if sent is not None:
+            set_user_data(guild.id, after.id, "muted_until", until.isoformat())
 
 
 class ModerationNotify(commands.Cog):

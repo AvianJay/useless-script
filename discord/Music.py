@@ -53,6 +53,7 @@ NOTICE_TTL_SECONDS = 180              # 面板通知顯示多久
 MAX_QUEUE_SIZE = 500
 HISTORY_LIMIT = 30
 MAX_CONSECUTIVE_FAILURES = 3
+RADIO_RETRY_DELAYS = (1, 2, 4)
 AUTOPLAY_BATCH = 3
 VOLUME_STEP = 10
 LOAD_TIMEOUT_SECONDS = 20
@@ -477,6 +478,7 @@ class MusicSession:
     history: deque = field(default_factory=lambda: deque(maxlen=HISTORY_LIMIT))
     loop_mode: LoopMode = LoopMode.OFF
     radio_station: Optional[str] = None
+    radio_recovering: bool = False
     autoplay: bool = False
     locked: bool = False
     filter_preset: str = "off"
@@ -1190,6 +1192,7 @@ class Music(commands.GroupCog,
             bot=bot,
             config=config,
             snapshot_provider=self._presence_snapshot,
+            guild_ids_provider=lambda: tuple(sessions),
             channel_provider=self._presence_channel,
         )
         music_presence.set_manager(self._presence)
@@ -1208,6 +1211,14 @@ class Music(commands.GroupCog,
             lock = asyncio.Lock()
             self._locks[guild_id] = lock
         return lock
+
+    @staticmethod
+    def _current_playback(guild, player, session: MusicSession) -> bool:
+        """An event/operation captured before a wait must still own this guild's player."""
+        return (
+            get_session(guild.id) is session and not session.closing
+            and getattr(guild, "voice_client", player) is player
+        )
 
     @staticmethod
     def _guild_locale(guild_id: int):
@@ -1280,7 +1291,7 @@ class Music(commands.GroupCog,
         snapshot_cls = music_presence.PlaybackSnapshot
         station = self._get_station(session.radio_station)
         track = getattr(player, "current", None)
-        if station is None and track is None:
+        if track is None:
             return snapshot_cls(guild_id=guild_id, listeners=listeners)
         paused = bool(getattr(player, "is_paused", False))
         state = music_presence.STATE_PAUSED if paused else music_presence.STATE_PLAYING
@@ -1691,6 +1702,8 @@ class Music(commands.GroupCog,
             return False
 
         self._cancel_pending_restore(guild.id)
+        if getattr(guild, "voice_client", player) is not player:
+            return True  # This restore was superseded. Never tear down its replacement.
         session = get_session(guild.id)
         if session is not None:
             # 先標記關閉：TrackException 與 TrackEnd(loadFailed) 會在不同 task 裡先後抵達，
@@ -2109,7 +2122,9 @@ class Music(commands.GroupCog,
             return
         try:
             async with i18n.guild_scope(guild_id):
-                await self._disconnect(guild, reason="empty")
+                async with self._lock_for(guild_id):
+                    if guild.voice_client is player and not self._human_members(player.channel):
+                        await self._disconnect(guild, reason="empty")
         except Exception as e:
             log(f"Auto-leave failed: {e}", level=logging.ERROR, module_name="Music", guild=guild)
 
@@ -2141,14 +2156,19 @@ class Music(commands.GroupCog,
         guild = self.bot.get_guild(guild_id)
         if session is None or session.closing or guild is None:
             return
-        if session.idle_task is asyncio.current_task():
-            session.idle_task = None
+        if session.idle_task is not asyncio.current_task():
+            return
         player = guild.voice_client
         if session.radio_station or (player is not None and getattr(player, "current", None) is not None):
             return
         try:
             async with i18n.guild_scope(guild_id):
-                await self._disconnect(guild, reason="idle")
+                async with self._lock_for(guild_id):
+                    if (self._current_playback(guild, player, session)
+                            and session.idle_task is asyncio.current_task()
+                            and not session.radio_station and getattr(player, "current", None) is None):
+                        session.idle_task = None
+                        await self._disconnect(guild, reason="idle")
         except Exception as e:
             log(f"Idle leave failed: {e}", level=logging.ERROR, module_name="Music", guild=guild)
 
@@ -2183,15 +2203,17 @@ class Music(commands.GroupCog,
         restore_hint: bool = False,
     ):
         """統一的清理方法：取消計時器、收掉面板、移除工作階段。"""
-        if self._cancel_pending_restore(guild_id) is not None:
+        registered = sessions.get(guild_id)
+        if session is None:
+            session = registered
+        if registered is session and self._cancel_pending_restore(guild_id) is not None:
             # 還原的工作階段在穩定確認前就結束了（例如有人按停止）：保存的狀態已經用掉，
             # 不清掉的話下次啟動又會自動還原一次。還原失敗與關機都會先取消待確認的還原，不會走到這裡。
             if not set_server_config(guild_id, MUSIC_SAVED_STATE_KEY, None):
                 log("Failed to clear the consumed music saved state", level=logging.WARNING, module_name="Music")
-        self._cancel_empty_channel_timer(guild_id)
-        registered = sessions.get(guild_id)
-        if session is None:
-            session = registered
+        if registered is session:
+            self._cancel_empty_channel_timer(guild_id)
+            self._radio_last_announced.pop(guild_id, None)
         if registered is session and session is not None:
             sessions.pop(guild_id, None)
             self._presence_anchors.pop(guild_id, None)
@@ -2218,7 +2240,6 @@ class Music(commands.GroupCog,
             session.panel_view = None
             if view is not None:
                 view.stop()
-        self._radio_last_announced.pop(guild_id, None)
         if radio_station:
             try:
                 await self._stop_radio_listener_if_unused(radio_station)
@@ -2978,21 +2999,52 @@ class Music(commands.GroupCog,
         self._presence_sync(guild.id)
 
     async def _recover_radio_stream(self, guild, player, session: MusicSession, station: RadioStation) -> None:
-        started_at = session.track_started_at
-        if started_at and time.time() - started_at > 30:
-            session.consecutive_failures = 0
-        session.consecutive_failures += 1
-        if session.consecutive_failures > MAX_CONSECUTIVE_FAILURES + 2:
-            log("Radio stream keeps failing; leaving the voice channel", level=logging.WARNING, module_name="Music", guild=guild)
-            await self._disconnect(guild, reason="disconnected")
+        def still_interrupted():
+            return (self._current_playback(guild, player, session)
+                    and session.radio_station == station.key and getattr(player, "current", None) is None)
+
+        if session.radio_recovering or not still_interrupted():
             return
+        session.radio_recovering = True
         try:
-            await asyncio.sleep(1)
-            if session.closing or session.radio_station != station.key:
-                return
-            await self._play_radio_stream(player, station)
-        except Exception as e:
-            log(f"Radio stream reconnect failed: {e}", level=logging.ERROR, module_name="Music", guild=guild)
+            if session.track_started_at and time.time() - session.track_started_at > 30:
+                session.consecutive_failures = 0
+            self._presence_sync(guild.id)
+            for delay in RADIO_RETRY_DELAYS:
+                # Leave the lock free while backing off: a stop or station switch wins.
+                await asyncio.sleep(delay)
+                async with self._lock_for(guild.id):
+                    if not still_interrupted():
+                        return
+                    if session.consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        break
+                    session.consecutive_failures += 1
+                    try:
+                        await asyncio.wait_for(self._play_radio_stream(player, station), timeout=LOAD_TIMEOUT_SECONDS)
+                    except Exception as error:
+                        log(f"Radio reconnect failed ({type(error).__name__})", level=logging.WARNING,
+                            module_name="Music", guild=guild)
+                        continue
+                    if not self._current_playback(guild, player, session) or session.radio_station != station.key:
+                        return
+                    if getattr(player, "current", None) is not None:
+                        session.track_started_at = time.time()
+                        self._ensure_radio_listener(station.key)
+                        self._schedule_panel(guild.id)
+                        return
+            async with self._lock_for(guild.id):
+                if not still_interrupted():
+                    return
+                session.radio_station = None
+                session.consecutive_failures = 0
+                session.track_started_at = None
+                session.set_notice("music.notice.radio_interrupted", station=station.display_name)
+                self._radio_last_announced.pop(guild.id, None)
+                self._presence_anchor(guild.id, None)
+                self._enter_idle(guild, session)
+                await self._stop_radio_listener_if_unused(station.key)
+        finally:
+            session.radio_recovering = False
 
     async def _listen_moe_loop(self, station_key: str = "listenmoe"):
         gateway = LISTEN_MOE_GATEWAYS[station_key]
@@ -3309,10 +3361,12 @@ class Music(commands.GroupCog,
             await self._on_lyra_track_start_impl(player, track)
 
     async def _on_lyra_track_start_impl(self, player: lava_lyra.Player, track: Optional[lava_lyra.Track]):
-        await self._confirm_restore_started(player, track)
         guild = player.guild
         session = get_session(guild.id)
-        if session is None or session.closing:
+        if session is None or not self._current_playback(guild, player, session):
+            return
+        await self._confirm_restore_started(player, track)
+        if not self._current_playback(guild, player, session):
             return
         session.skip_votes.clear()
         session.track_started_at = time.time()
@@ -3333,11 +3387,11 @@ class Music(commands.GroupCog,
 
     @commands.Cog.listener()
     async def on_lyra_track_exception(self, player: lava_lyra.Player, track: Optional[lava_lyra.Track], exception: Any):
-        if not player:
+        if not player or getattr(player.guild, "voice_client", player) is not player:
             return
         error = str(exception) if exception else "Unknown Lavalink track exception"
         session = get_session(player.guild.id)
-        if session is not None:
+        if session is not None and not session.closing:
             session.last_error = _truncate(error, 200)
         pending = self._pending_restores.get(player.guild.id)
         if pending and pending.player is player:
@@ -3358,10 +3412,11 @@ class Music(commands.GroupCog,
         guild = player.guild
         log(f"Track stuck for {threshold} ms", level=logging.WARNING, module_name="Music", guild=guild)
         session = get_session(guild.id)
-        if session is None or session.closing or session.radio_station or track is None:
+        if session is None or track is None or not self._current_playback(guild, player, session):
             return
         async with self._lock_for(guild.id):
-            if getattr(player, "current", None) is not track or session.closing:
+            if (not self._current_playback(guild, player, session)
+                    or session.radio_station or getattr(player, "current", None) is not track):
                 return
             session.set_notice("music.notice.track_stuck", title=_track_title(track, 60))
             if not await self._play_next(guild, player, session):
@@ -3389,10 +3444,7 @@ class Music(commands.GroupCog,
             return
 
         session = get_session(guild_id)
-        if session is None or session.closing:
-            return
-        voice_client = getattr(guild, "voice_client", None)
-        if voice_client is not None and voice_client is not player:
+        if session is None or not self._current_playback(guild, player, session):
             return  # 已被換掉的播放器（例如還原改用其他節點重試）送來的遲到事件
 
         try:
@@ -3405,7 +3457,8 @@ class Music(commands.GroupCog,
             # stopped / replaced / cleanup 由觸發它們的指令自己處理下一步
             if reason_key.endswith("finished"):
                 async with self._lock_for(guild_id):
-                    if session.closing or getattr(player, "current", None) is not None:
+                    if (not self._current_playback(guild, player, session)
+                            or session.radio_station or getattr(player, "current", None) is not None):
                         return
                     session.consecutive_failures = 0
                     session.tracks_played += 1
@@ -3414,14 +3467,16 @@ class Music(commands.GroupCog,
 
             if reason_key.endswith("loadfailed"):
                 async with self._lock_for(guild_id):
-                    if session.closing or getattr(player, "current", None) is not None:
+                    if (not self._current_playback(guild, player, session)
+                            or session.radio_station or getattr(player, "current", None) is not None):
                         return
                     log(f"Track failed to load: {session.last_error or 'unknown error'}", level=logging.WARNING, module_name="Music", guild=guild)
                     await self._handle_track_failure(guild, player, session, track)
         finally:
             # 播完、跳過到沒有下一首、停止都會經過這裡（已離開伺服器鎖）：
             # player.current 此時是下一首或 None，同步後隊列播完就會清除活動狀態
-            self._presence_sync(guild_id)
+            if self._current_playback(guild, player, session):
+                self._presence_sync(guild_id)
 
     # ========== 操作前置檢查 ==========
 
@@ -3815,8 +3870,17 @@ class Music(commands.GroupCog,
             if error.code == "not_dj":
                 error.content = f"{error.content}\n{t('music.err.stop_vote_hint')}"
             return error
+        channel_id = player.channel.id
         await ack()
-        await self._disconnect(guild, reason="stopped", actor_id=getattr(member, "id", None))
+        async with self._lock_for(guild.id):
+            if (not self._current_playback(guild, player, session)
+                    or getattr(getattr(player, "channel", None), "id", None) != channel_id):
+                return _fail("no_session", t("music.err.session_changed"))
+            actor = guild.get_member(member.id) or member
+            _, _, _, error = self._control_context(guild, actor, need_dj=True, allow_admin_remote=True)
+            if error:
+                return error
+            await self._disconnect(guild, reason="stopped", actor_id=member.id)
         return Reply(content=t("music.msg.stopped"))
 
     async def op_skip(self, guild, member, *, ack: AckCallback = _noop) -> Reply:

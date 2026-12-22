@@ -1,6 +1,8 @@
 ﻿import asyncio
+import copy
 import logging
 import time
+from weakref import WeakValueDictionary
 
 import discord
 from discord import app_commands
@@ -68,6 +70,47 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._trigger_history: dict[tuple[int, int], list[float]] = {}
+        self._guild_locks = WeakValueDictionary()
+
+    def _guild_lock(self, guild_id: int) -> asyncio.Lock:
+        return self._guild_locks.setdefault(guild_id, asyncio.Lock())
+
+    def _save_sync_fields(self, guild_id: int, synced: dict, **edits) -> dict:
+        # An API call may have overlapped an unrelated settings change. Merge
+        # only the Discord state and fields explicitly edited by this operation.
+        current = self._get_config(guild_id)
+        current.update(rule_id=synced.get("rule_id"),
+                       everyone_mention_before=synced.get("everyone_mention_before"))
+        current.update(edits)
+        if not set_server_config(guild_id, "antibeast", current):
+            raise RuntimeError(t("common.err.generic"))
+        return current
+
+    async def _change_bypass(self, guild, role, *, reason, add_only=False):
+        async with self._guild_lock(guild.id):
+            config = self._get_config(guild.id)
+            roles = config["bypass_roles"]
+            removed = role.id in roles
+            if add_only and (removed or not config["enabled"]):
+                return False, config
+            if removed:
+                roles.remove(role.id)
+            else:
+                roles.append(role.id)
+            if config["enabled"]:
+                await self._sync_rule(guild, config, enabled=True, create_if_missing=True, reason=reason)
+            latest = self._get_config(guild.id)["bypass_roles"]
+            if removed and role.id in latest:
+                latest.remove(role.id)
+            elif not removed and role.id not in latest:
+                latest.append(role.id)
+            return not removed, self._save_sync_fields(guild.id, config, bypass_roles=latest)
+
+    async def ensure_bypass(self, guild, role) -> bool:
+        added, _ = await self._change_bypass(
+            guild, role, reason=f"MentionLimit auto-added an AntiBeast bypass: {role.id}", add_only=True,
+        )
+        return added
 
     @staticmethod
     def _default_config() -> dict:
@@ -308,6 +351,9 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
         enabled: bool,
         reason: str,
     ) -> tuple[discord.AutoModRule | None, bool]:
+        if (not enabled and not config.get("enabled") and not config.get("rule_id")
+                and config.get("everyone_mention_before") is None):
+            return None, False
         missing = self._required_bot_permissions(guild)
         if missing:
             raise AntiBeastPermissionError(t("antibeast.err.bot_missing_perms", perms=i18n.join_list(missing)))
@@ -325,8 +371,9 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             everyone_changed = await self._set_everyone_mention(guild, True, reason=reason)
         else:
             restore = config.get("everyone_mention_before")
-            restore_enabled = bool(restore) if restore is not None else False
-            everyone_changed = await self._set_everyone_mention(guild, restore_enabled, reason=reason)
+            everyone_changed = False
+            if restore is not None:
+                everyone_changed = await self._set_everyone_mention(guild, bool(restore), reason=reason)
             rule = await self._sync_rule(
                 guild,
                 config,
@@ -602,22 +649,18 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
     async def toggle(self, interaction: discord.Interaction, enable: bool = None):
         await interaction.response.defer(ephemeral=True)
 
-        config = self._get_config(interaction.guild.id)
-        enabled = not config["enabled"] if enable is None else enable
         reason = f"AntiBeast toggled by {interaction.user} ({interaction.user.id})"
 
         try:
-            rule, everyone_changed = await self._apply_state(
-                interaction.guild,
-                config,
-                enabled=enabled,
-                reason=reason,
-            )
+            async with self._guild_lock(interaction.guild.id):
+                config = self._get_config(interaction.guild.id)
+                enabled = not config["enabled"] if enable is None else enable
+                rule, everyone_changed = await self._apply_state(interaction.guild, config, enabled=enabled, reason=reason)
+                self._save_sync_fields(interaction.guild.id, config, enabled=enabled)
         except Exception as error:
             await self._send_sync_error(interaction, error)
             return
 
-        set_server_config(interaction.guild.id, "antibeast", config)
         rule_text = t("antibeast.toggle.rule_id", rule_id=rule.id) if rule else t("antibeast.toggle.no_rule")
         everyone_text = t("antibeast.toggle.everyone_updated") if everyone_changed else t("antibeast.toggle.everyone_unchanged")
         log(
@@ -642,30 +685,14 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             return
 
         await interaction.response.defer(ephemeral=True)
-        config = self._get_config(interaction.guild.id)
-        bypass_roles = config["bypass_roles"]
-        if role.id in bypass_roles:
-            bypass_roles.remove(role.id)
-            removed = True
-        else:
-            bypass_roles.append(role.id)
-            removed = False
-
-        if config["enabled"]:
+        try:
             reason = f"AntiBeast bypass updated by {interaction.user} ({interaction.user.id})"
-            try:
-                await self._sync_rule(
-                    interaction.guild,
-                    config,
-                    enabled=True,
-                    create_if_missing=True,
-                    reason=reason,
-                )
-            except Exception as error:
-                await self._send_sync_error(interaction, error)
-                return
+            added, config = await self._change_bypass(interaction.guild, role, reason=reason)
+            removed = not added
+        except Exception as error:
+            await self._send_sync_error(interaction, error)
+            return
 
-        set_server_config(interaction.guild.id, "antibeast", config)
         log(
             f"AntiBeast bypass list {'removed' if removed else 'added'} {role.name} ({role.id})",
             module_name="AntiBeast",
@@ -740,7 +767,6 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             changed = True
 
         kick_config = self._normalize_kick_config(kick_config)
-        config["kick"] = kick_config
 
         if not kick_config["enabled"]:
             status = t("antibeast.config.trigger_disabled", scope=self._format_action_scope(kick_config))
@@ -751,18 +777,31 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
 
         prefix = t("mentionlimit.settings.updated") if changed else t("mentionlimit.settings.current")
 
-        def persist(actor):
-            set_server_config(interaction.guild.id, "antibeast", config)
+        async def persist(actor):
+            if not changed:
+                return True
+            async with self._guild_lock(interaction.guild.id):
+                current = self._get_config(interaction.guild.id)
+                if current["kick"] != config["kick"]:
+                    return False
+                current["kick"] = kick_config
+                if not set_server_config(interaction.guild.id, "antibeast", current):
+                    return False
             log(
                 f"AntiBeast trigger action settings updated: {kick_config}",
                 module_name="AntiBeast",
                 guild=interaction.guild,
                 user=actor,
             )
+            return True
 
         if action_analysis is not None and action_analysis["requires_confirmation"]:
             async def confirm_action(confirm_interaction: discord.Interaction, confirmed: dict):
-                persist(confirm_interaction.user)
+                if not await persist(confirm_interaction.user):
+                    await confirm_interaction.response.edit_message(
+                        content=t("antibeast.err.save_conflict"), view=None, embed=None,
+                    )
+                    return
                 await confirm_interaction.response.edit_message(
                     content=prefix + "\n" + t("antibeast.settings.trigger_line", status=status),
                     embed=Moderate.build_action_preview_embed(
@@ -785,7 +824,9 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             )
             return
 
-        persist(interaction.user)
+        if not await persist(interaction.user):
+            await interaction.response.send_message(t("antibeast.err.save_conflict"), ephemeral=True)
+            return
         response_kwargs = {
             "content": prefix + "\n" + t("antibeast.settings.trigger_line", status=status),
             "ephemeral": True,
@@ -804,7 +845,6 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
     async def list_config(self, interaction: discord.Interaction):
         config = self._get_config(interaction.guild.id)
         embed = self._build_config_embed(interaction.guild, config)
-        set_server_config(interaction.guild.id, "antibeast", config)
         await interaction.response.send_message(
             embed=embed,
             ephemeral=True,
@@ -812,17 +852,21 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
         )
 
     async def _sync_enabled_guild_state(self, guild: discord.Guild, *, reason: str) -> bool:
-        config = self._get_config(guild.id)
-        if not config["enabled"]:
-            return False
-
         try:
-            await self._apply_state(
-                guild,
-                config,
-                enabled=True,
-                reason=reason,
-            )
+            async with self._guild_lock(guild.id):
+                config = self._get_config(guild.id)
+                if not config["enabled"] or getattr(guild, "unavailable", False) is True:
+                    return False
+                previous_roles = set(config["bypass_roles"])
+                await self._apply_state(guild, config, enabled=True, reason=reason)
+                # Remove only roles that disappeared during resolution. Replacing
+                # the entire list would also remove newly added bypass roles.
+                removed = previous_roles.difference(config["bypass_roles"])
+                edits = {}
+                if removed:
+                    latest = self._get_config(guild.id)["bypass_roles"]
+                    edits["bypass_roles"] = [role_id for role_id in latest if role_id not in removed]
+                self._save_sync_fields(guild.id, config, **edits)
         except Exception as error:
             log(
                 f"AntiBeast role rule sync failed: {error}",
@@ -832,7 +876,6 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
             )
             return False
 
-        set_server_config(guild.id, "antibeast", config)
         return True
 
     @commands.Cog.listener()
@@ -868,22 +911,23 @@ class AntiBeast(commands.GroupCog, name=app_commands.locale_str("antibeast", i18
 
     async def _on_automod_action_impl(self, execution: discord.AutoModAction):
         guild = execution.guild
-        config = self._get_config(guild.id)
-        kick_config = config["kick"]
-        if not config["enabled"] or not kick_config["enabled"]:
-            return
-
-        previous_rule_id = config.get("rule_id")
-        is_antibeast_execution = await self._is_antibeast_execution(execution, config)
-        if config.get("rule_id") != previous_rule_id:
-            set_server_config(guild.id, "antibeast", config)
-        if not is_antibeast_execution:
-            return
+        async with self._guild_lock(guild.id):
+            config = self._get_config(guild.id)
+            if not config["enabled"] or not config["kick"]["enabled"]:
+                return
+            previous_rule_id = config.get("rule_id")
+            matched = await self._is_antibeast_execution(execution, config)
+            if config.get("rule_id") != previous_rule_id:
+                config = self._save_sync_fields(guild.id, config)
+            else:
+                config = self._get_config(guild.id)
+            kick_config = config["kick"]
+            if not matched or not config["enabled"] or not kick_config["enabled"]:
+                return
 
         if kick_config["only_everyone_here"] and not self._execution_mentions_everyone_or_here(execution):
             return
 
-        set_server_config(guild.id, "antibeast", config)
         trigger_count = self._record_trigger(guild.id, execution.user_id, kick_config)
         if trigger_count < kick_config["threshold"]:
             return
@@ -919,6 +963,7 @@ class AntiBeastSetupView(i18n.I18nView):
         self.cog = cog
         self.owner = owner
         self.guild = guild
+        self._original = copy.deepcopy(config)
         self.config = config
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -1022,12 +1067,18 @@ class AntiBeastSetupView(i18n.I18nView):
         reason = f"AntiBeast setup enabled by {interaction.user} ({interaction.user.id})"
 
         try:
-            await self.cog._apply_state(
-                self.guild,
-                self.config,
-                enabled=True,
-                reason=reason,
-            )
+            async with self.cog._guild_lock(self.guild.id):
+                current = self.cog._get_config(self.guild.id)
+                editable = ("enabled", "bypass_roles", "kick")
+                if any(current[key] != self._original[key] for key in editable):
+                    await interaction.followup.send(t("antibeast.err.save_conflict"), ephemeral=True)
+                    return
+                current.update(bypass_roles=self.config["bypass_roles"], kick=self.config["kick"])
+                await self.cog._apply_state(self.guild, current, enabled=True, reason=reason)
+                self.config = self.cog._save_sync_fields(
+                    self.guild.id, current, enabled=True,
+                    bypass_roles=current["bypass_roles"], kick=current["kick"],
+                )
         except Exception as error:
             await self.cog._send_sync_error(interaction, error)
             return
@@ -1046,7 +1097,6 @@ class AntiBeastSetupView(i18n.I18nView):
                     ),
                     inline=False,
                 )
-        set_server_config(self.guild.id, "antibeast", self.config)
         log(
             "AntiBeast enabled via setup",
             module_name="AntiBeast",

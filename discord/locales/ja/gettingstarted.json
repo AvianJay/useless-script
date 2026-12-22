@@ -240,6 +240,7 @@
         "remove": "削除"
     },
     "compound": {
+        "announcement_editor": "処分通知のテンプレートと案件番号の書式は `/moderation-message-format` またはウェブパネルで編集してください。",
         "unavailable_title": "この設定を開けません"
     },
     "dm": {
@@ -252,6 +253,7 @@
         "manage_guild_required": "サーバーの管理権限を持つメンバーのみがクイック セットアップを開くことができます。",
         "not_setup_owner": "このセットアップ フローを開いたメンバー、およびサーバーの管理権限を持つメンバーのみがこれを使用できます。",
         "save_failed": "サーバー設定の保存に失敗しました。",
+        "setting_changed": "設定が変更されたか、対象を特定できません。一覧に戻って選び直してください。",
         "trigger_failed": "設定は保存されましたが、ライブで適用するとエラーが発生しました。",
         "value_too_large": "値は {maximum} を超えることはできません。",
         "value_too_small": "値を {minimum} 未満にすることはできません。"

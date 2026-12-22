@@ -475,21 +475,46 @@ def _get_unban_time(guild_id: int, user_id: int) -> str | None:
     return get_user_data(guild_id, user_id, "unban_time")
 
 
+async def _kick_with_notice(guild, member, reason):
+    notice = None
+    try:
+        notice = await ModerationNotify.notify_user(member, guild, "kick", reason)
+    except Exception:
+        pass  # The removal listener may retry if a pre-action DM was unavailable.
+    pending = ModerationNotify.ignore_user(member.id, guild.id, "kick") if notice else None
+    try:
+        await member.kick(reason=reason)
+    except (Exception, asyncio.CancelledError):
+        ModerationNotify.forget_ignore(pending)
+        if notice:
+            try:
+                await notice.delete()
+            except discord.HTTPException:
+                pass
+        raise
+
+
 async def ban_user(guild: discord.Guild, user: Union[discord.Member, discord.User], reason: str, duration: int = 0, delete_message_seconds: int = 0, moderator: Optional[discord.Member] = None) -> bool:
     async with _ban_lock(guild.id, user.id):
         notifymsg = None
+        pending = None
         try:
             unban_time = datetime.now(timezone.utc) + timedelta(seconds=duration) if duration > 0 else None
-            ModerationNotify.ignore_user(user.id)  # 避免重複通知
             try:
                 notifymsg = await ModerationNotify.notify_user(user, guild, "封禁", reason, end_time=unban_time, moderator=moderator)  # i18n: skip (ModerationNotify action token)
             except Exception:
                 pass
+            if notifymsg:
+                pending = ModerationNotify.ignore_user(user.id, guild.id, "ban")
             if isinstance(user, discord.Member):
                 await user.ban(reason=reason, delete_message_seconds=delete_message_seconds)
             else:
                 await guild.ban(user, reason=reason, delete_message_seconds=delete_message_seconds)
+        except asyncio.CancelledError:
+            ModerationNotify.forget_ignore(pending)
+            raise
         except Exception as e:
+            ModerationNotify.forget_ignore(pending)
             log(f"Failed to ban {user}: {e}", level=logging.ERROR, module_name="Moderate", guild=guild)
             if notifymsg:
                 try:
@@ -1067,6 +1092,7 @@ async def do_action_str(
     moderator: Optional[discord.Member] = None,
     *,
     return_status: bool = False,
+    suppress_timeout_notice: bool = False,
 ):
     """Execute an action string.
 
@@ -1154,7 +1180,7 @@ async def do_action_str(
                     logs.append(t("moderate.log.kick_skipped", reason=msg))
                     execution_status = merge_status(execution_status, "skipped")
                 else:
-                    await user.kick(reason=reason)
+                    await _kick_with_notice(guild, user, reason)
                     logs.append(t("moderate.log.kick_done", reason=reason))
             else:
                 logs.append(t("moderate.log.kick_done", reason=reason))
@@ -1180,10 +1206,19 @@ async def do_action_str(
                     logs.append(t("moderate.log.mute_skipped", reason=msg))
                     execution_status = merge_status(execution_status, "skipped")
                 else:
-                    await tracked_timeout(
-                        user, datetime.now(timezone.utc) + timedelta(seconds=duration_seconds),
-                        reason=reason, actor_id=getattr(moderator, "id", None),
-                    )
+                    until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+                    # Custom actions can skip a timeout or issue several. Only reserve
+                    # the exact timeout for which the caller sends a recovery notice.
+                    pending = None
+                    if suppress_timeout_notice:
+                        pending = ModerationNotify.ignore_user(user.id, guild.id, "mute", until=until)
+                    try:
+                        await tracked_timeout(
+                            user, until, reason=reason, actor_id=getattr(moderator, "id", None),
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        ModerationNotify.forget_ignore(pending)
+                        raise
                     logs.append(t("moderate.log.mute_done", reason=reason, duration=duration_seconds))
             else:
                 logs.append(t("moderate.log.mute_done", reason=reason, duration=duration_seconds))
@@ -1913,12 +1948,7 @@ class Moderate(commands.Cog):
                             )
                             results.append(t("moderate.multi_action.mute_result", user=user.mention, duration=get_time_text(duration)))
                         elif action["action"] == "kick":
-                            ModerationNotify.ignore_user(user.id)  # 避免重複通知
-                            try:
-                                await ModerationNotify.notify_user(user, interaction.guild, "踢出", action.get("reason") or None)  # i18n: skip (ModerationNotify action token)
-                            except Exception as e:
-                                print(f"[!] Failed to DM {user}: {e}")
-                            await user.kick(reason=action.get("reason") or None)
+                            await _kick_with_notice(interaction.guild, user, action.get("reason") or None)
                             results.append(t("moderate.multi_action.kick_result", user=user.mention))
                         elif action["action"] == "ban":
                             if await ban_user(interaction.guild, user, action.get("reason") or None, moderator=interaction.user):
@@ -2082,19 +2112,9 @@ class Moderate(commands.Cog):
             await interaction.followup.send(msg, ephemeral=True)
             return
 
-        # 解析目標 user id / 取得 Member 物件
-        user_id = user.id
-
-        # 通知與忽略
-        ModerationNotify.ignore_user(user_id)
-        try:
-            await ModerationNotify.notify_user(user, guild, "踢出", reason)  # i18n: skip (ModerationNotify action token)
-        except Exception:
-            pass
-
         # 執行踢出
         try:
-            await user.kick(reason=reason)
+            await _kick_with_notice(guild, user, reason)
         except Exception as e:
             await interaction.followup.send(t("moderate.err.kick_error", error=e))
             return
@@ -2794,13 +2814,8 @@ async def _execute_moderation(
         suffix = t("moderate.suffix.with_duration", locale=locale, duration=get_time_text(duration_seconds, locale=locale)) if duration_seconds > 0 else ""
         return True, t("moderate.exec.ban_result", locale=locale, user=target.mention, suffix=suffix)
     if action == "kick":
-        ModerationNotify.ignore_user(target_id)
         try:
-            await ModerationNotify.notify_user(member, guild, "踢出", reason)  # i18n: skip (ModerationNotify action token)
-        except Exception:
-            pass
-        try:
-            await member.kick(reason=reason)
+            await _kick_with_notice(guild, member, reason)
         except Exception as e:
             return False, t("moderate.err.kick_error", locale=locale, error=e)
         log(f"Kicked {member}, reason: {reason}", module_name="Moderate", guild=guild)
@@ -2853,20 +2868,19 @@ class RequestView(i18n.I18nView):
             await interaction.response.send_message(t("moderate.err.only_approver_confirms", user=f"<@{self.approver_id}>"), ephemeral=True)
             return
         self.finished = True
-        await interaction.response.defer()
-        ok, msg = await _execute_moderation(
-            self.guild, self.action, self.target_id, self.reason,
-            self.duration_seconds, executor=interaction.user, locale=self.locale, source="request",
-        )
-        self._disable_buttons()
-        self.embed.color = discord.Color.green() if ok else discord.Color.red()
-        self.embed.add_field(name=t("moderate.field.result", locale=self.locale), value=msg if ok else f"⚠️ {msg}", inline=False)
         try:
+            await interaction.response.defer()
+            ok, msg = await _execute_moderation(
+                self.guild, self.action, self.target_id, self.reason,
+                self.duration_seconds, executor=interaction.user, locale=self.locale, source="request",
+            )
+            self._disable_buttons()
+            self.embed.color = discord.Color.green() if ok else discord.Color.red()
+            self.embed.add_field(name=t("moderate.field.result", locale=self.locale), value=msg if ok else f"⚠️ {msg}", inline=False)
             await interaction.message.edit(embed=self.embed, view=self)
-        except Exception:
-            pass
-        self.stop()
-        self._release()
+        finally:
+            self._release()
+            self.stop()
 
     @discord.ui.button(label=i18n.K("common.btn.cancel"), emoji="❌", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2877,12 +2891,14 @@ class RequestView(i18n.I18nView):
             await interaction.response.send_message(t("moderate.err.only_requester_or_approver_cancels"), ephemeral=True)
             return
         self.finished = True
-        self._disable_buttons()
-        self.embed.color = discord.Color.dark_grey()
-        self.embed.add_field(name=t("moderate.field.result", locale=self.locale), value=t("moderate.msg.cancelled_by", locale=self.locale, user=interaction.user.mention), inline=False)
-        await interaction.response.edit_message(embed=self.embed, view=self)
-        self.stop()
-        self._release()
+        try:
+            self._disable_buttons()
+            self.embed.color = discord.Color.dark_grey()
+            self.embed.add_field(name=t("moderate.field.result", locale=self.locale), value=t("moderate.msg.cancelled_by", locale=self.locale, user=interaction.user.mention), inline=False)
+            await interaction.response.edit_message(embed=self.embed, view=self)
+        finally:
+            self._release()
+            self.stop()
 
     async def on_timeout(self):
         if self.finished:
@@ -2971,10 +2987,6 @@ class ModerationRequest(commands.GroupCog, name=app_commands.locale_str("request
         if key in active_requests:
             await interaction.response.send_message(t("moderate.err.request_target_active"), ephemeral=True)
             return
-        active_requests.add(key)
-        active_request_initiators.add((guild.id, interaction.user.id))
-        mod_creation_cooldowns[(guild.id, interaction.user.id)] = time.monotonic()
-
         title = t("moderate.request.title", locale=guild_locale, requester=interaction.user.name, name=name, target=user.name)
         if action == "timeout":
             title += " " + get_time_text(duration_seconds, locale=guild_locale)
@@ -2990,16 +3002,25 @@ class ModerationRequest(commands.GroupCog, name=app_commands.locale_str("request
             approver_id=request_to.id, action=action, reason=reason_text,
             duration_seconds=duration_seconds, embed=embed,
         )
+        active_requests.add(key)
+        active_request_initiators.add((guild.id, interaction.user.id))
+        mod_creation_cooldowns[(guild.id, interaction.user.id)] = time.monotonic()
         try:
             await interaction.response.send_message(
                 content=request_to.mention, embed=embed, view=view,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
+        except (Exception, asyncio.CancelledError):
+            view.finished = True
+            view.stop()
+            view._release()
+            raise
+        try:
             msg_obj = await interaction.original_response()
         except Exception:
-            active_requests.discard(key)
-            active_request_initiators.discard((guild.id, interaction.user.id))
-            raise
+            # Discord already accepted the request. Its view owns both slots
+            # until the buttons or timeout release them, even if fetching fails.
+            return
         # 取得可長期編輯的 Message（webhook token 15 分鐘後失效，view 存活 60 分鐘）
         try:
             view.message = await msg_obj.channel.fetch_message(msg_obj.id)
@@ -3155,17 +3176,24 @@ class VoteView(i18n.I18nView):
         self.embed.set_field_at(-1, name=t("moderate.field.current_votes", locale=self.locale), value=self._counts_text(), inline=False)
         if len(self.agree) >= self.threshold:
             self.finished = True
-            await interaction.response.defer()
-            await self._finish(success=True)
+            try:
+                await interaction.response.defer()
+                await self._finish(success=True)
+            finally:
+                self._release()
         else:
             await interaction.response.edit_message(embed=self.embed, view=self)
+
+    def _release(self):
+        self.stop()
+        key = (self.guild.id, self.target_id)
+        if active_votes.get(key) is self:
+            active_votes.pop(key)
+            active_vote_initiators.discard((self.guild.id, self.initiator_id))
 
     async def _finish(self, success: bool):
         for child in self.children:
             child.disabled = True
-        self.stop()
-        active_votes.pop((self.guild.id, self.target_id), None)
-        active_vote_initiators.discard((self.guild.id, self.initiator_id))
         if success:
             ok, msg = await _execute_moderation(
                 self.guild, self.action, self.target_id, self.reason, self.duration_seconds,
@@ -3190,7 +3218,10 @@ class VoteView(i18n.I18nView):
         if self.finished:
             return
         self.finished = True
-        await self._finish(success=False)
+        try:
+            await self._finish(success=False)
+        finally:
+            self._release()
 
     @discord.ui.button(label=i18n.K("moderate.btn.vote_agree"), emoji="👍", style=discord.ButtonStyle.success)
     async def vote_agree(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3294,12 +3325,14 @@ class ModerationVote(commands.GroupCog, name=app_commands.locale_str("vote", i18
                 action=action, reason=reason_text, duration_seconds=duration_seconds,
                 threshold=threshold, embed=embed, timeout=vote_timeout,
             )
+            active_votes[key] = view
             msg_obj = await interaction.followup.send(embed=embed, view=view, wait=True)
-        except Exception:
-            active_votes.pop(key, None)
+        except (Exception, asyncio.CancelledError):
+            pending = active_votes.pop(key, None)
+            if pending is not None:
+                pending.stop()
             active_vote_initiators.discard((guild.id, interaction.user.id))
             raise
-        active_votes[key] = view
         try:
             view.message = await msg_obj.channel.fetch_message(msg_obj.id)
         except Exception:

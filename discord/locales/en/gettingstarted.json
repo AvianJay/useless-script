@@ -240,6 +240,7 @@
         "remove": "Remove"
     },
     "compound": {
+        "announcement_editor": "Use `/moderation-message-format` or the web panel to edit the announcement template and case ID format.",
         "unavailable_title": "Can't open this setting"
     },
     "dm": {
@@ -252,6 +253,7 @@
         "manage_guild_required": "Only members with Manage Server permission can open quick setup.",
         "not_setup_owner": "Only the member who opened this setup flow, and who has Manage Server permission, can use this.",
         "save_failed": "Failed to save the server setting.",
+        "setting_changed": "This setting has changed or is ambiguous. Return to the list and select it again.",
         "trigger_failed": "The setting was saved, but applying it live ran into an error.",
         "value_too_large": "The value can't be greater than {maximum}.",
         "value_too_small": "The value can't be less than {minimum}."

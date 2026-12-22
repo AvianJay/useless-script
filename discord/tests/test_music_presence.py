@@ -1567,6 +1567,52 @@ class MusicIntegrationTests(PresenceBase):
         self.assertEqual(self.fake.requests, [])
         self.assertEqual(self.channel.sent, [])
 
+    async def test_global_toggle_rebuilds_live_listeners_even_without_another_music_event(self):
+        self.link(self.presence, 1)
+        self.presence.note_voice_state(1, self.guild.id, True)
+        await self.start_track(make_track("Old"))
+        self.assertEqual(self.fake.last_activity()["details"], "Old")
+        SETTINGS["music_presence_enabled"] = False
+        self.presence._keepalive_tick()
+        await self.presence.wait_idle()
+        self.assertFalse(self.presence._guilds)
+        self.assertFalse(self.presence._voice_home)
+        self.assertFalse(self.presence._settle_handles)
+        self.assertEqual(len(self.fake.to("/users/@me/headless-sessions/delete")), 1)
+
+        # The old session ends and another starts while sync is disabled.
+        music.sessions.pop(self.guild.id)
+        other = SimpleNamespace(id=101)
+        voice = SimpleNamespace(id=201, members=[])
+        user = make_member(1, channel=voice)
+        user.guild = other
+        voice.members.append(user)
+        other.voice_client = FakePlayer(voice, other)
+        other.voice_client.current = make_track("New")
+        self.bot.get_guild.side_effect = {100: self.guild, 101: other}.get
+        self.cog._create_session(other, owner=user)
+        self.cog._presence_note_voice(user, user.voice)
+        self.cog._presence_sync(other.id)
+        self.assertFalse(self.presence._guilds)
+        SETTINGS["music_presence_enabled"] = True
+        self.presence._keepalive_tick()
+        await self.presence.wait_idle()
+        self.assertEqual(self.presence._voice_home, {1: other.id})
+        self.assertIsNone(self.presence.guild_snapshot(self.guild.id))
+        self.assertEqual(self.fake.last_activity()["details"], "New")
+
+    async def test_global_toggle_between_ticks_discards_stale_voice_home(self):
+        self.link(self.presence, 1)
+        self.presence.note_voice_state(1, 999, True)
+        SETTINGS["music_presence_enabled"] = False
+        self.cog._presence_sync(self.guild.id)
+        self.assertFalse(self.presence._voice_home)
+        self.player.current = make_track("Now")
+        SETTINGS["music_presence_enabled"] = True
+        self.cog._presence_sync(self.guild.id)
+        await self.presence.wait_idle()
+        self.assertEqual(self.fake.last_activity()["details"], "Now")
+
 
 if __name__ == "__main__":
     unittest.main()

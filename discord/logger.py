@@ -25,6 +25,9 @@ _pending_discord_batch_task = None
 
 DISCORD_LOG_BATCH_DELAY = 1.0
 DISCORD_LOG_BATCH_SIZE = 10
+DISCORD_LOG_CHAR_LIMIT = 6000
+_daily_handler = None
+_daily_loggers = set()
 DEBUG_MODE = "--debug" in sys.argv
 LOGGER_LEVEL = logging.DEBUG if DEBUG_MODE else logging.INFO
 
@@ -107,9 +110,56 @@ def _forget_webhook_url(webhook_url: str | None, *storage_guild_ids, config_key:
             set_server_config(guild_id, config_key, None)
 
 
+def _daily_logger(module_name: str):
+    """Rotate the shared file at local midnight without closing unrelated handlers."""
+    global _daily_handler
+    path = Path("logs") / f"bot-{datetime.now():%Y-%m-%d}.log"
+    if _daily_handler is None or Path(_daily_handler.baseFilename).name != path.name:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+        handler.setLevel(LOGGER_LEVEL)
+        handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+        if _daily_handler is not None:
+            for previous in _daily_loggers:
+                previous.removeHandler(_daily_handler)
+                previous.addHandler(handler)
+            _daily_handler.close()
+        _daily_handler = handler
+    target = logging.getLogger(module_name)
+    if target not in _daily_loggers:
+        target.setLevel(LOGGER_LEVEL)
+        target.addHandler(_daily_handler)
+        target.propagate = False
+        _daily_loggers.add(target)
+    return target
+
+
+def _log_batches(embeds):
+    """Preserve long descriptions while respecting both embed and message limits."""
+    batch, size = [], 0
+    for embed in embeds:
+        text = embed.description or ""
+        capacity = min(4096, DISCORD_LOG_CHAR_LIMIT - (len(embed) - len(text)))
+        if capacity <= 0:
+            # Not produced by _build_log_embed; don't lose the rest of the batch.
+            continue
+        for offset in range(0, max(len(text), 1), capacity):
+            part = embed
+            if len(text) > capacity:
+                part = embed.copy()
+                part.description = text[offset:offset + capacity]
+            if batch and (len(batch) >= DISCORD_LOG_BATCH_SIZE or size + len(part) > DISCORD_LOG_CHAR_LIMIT):
+                yield batch
+                batch, size = [], 0
+            batch.append(part)
+            size += len(part)
+    if batch:
+        yield batch
+
+
 def _build_log_embed(message: str, level: int, module_name: str, user: discord.User = None, guild: discord.Guild = None):
     color = 0x00ff00 if level == logging.INFO else 0xffff00 if level == logging.WARNING else 0xff0000 if level == logging.ERROR else 0x0000ff
-    embed = discord.Embed(title=module_name, description=message, color=color)
+    embed = discord.Embed(title=module_name[:256], description=message, color=color)
     embed.timestamp = datetime.now(timezone.utc)
     # 欄位名以「該 guild 的語言」渲染——log embed 也會送到 guild 的日誌頻道，
     # 主要讀者是該伺服器的管理員
@@ -209,8 +259,7 @@ async def _send_log_embeds(channel_id: int | None, embeds: list[discord.Embed], 
     if not webhook:
         return False
 
-    for index in range(0, len(embeds), DISCORD_LOG_BATCH_SIZE):
-        chunk = embeds[index:index + DISCORD_LOG_BATCH_SIZE]
+    for chunk in _log_batches(embeds):
         try:
             await asyncio.to_thread(webhook.send, **_create_webhook_send_kwargs(embeds=chunk))
         except (discord.NotFound, discord.Forbidden):
@@ -234,8 +283,7 @@ def _send_log_embeds_now(channel_id: int | None, embeds: list[discord.Embed], *s
     if not webhook:
         return False
 
-    for index in range(0, len(embeds), DISCORD_LOG_BATCH_SIZE):
-        chunk = embeds[index:index + DISCORD_LOG_BATCH_SIZE]
+    for chunk in _log_batches(embeds):
         webhook.send(**_create_webhook_send_kwargs(embeds=chunk))
     return True
 
@@ -387,23 +435,7 @@ def _log_interaction_exception(title: str, interaction: discord.Interaction, err
 async def _log(*messages, level = logging.INFO, module_name: str = "General", user: discord.User = None, guild: discord.Guild = None, echo_console: bool = True):
     global _shutting_down
     
-    # 確保 logs 資料夾存在
-    logs_dir = Path("logs")
-    if not logs_dir.exists():
-        logs_dir.mkdir(parents=True)
-    
-    # 使用日期命名日誌檔案
-    log_filename = f"logs/bot-{datetime.now().strftime('%Y-%m-%d')}.log"
-    
-    logger = logging.getLogger(module_name)
-    if not logger.handlers:
-        logger.setLevel(LOGGER_LEVEL)
-        handler = logging.FileHandler(log_filename, encoding='utf-8')
-        handler.setLevel(LOGGER_LEVEL)
-        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-    logger.propagate = False
+    logger = _daily_logger(module_name)
 
     message = ' '.join(str(m) for m in messages)
     if level == logging.INFO:
@@ -427,20 +459,22 @@ async def _log(*messages, level = logging.INFO, module_name: str = "General", us
     if not _should_send_level_to_discord(level):
         return
 
-    log_channel_id = config("log_channel_id", None)
-    if log_channel_id:
-        try:
-            embed = _build_log_embed(message, level, module_name, user=user, guild=guild)
-            backend_guild_id = config("backend_guild_id", 0)
-            _queue_discord_embed(log_channel_id, embed, backend_guild_id)
+    try:
+        _route_log(_queue_discord_embed, message, level, module_name, user, guild)
+    except Exception as e:
+        print(f"[!] Discord log routing failed: {type(e).__name__}")
 
-            if guild:
-                guild_log_channel_id = get_server_config(guild.id, "log_channel_id")
-                if guild_log_channel_id and guild_log_channel_id != log_channel_id:
-                    _queue_discord_embed(guild_log_channel_id, embed.copy(), guild.id)
-        except Exception as e:
-            print(f"[!] Error sending log message to Discord channel: {e}")
-            traceback.print_exc()
+
+def _route_log(queue, message, level, module_name, user, guild):
+    global_channel = config("log_channel_id", None)
+    guild_channel = get_server_config(guild.id, "log_channel_id") if guild else None
+    if not (global_channel or guild_channel):
+        return
+    embed = _build_log_embed(message, level, module_name, user=user, guild=guild)
+    if global_channel:
+        queue(global_channel, embed, config("backend_guild_id", 0))
+    if guild_channel and guild_channel != global_channel:
+        queue(guild_channel, embed.copy(), guild.id)
 
 def log(*messages, level = logging.INFO, module_name: str = "General", user: discord.User = None, guild: discord.Guild = None):
     global _shutting_down
@@ -465,15 +499,7 @@ def log(*messages, level = logging.INFO, module_name: str = "General", user: dis
             return
 
         try:
-            embed = _build_log_embed(message, level, module_name, user=user, guild=guild)
-            backend_guild_id = config("backend_guild_id", 0)
-            log_channel_id = config("log_channel_id", None)
-            _queue_startup_discord_embed(log_channel_id, embed, backend_guild_id)
-
-            if guild:
-                guild_log_channel_id = get_server_config(guild.id, "log_channel_id")
-                if guild_log_channel_id and guild_log_channel_id != log_channel_id:
-                    _queue_startup_discord_embed(guild_log_channel_id, embed.copy(), guild.id)
+            _route_log(_queue_startup_discord_embed, message, level, module_name, user, guild)
         except Exception as e:
             print(f"[!] Error sending startup log message to Discord channel: {e}")
             traceback.print_exc()

@@ -23,6 +23,8 @@
         },
         "game_ended": "このゲームは終了しました。",
         "game_ended_refunded": "🛑 ホストがゲームを終了しました。賭け金はすべて返却されました。",
+        "opening_refunded": "ゲームを開始できなかったため、全員の賭け金を返却しました。",
+        "payment_pending": "支払いは保留中です。自動的に再試行します。残高が上限に達している場合は、受け取りに必要な空きを確保してください。",
         "hand_footer": {
             "one": "{count} カード |ドロップダウンからカードを選択し、[再生] をクリックするか、単にパスします。",
             "other": "{count} カード |ドロップダウンからカードを選択し、[再生] をクリックするか、単にパスします。"
@@ -210,7 +212,7 @@
             "last_result": "最後の抽選"
         },
         "not_scheduled": "まだ予定されていません",
-        "result_hit": "当選番号: **{number}**\n当選者: **{winners}**\n支払総額: **{total}** {currency}",
+        "result_hit": "当選番号: **{number}**\n当選者: **{winners}**\n賞金総額: **{total}** {currency}",
         "result_rollover": "当選番号: **{number}**\n当選者はいません。 **{jackpot}** {currency} は次のラウンドにロールオーバーします。",
         "round_footer": "ラウンド: {round_id}",
         "status_desc": "現在のジャックポット: **{jackpot}** {currency}\nこのラウンドで賭けたもの: **{stake}** {currency}\nプレイヤー: **{players}**\n{timing}",

@@ -8,6 +8,7 @@ import aiohttp
 from globalenv import bot, start_bot, db, get_server_config, set_server_config, get_server_config_i18n, modules, get_command_mention, config
 from logger import log
 from mute_tracking import tracked_timeout
+from panel_values import REPORT_RATE_LIMIT_MAX, normalize_report_rate_limit
 import logging
 import re
 from ai_provider import create_ai_chat_completion, get_ai_report_model
@@ -490,7 +491,7 @@ def _report_blocker(interaction, message_id: int) -> str | None:
     if not user.guild_permissions.administrator:
         last = last_report_times.get(key)
         if last is not None:
-            limit = get_server_config(guild_id, "REPORT_RATE_LIMIT", 300)
+            limit = normalize_report_rate_limit(get_server_config(guild_id, "REPORT_RATE_LIMIT", 300))
             until = last + timedelta(seconds=limit)
             if datetime.now(timezone.utc) < until:
                 return t("reportsystem.msg.rate_limited", time=f"<t:{int(until.timestamp())}:F>")
@@ -682,7 +683,7 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
             )
             embed.add_field(
                 name=t("reportsystem.setting.rate_limit"), 
-                value=t('common.unit.seconds', count=config.get('REPORT_RATE_LIMIT', 300)), 
+                value=t('common.unit.seconds', count=normalize_report_rate_limit(config.get('REPORT_RATE_LIMIT', 300))),
                 inline=False
             )
             embed.add_field(
@@ -750,6 +751,8 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
             # Handle rate limit setting
             try:
                 rate_limit = int(value)
+                if rate_limit > REPORT_RATE_LIMIT_MAX:
+                    raise ValueError
                 if rate_limit < 0:
                     await interaction.response.send_message(t("reportsystem.msg.rate_limit_negative"), ephemeral=True)
                     return

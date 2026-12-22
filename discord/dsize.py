@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 from expiring_dict import ExpiringDict
 import i18n
 from i18n import t
+from panel_values import dsize_setting
 if "OwnerTools" in modules:
     import OwnerTools
 else:
@@ -72,6 +73,18 @@ def reward_label(reward) -> str:
 
 # Per-channel keyword trigger timestamps. Entries expire automatically by TTL.
 channel_break_trigger_times = ExpiringDict(ttl=BREAK_TRIGGER_CACHE_EXPIRE_SECONDS)
+
+
+def _numeric_setting(guild_id, key: str) -> int:
+    return dsize_setting(key, get_server_config(guild_id, key, None))
+
+
+def _roll_measurement(max_size: int, last_anti_surgery, today) -> tuple[int, bool]:
+    size = random.randint(1, max_size)
+    affected = last_anti_surgery is not None and last_anti_surgery >= today - timedelta(days=2)
+    if affected:
+        size -= random.randint(1, max(1, max_size // 2))
+    return (size if size > 0 else -1), affected
 
 
 def percent_random(percent: int) -> bool:
@@ -412,7 +425,7 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
         global_dsize = True
     
     if guild_key:
-        max_size = get_server_config(guild_key, "dsize_max", 30)
+        max_size = _numeric_setting(guild_key, "dsize_max")
     else:
         max_size = 30
 
@@ -449,6 +462,9 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
             ephemeral=ephemeral_flag)
         return
 
+    # Finish rolling before recording a use. A maximum of 1 is valid.
+    size, affected = _roll_measurement(max_size, last_anti_surgery, now)
+    message = t("dsize.msg.side_effect") if affected else ""
     set_user_data(guild_key, user_id, "last_dsize", now)
     set_user_data(0, user_id, "used_dsize", True)
     statistics = get_user_data(0, user_id, "dsize_statistics", {})
@@ -458,15 +474,6 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
     # Process daily check-in (always global)
     is_new_checkin, checkin_streak, broke_streak, broke_streak_on, freeze_used = await process_checkin(user_id)
 
-    message = ""
-
-    # 隨機產生長度
-    size = random.randint(1, max_size)
-    # check if yesterday used anti-surgery
-    if last_anti_surgery is not None and last_anti_surgery >= now - timedelta(days=2):
-        size = max(-1, size - random.randint(1, max_size // 2))
-        message = t("dsize.msg.side_effect")
-    size = size if size != 0 else -1
     if size > 0:
         fake_size = None
         if "ItemSystem" in modules:
@@ -488,8 +495,7 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
     embed.timestamp = datetime.now(timezone.utc)
     
     if size <= 0:
-        embed.fields[0].name = f"{size} cm"
-        embed.fields[0].value = "8"
+        embed.set_field_at(0, name=f"{size} cm", value="8", inline=False)
         message += "\n" + t("dsize.msg.became_femboy_you")
         embed.color = 0xff0000
     
@@ -585,8 +591,8 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
         set_user_data(0, user_id, "claim_reward_unsuccessful", False)
         log(f"Checked in, streak {checkin_streak} (reward re-issued)", module_name="dsize", user=interaction.user, guild=interaction.guild)
 
-    surgery_percent = get_server_config(guild_key, "dsize_surgery_percent", 10)
-    drop_item_chance = get_server_config(guild_key, "dsize_drop_item_chance", 5)
+    surgery_percent = _numeric_setting(guild_key, "dsize_surgery_percent")
+    drop_item_chance = _numeric_setting(guild_key, "dsize_drop_item_chance")
     # check if user got surgery chance
     if percent_random(surgery_percent) and size > 0:
         if last_anti_surgery is not None and last_anti_surgery >= now:
@@ -621,7 +627,7 @@ async def dsize(interaction: discord.Interaction, global_dsize: str = "False"):
                 statistics = get_user_data(0, user_id, "dsize_statistics", {})
                 statistics["total_surgeries"] = statistics.get("total_surgeries", 0) + 1
                 set_user_data(0, user_id, "dsize_statistics", statistics)
-                new_size = random.randint(1, get_server_config(guild_key, "dsize_surgery_max", 10))
+                new_size = random.randint(1, _numeric_setting(guild_key, "dsize_surgery_max"))
                 will_fail = percent_random(fail_chance)
                 on_fail_size = random.randint(1, new_size) if will_fail else 0
                 # print(f"[DSize] {interaction.user} surgery: +{new_size} cm, fail chance: {fail_chance}%, will_fail: {will_fail}, on_fail_size: {on_fail_size}")
@@ -886,7 +892,7 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
         # convert opponent to guild member if possible
         if interaction.guild:
             opponent = interaction.guild.get_member(opponent_id) or opponent
-    max_size = get_server_config(guild_key, "dsize_max", 30)
+    max_size = _numeric_setting(guild_key, "dsize_max")
 
     last_user = get_user_data(guild_key, user_id, "last_dsize")
     last_opponent = get_user_data(guild_key, opponent_id, "last_dsize")
@@ -938,6 +944,9 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
             self.value = None
         
         async def on_timeout(self):
+            if self.value is not None:
+                return
+            self.value = False
             release_dsize_battle_lock(user_id, opponent_id)
             for child in self.children:
                 child.disabled = True
@@ -948,10 +957,32 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
             if interaction.user.id != opponent_id:
                 await interaction.response.send_message(t("dsize.battle.err.not_your_invite"), ephemeral=True)
                 return
+            if self.value is not None:
+                await interaction.response.send_message(t("dsize.battle.invite_expired"), ephemeral=True)
+                return
+            self.value = True
+            self.stop()
             try:
                 await interaction.response.defer()
-                self.value = True
-                self.stop()
+                size_user, user_affected = _roll_measurement(
+                    max_size, normalize_stored_date(get_user_data(guild_key, user_id, "dsize_anti_surgery")), now,
+                )
+                size_opponent, opponent_affected = _roll_measurement(
+                    max_size, normalize_stored_date(get_user_data(guild_key, opponent_id, "dsize_anti_surgery")), now,
+                )
+                # Both results may be -1. Skip those frames rather than passing
+                # a zero step to range() after consuming both daily uses.
+                max_anim = max(1, size_user, size_opponent)
+                speed = max_anim // 50 + 1
+                side_effect_messages = []
+                for participant, size, affected in (
+                    (original_user, size_user, user_affected), (opponent, size_opponent, opponent_affected),
+                ):
+                    if affected:
+                        side_effect_messages.append(t(
+                            "dsize.msg.side_effect_femboy_user" if size == -1 else "dsize.msg.side_effect_user",
+                            user=participant.display_name,
+                        ))
                 user_statistics = get_user_data(0, user_id, "dsize_statistics", {})
                 user_statistics["total_battles"] = user_statistics.get("total_battles", 0) + 1
                 user_statistics["total_uses"] = user_statistics.get("total_uses", 0) + 1
@@ -967,49 +998,8 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
                 set_user_data(guild_key, opponent_id, "last_dsize", now)
 
                 await interaction.edit_original_response(content=t("dsize.battle.starting"), view=None)
-                size_user = random.randint(1, max_size)
-                size_opponent = random.randint(1, max_size)
-                side_effect_messages = []
-                # check anti-surgery side effect for user
-                user_anti_surgery = get_user_data(guild_key, user_id, "dsize_anti_surgery")
-                if user_anti_surgery is not None and not isinstance(user_anti_surgery, datetime):
-                    try:
-                        user_anti_surgery = datetime.fromisoformat(str(user_anti_surgery)).date()
-                    except Exception:
-                        user_anti_surgery = None
-                elif isinstance(user_anti_surgery, datetime):
-                    user_anti_surgery = user_anti_surgery.date()
-                if user_anti_surgery is not None and user_anti_surgery >= now - timedelta(days=2):
-                    size_user = max(-1, size_user - random.randint(1, max_size // 2))
-                    size_user = size_user if size_user != 0 else -1
-                    if size_user == -1:
-                        side_effect_messages.append(
-                            t("dsize.msg.side_effect_femboy_user", user=original_user.display_name))
-                    else:
-                        side_effect_messages.append(
-                            t("dsize.msg.side_effect_user", user=original_user.display_name))
-                # check anti-surgery side effect for opponent
-                opponent_anti_surgery = get_user_data(guild_key, opponent_id, "dsize_anti_surgery")
-                if opponent_anti_surgery is not None and not isinstance(opponent_anti_surgery, datetime):
-                    try:
-                        opponent_anti_surgery = datetime.fromisoformat(str(opponent_anti_surgery)).date()
-                    except Exception:
-                        opponent_anti_surgery = None
-                elif isinstance(opponent_anti_surgery, datetime):
-                    opponent_anti_surgery = opponent_anti_surgery.date()
-                if opponent_anti_surgery is not None and opponent_anti_surgery >= now - timedelta(days=2):
-                    size_opponent = max(-1, size_opponent - random.randint(1, max_size // 2))
-                    size_opponent = size_opponent if size_opponent != 0 else -1
-                    if size_opponent == -1:
-                        side_effect_messages.append(
-                            t("dsize.msg.side_effect_femboy_user", user=opponent.display_name))
-                    else:
-                        side_effect_messages.append(
-                            t("dsize.msg.side_effect_user", user=opponent.display_name))
                 # print(f"[DSize] {interaction.user} vs {opponent} - {size_user} cm vs {size_opponent} cm")
                 log(f"{original_user} vs {opponent} - {size_user} cm vs {size_opponent} cm", module_name="dsize", user=interaction.user, guild=interaction.guild)
-                speed = max(size_user, size_opponent) // 50 + 1
-
                 # 取得訊息物件
                 msg = await interaction.original_response()
                 battle_started_at = datetime.now(timezone.utc)
@@ -1020,10 +1010,9 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
                 opponent_broke = size_opponent <= 0
                 will_user_break = random.random() < 0.05
                 will_opponent_break = random.random() < 0.05
-                battle_content = t("dsize.battle.starting")
+                battle_content = "\n".join(side_effect_messages) or None
                 user_break_message = ""
                 opponent_break_message = ""
-                max_anim = max(size_user if size_user > 0 else 1, size_opponent if size_opponent > 0 else 1)
                 for i in range(1, max_anim, speed):
                     # 10% break check for user
                     if not user_broke and i < size_user and random.random() < 0.1 and will_user_break:
@@ -1226,10 +1215,13 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
             if interaction.user.id != opponent_id:
                 await interaction.response.send_message(t("dsize.battle.err.not_your_invite"), ephemeral=True)
                 return
+            if self.value is not None:
+                await interaction.response.send_message(t("dsize.battle.invite_expired"), ephemeral=True)
+                return
             self.value = False
             self.stop()
-            await interaction.response.edit_message(content=t("dsize.battle.invite_rejected"), view=None)
             release_dsize_battle_lock(user_id, opponent_id)
+            await interaction.response.edit_message(content=t("dsize.battle.invite_rejected"), view=None)
             # print(f"[DSize] {interaction.user} canceled the dsize battle")
             log(f"{interaction.user} cancelled the dsize battle", module_name="dsize", user=interaction.user, guild=interaction.guild)
 
@@ -1240,9 +1232,9 @@ async def dsize_battle(interaction: discord.Interaction, opponent: Union[discord
         await interaction.response.send_message(
             opponent.mention + " " + t("dsize.battle.invite", user=interaction.user.name),
             ephemeral=False, view=dsize_Confirm())
-    except Exception as e:
+    except (Exception, asyncio.CancelledError):
         release_dsize_battle_lock(user_id, opponent_id)
-        raise e
+        raise
 
 
 # server settings command
@@ -1729,7 +1721,7 @@ async def use_scalpel(interaction: discord.Interaction):
             set_user_data(0, user_id, "dsize_statistics", performer_statistics)
             is_used_dsize = get_user_data(guild_key, target_id, "used_dsize", False)
 
-            new_size = random.randint(1, get_server_config(guild_key, "dsize_surgery_max", 10))
+            new_size = random.randint(1, _numeric_setting(guild_key, "dsize_surgery_max"))
             orig_size = get_user_data(guild_key, target_id, "last_dsize_size", 0)
             final_size = orig_size + new_size
             set_user_data(guild_key, target_id, "last_dsize_size", final_size)
@@ -1906,6 +1898,9 @@ async def use_cloud_ruler(interaction: discord.Interaction):
             # if size == -1:
             #     await interaction.response.send_message(f"{target_user.display_name} 是男娘，無法幫他量長度。", ephemeral=True)
             #     return
+            max_size = _numeric_setting(guild_key, "dsize_max")
+            last_anti_surgery = normalize_stored_date(get_user_data(guild_key, target_id, "dsize_anti_surgery"))
+            size, affected = _roll_measurement(max_size, last_anti_surgery, now)
             removed = await ItemSystem.remove_item_from_user(guild_key, user_id, "cloud_ruler", 1)
             if not removed:
                 await interaction.response.send_message(
@@ -1916,28 +1911,13 @@ async def use_cloud_ruler(interaction: discord.Interaction):
             # if target.status == discord.Status.offline:
             #     await interaction.response.send_message(f"{target_user.display_name} 不在線上，無法幫他量長度。", ephemeral=True)
             #     return
-            max_size = get_server_config(guild_key, "dsize_max", 30)
             statistics = get_user_data(0, target_id, "dsize_statistics", {})
             statistics["total_uses"] = statistics.get("total_uses", 0) + 1
             set_user_data(0, target_id, "dsize_statistics", statistics)
             is_used_dsize = get_user_data(0, target_id, "used_dsize", False)
 
-            # 隨機產生長度
-            size = random.randint(1, max_size)
-            # 抗手術副作用
             side_effect_message = None
-            last_anti_surgery_data = get_user_data(guild_key, target_id, "dsize_anti_surgery")
-            last_anti_surgery = None
-            if last_anti_surgery_data is not None and not isinstance(last_anti_surgery_data, datetime):
-                try:
-                    last_anti_surgery = datetime.fromisoformat(str(last_anti_surgery_data)).date()
-                except Exception:
-                    last_anti_surgery = None
-            elif isinstance(last_anti_surgery_data, datetime):
-                last_anti_surgery = last_anti_surgery_data.date()
-            if last_anti_surgery is not None and last_anti_surgery >= now - timedelta(days=2):
-                size = max(-1, size - random.randint(1, max_size // 2))
-                size = size if size != 0 else -1
+            if affected:
                 if size == -1:
                     side_effect_message = t("dsize.msg.side_effect_femboy")
                 else:
@@ -2316,6 +2296,8 @@ if "ItemSystem" in modules:
     ]  # i18n: skip-end
     import ItemSystem
     ItemSystem.items.extend(items)
+else:
+    ItemSystem = None
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@
         "panel_expired": "⌛ 這個播放面板已失效，請使用最新的面板或 `/music now-playing`",
         "pause_failed": "❌ 暫停出錯: {error}",
         "jump_failed": "❌ 無法跳至指定歌曲，未跳過隊列中的歌曲。",
+        "session_changed": "播放工作階段或語音頻道已變更，已取消停止操作。",
         "previous_failed": "❌ 無法播放上一首歌",
         "queue_empty": "❌ 播放隊列為空",
         "queue_full": "❌ 隊列已滿（上限 {limit} 首）",
@@ -216,6 +217,7 @@
         "owner_transferred": "🤝 {previous} 把擁有者轉交給 {user}",
         "owner_transferred_auto": "🔄 {previous} 離開了，擁有者自動交給 {user}",
         "track_failed": "⚠️ 無法播放 {title}：{error}",
+        "radio_interrupted": "⚠️ {station} 重連失敗，已退出電台模式。現在可以重新點歌。",
         "track_stuck": "⚠️ {title} 卡住了，已跳到下一首"
     },
     "panel": {

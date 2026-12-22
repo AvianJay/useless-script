@@ -132,6 +132,16 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.guild.id = 5
         self.assertIsNone(reports._report_blocker(self.interaction, 7))
 
+    async def test_legacy_invalid_cooldown_defaults_but_zero_is_valid(self):
+        now = datetime.now(timezone.utc)
+        reports.last_report_times[2, 3] = now
+        for raw in (None, "", -1, 10**30, "bad", 0):
+            with self.subTest(raw=raw), patch.object(
+                reports, "get_server_config", side_effect=lambda g, k, d: raw if k == "REPORT_RATE_LIMIT" else d
+            ):
+                expected = None if raw == 0 else f"<t:{int(now.timestamp()) + 300}:F>"
+                self.assertEqual(reports._report_blocker(self.interaction, 7), expected)
+
 
 class OtherDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_join_recipient_skips_notifications(self):

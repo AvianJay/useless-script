@@ -17,7 +17,7 @@ from logger import log
 import logging
 import Moderate
 from Moderate import check_member_hierarchy
-from ModerationNotify import ignore_user
+from ModerationNotify import ignore_user, forget_ignore
 from mute_tracking import tracked_timeout
 from datetime import datetime, timedelta, timezone
 from pyfiglet import Figlet
@@ -623,6 +623,7 @@ class HackedDetector(commands.Cog):
                 return None, None
 
         until = self._timeout_until()
+        pending = ignore_user(member.id, guild.id, "mute", until=until)
         try:
             await tracked_timeout(
                 member, until, actor_id=bot_member.id, source="hacked_cross_guild",
@@ -631,7 +632,11 @@ class HackedDetector(commands.Cog):
                     locale=i18n.resolve_locale(guild_id=guild.id),
                 ),
             )
+        except asyncio.CancelledError:
+            forget_ignore(pending)
+            raise
         except Exception as error:
+            forget_ignore(pending)
             log(
                 f"Failed to cross-guild timeout member {member.id} in guild {guild.id}: {error}",
                 level=logging.ERROR,
@@ -682,11 +687,6 @@ class HackedDetector(commands.Cog):
             )
             return
 
-        try:
-            ignore_user(user.id)
-        except Exception:
-            log(f"ignore_user failed for {user.id}", level=logging.DEBUG, module_name="HackedDetector", user=user)
-
         muted_expiries = {}
         admin_ids = {}
         failed = 0
@@ -731,17 +731,6 @@ class HackedDetector(commands.Cog):
     async def handle_cross_guild_join(self, member: discord.Member):
         if not self._is_cross_guild_defense_enabled(member.guild.id):
             return False
-        try:
-            ignore_user(member.id)
-        except Exception:
-            log(
-                f"ignore_user failed for {member.id}",
-                level=logging.DEBUG,
-                module_name="HackedDetector",
-                user=member,
-                guild=member.guild,
-            )
-
         expires_at, admin_role_id = await self._apply_fixed_cross_guild_timeout(member)
         if expires_at is None:
             return False
@@ -777,17 +766,6 @@ class HackedDetector(commands.Cog):
         previous_timeout = self._active_timeout_until(member) if has_timeout_action else None
 
         try:
-            ignore_user(member.id)
-        except Exception:
-            log(
-                f"ignore_user failed for {member.id}",
-                level=logging.DEBUG,
-                module_name="HackedDetector",
-                user=member,
-                guild=member.guild,
-            )
-
-        try:
             action_logs, action_status = await Moderate.do_action_str(
                 normalized_action,
                 guild=member.guild,
@@ -795,6 +773,7 @@ class HackedDetector(commands.Cog):
                 message=None,
                 moderator=member.guild.me,
                 return_status=True,
+                suppress_timeout_notice=has_timeout_action,
             )
         except Exception as error:
             log(

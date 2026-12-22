@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, Optional
 
 import casino_rules as rules
+import economy_integrity as ledger
 import Economy
 from globalenv import db
 from i18n import t
@@ -84,6 +85,20 @@ def init_casino_tables(connection=None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_explore_casino_requests_created
             ON explore_casino_requests(created_at);
+
+            CREATE TABLE IF NOT EXISTS game_credits (
+                credit_id TEXT PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                event TEXT NOT NULL,
+                amounts TEXT NOT NULL,
+                label TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                number TEXT,
+                paid_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_game_credits_pending
+            ON game_credits(credit_id) WHERE paid_at IS NULL;
             """
         )
         if owns_connection:
@@ -110,6 +125,96 @@ class CasinoService:
             yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _queue_credit(conn, credit_id, guild_id, event, amounts, label, detail, currency, number=None):
+        """A Big2 payout and its alternative table refund share a single id."""
+        credits = {int(uid): ledger.money(value) for uid, value in amounts.items()}
+        if not credits:
+            raise ValueError("No beneficiaries")
+        row = conn.execute(
+            """INSERT INTO game_credits(credit_id, guild_id, event, amounts, label, detail, currency, number)
+               VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(credit_id) DO NOTHING""",
+            (credit_id, guild_id, event, _dumps(credits), label, detail, currency, number),
+        )
+        if not row.rowcount:
+            previous = conn.execute(
+                "SELECT guild_id, event, amounts FROM game_credits WHERE credit_id=?", (credit_id,),
+            ).fetchone()
+            if (previous["guild_id"] != guild_id or previous["event"] != event
+                    or json.loads(previous["amounts"]) != {str(k): v for k, v in credits.items()}):
+                raise ValueError("Conflicting game settlement")
+
+    def queue_credit(self, credit_id, guild_id, event, amounts, label, detail, currency):
+        """Commit the obligation *before* attempting payment, even if the wallet is full."""
+        with self._connection() as conn, conn:
+            self._queue_credit(conn, credit_id, guild_id, event, amounts, label, detail, currency)
+
+    def queue_lottery_credits(self, guild_id: int, currency: str) -> list[str]:
+        """Move all remaining winners into independent claims and reopen ticket sales atomically."""
+        with self._connection() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = self._lottery_state_from_conn(conn, guild_id)
+            pending = state.get("pending_settlement")
+            if not pending:
+                return []
+            round_id = str(pending["round_id"])
+            number = str(pending["number"]).zfill(2)
+            paid = {str(uid) for uid in pending.get("paid_user_ids", [])}
+            marker = f"彩票輪次 {round_id}"  # i18n: skip (stored history marker)
+            ids = []
+            for uid, value in pending["payouts"].items():
+                if str(uid) in paid or not ledger.money(value, allow_zero=True):
+                    continue
+                # Pre-upgrade payouts may have committed before the old progress save.
+                history = ledger.read_user_value(conn, guild_id, int(uid), "economy_history", [])
+                if any(isinstance(item, dict) and item.get("type") == "彩票派彩"  # i18n: skip (stored history)
+                       and marker + "，" in str(item.get("detail", "")) for item in history):
+                    continue
+                credit_id = f"lottery:{guild_id}:{round_id}:{uid}"
+                self._queue_credit(
+                    conn, credit_id, guild_id, "lottery_payout", {uid: value},
+                    "彩票派彩",  # i18n: skip (stored tx data)
+                    f"{marker}，中獎號碼 {number}，派彩 {float(value):,.2f} {currency}",  # i18n: skip (stored tx data)
+                    currency, number,
+                )
+                ids.append(credit_id)
+            state["last_result"] = pending.get("last_result")
+            state["pending_settlement"] = None
+            self._save_lottery_state(conn, state, guild_id)
+            return ids
+
+    def pending_credit_ids(self) -> list[str]:
+        with self._connection() as conn:
+            return [row[0] for row in conn.execute("SELECT credit_id FROM game_credits WHERE paid_at IS NULL")]
+
+    def pay_credit(self, credit_id: str) -> dict | None:
+        """Return a receipt only to the caller that actually posted this payment."""
+        with self._connection() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM game_credits WHERE credit_id=?", (credit_id,)).fetchone()
+            if not row:
+                raise ValueError("Unregistered game settlement")
+            if row["paid_at"] is not None:
+                return None
+            guild_id, now = row["guild_id"], _iso(utcnow())
+            balances = {}
+            for key, amount in json.loads(row["amounts"]).items():
+                uid = int(key)
+                success, before, after = ledger.mutate_balance_in(conn, guild_id, uid, ledger.money(amount))
+                if not success:
+                    raise ledger.EconomyIntegrityError("Credit declined")
+                history = ledger.read_user_value(conn, guild_id, uid, "economy_history", [])
+                history.append({
+                    "type": row["label"], "amount": amount, "currency": row["currency"],
+                    "detail": row["detail"], "time": now, "balance_after": after,
+                })
+                ledger.write_user_value(conn, guild_id, uid, "economy_history", history[-50:])
+                balances[uid] = (amount, before, after)
+            if guild_id != Economy.GLOBAL_GUILD_ID:
+                ledger.increment_transaction_in(conn, guild_id)
+            conn.execute("UPDATE game_credits SET paid_at=? WHERE credit_id=?", (now, credit_id))
+            return {**dict(row), "balances": balances}
 
     @staticmethod
     def _request_id(value: Any) -> str:

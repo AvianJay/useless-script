@@ -1143,6 +1143,7 @@ class PresenceManager:
         bot: Any,
         config: Callable[..., Any],
         snapshot_provider: Optional[Callable[[int], Optional[PlaybackSnapshot]]] = None,
+        guild_ids_provider: Optional[Callable[[], Iterable[int]]] = None,
         channel_provider: Optional[Callable[[int], Any]] = None,
         db_path: Optional[str] = None,
         http: Optional[PresenceHTTP] = None,
@@ -1153,6 +1154,8 @@ class PresenceManager:
         self.bot = bot
         self._config = config
         self._snapshot_provider = snapshot_provider or (lambda guild_id: None)
+        self._guild_ids_provider = guild_ids_provider or (lambda: (g.id for g in getattr(bot, "guilds", ())))
+        self._playback_suspended = False
         self._channel_provider = channel_provider or (lambda guild_id: None)
         self._db_path = db_path
         self._locale_resolver = locale_resolver
@@ -1320,8 +1323,11 @@ class PresenceManager:
         return None
 
     def ready(self) -> bool:
-        """掛鉤的入口檢查；功能關閉時是零成本的 no-op。設定重新載入後啟用也會自動開始。"""
-        if self._closed or not self.feature_enabled:
+        """掛鉤與 keepalive 共用同一個停用、恢復入口，避免重新發佈已過時的播放狀態。"""
+        if self._closed:
+            return False
+        if not self.feature_enabled:
+            self._suspend_playback()
             return False
         if not self._started:
             try:
@@ -1330,7 +1336,46 @@ class PresenceManager:
                 return False
             if not self.start():
                 return False
-        return self.unavailable_reason() is None
+        if self.unavailable_reason() is not None:
+            return False
+        if self._playback_suspended:
+            self._resume_playback()
+        return True
+
+    def _suspend_playback(self) -> None:
+        if self._playback_suspended:
+            return
+        self._playback_suspended = True
+        self._guilds.clear()
+        self._voice_home.clear()
+        for handles in (self._settle_handles, self._intro_handles):
+            for handle in handles.values():
+                handle.cancel()
+            handles.clear()
+        self._intro_pending.clear()
+        for user_id, st in list(self._runtime.items()):
+            if st.session_active or st.running:
+                self._touch(user_id, 0)
+
+    def _resume_playback(self) -> None:
+        # Events during suspension were intentionally ignored. Re-read only
+        # current sessions, including guilds that started playing while disabled.
+        listeners = set()
+        for guild_id in self._guild_ids_provider():
+            try:
+                snapshot = self._snapshot_provider(guild_id)
+            except Exception as error:
+                _log(f"Rich Presence snapshot failed: {type(error).__name__}", level=logging.WARNING)
+                continue
+            if snapshot is not None:
+                self._store_snapshot(guild_id, snapshot)
+                for user_id in snapshot.listeners:
+                    if self._tracked(user_id):
+                        self._voice_home[user_id] = guild_id
+                        listeners.add(user_id)
+        self._playback_suspended = False
+        for user_id in listeners:
+            self._touch(user_id, 0)
 
     def _resolve_db_path(self) -> str:
         if self._db_path:
@@ -1357,7 +1402,9 @@ class PresenceManager:
             return self._started
         reason = self.unavailable_reason()
         if reason is not None:
-            if reason != "disabled":
+            if reason == "disabled":
+                self._suspend_playback()
+            else:
                 self._warn_once(f"start:{reason}", f"Music Rich Presence is enabled but unavailable: {reason}")
             return False
         if not self._ensure_store():
@@ -2015,7 +2062,7 @@ class PresenceManager:
     def _keepalive_tick(self) -> None:
         if self._closed:
             return
-        if self.unavailable_reason() is not None:
+        if not self.ready():
             # 功能在執行中被關閉：清掉還在顯示的活動，之後不再更新
             for user_id, st in list(self._runtime.items()):
                 if st.session_active:

@@ -85,7 +85,7 @@
         "cooldown_announce": "⏳ {role} はクールダウン中です。 {when} を回復します。",
         "currently_disabled": "ℹ️ MentionLimit は現在無効になっています。 `/mentionlimit toggle` を使用して有効にします。",
         "disabled": "✅ MentionLimit は **無効** になり、クールダウン中のすべてのロールが復元されました。",
-        "disabled_partial_failure": "⚠️ 一部のロールは復元に失敗したため、自動的に再試行されます。ボットの権限を確認してください。",
+        "recovery_pending": "⚠️ 一部のロールまたは AutoMod の設定を反映できていません。自動的に再試行します。ボットの権限を確認してください。",
         "enabled": {
             "one": "✅ MentionLimit が **有効**になり、{count} ロールを管理します。",
             "other": "✅ MentionLimit が **有効**になり、{count} ロールを管理します。"
@@ -93,7 +93,7 @@
         "enabled_no_roles": "`/mentionlimit add` を使用して、管理するロールを追加します。",
         "role_added": "✅ **{role}** は、{seconds}s のクールダウンによるクールダウン管理について言及するために追加されました。",
         "role_removed": "✅ **{role}** はクールダウン管理に言及されなくなりました。",
-        "role_removed_restore_failed": "⚠️ メンション可能な状態を復元できませんでした。ロールの設定を手動で確認してください。",
+        "role_removed_restore_failed": "⚠️ メンション制限を完全に解除できませんでした。自動的に再試行します。ボットの権限を確認してください。",
         "role_removed_restored": " (クールダウン中でしたが、すぐに回復しました)",
         "role_updated": "✅ **{role}** の言及のクールダウン管理が {seconds}s のクールダウンに更新されました。"
     },

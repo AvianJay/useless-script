@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -683,6 +684,8 @@ class GuildPanelCompoundSettingsTests(unittest.TestCase):
 class GuildPanelAntiBeastTriggerTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_uninitialized_config_does_not_change_guild_state(self):
         cog = SimpleNamespace(
+            _guild_lock=lambda _: asyncio.Lock(),
+            _save_sync_fields=MagicMock(),
             _get_config=lambda guild_id: {
                 "enabled": False,
                 "rule_id": None,
@@ -694,11 +697,10 @@ class GuildPanelAntiBeastTriggerTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(GuildPanel.bot, "get_cog", return_value=cog),
             patch.object(GuildPanel.bot, "get_guild", return_value=guild),
-            patch.object(GuildPanel, "set_server_config") as save,
         ):
             await GuildPanel._apply_antibeast_panel_config(1, {})
         cog._apply_state.assert_not_awaited()
-        save.assert_called_once()
+        cog._save_sync_fields.assert_called_once()
 
     async def test_enabled_config_applies_runtime_state(self):
         config = {
@@ -706,7 +708,10 @@ class GuildPanelAntiBeastTriggerTests(unittest.IsolatedAsyncioTestCase):
             "rule_id": None,
             "everyone_mention_before": None,
         }
+        lock = asyncio.Lock()
         cog = SimpleNamespace(
+            _guild_lock=lambda _: lock,
+            _save_sync_fields=MagicMock(side_effect=lambda *_: self.assertTrue(lock.locked())),
             _get_config=lambda guild_id: config,
             _apply_state=AsyncMock(),
         )
@@ -714,9 +719,10 @@ class GuildPanelAntiBeastTriggerTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(GuildPanel.bot, "get_cog", return_value=cog),
             patch.object(GuildPanel.bot, "get_guild", return_value=guild),
-            patch.object(GuildPanel, "set_server_config"),
         ):
             await GuildPanel._apply_antibeast_panel_config(1, config)
+        cog._save_sync_fields.assert_called_once_with(1, config)
+        self.assertFalse(lock.locked())
         cog._apply_state.assert_awaited_once_with(
             guild,
             config,

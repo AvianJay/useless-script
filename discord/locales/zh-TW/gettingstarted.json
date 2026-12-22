@@ -237,6 +237,7 @@
         "remove": "刪除"
     },
     "compound": {
+        "announcement_editor": "請使用 `/moderation-message-format` 或網頁面板編輯懲處公告，保留公告模板與案件編號格式。",
         "unavailable_title": "無法開啟設定"
     },
     "dm": {
@@ -249,6 +250,7 @@
         "manage_guild_required": "只有具備管理伺服器權限的成員可以開啟快速設定。",
         "not_setup_owner": "只有開啟這次設定流程、且具備管理伺服器權限的成員可以操作。",
         "save_failed": "寫入伺服器設定失敗。",
+        "setting_changed": "此設定已變更或無法唯一識別。請返回清單並重新選擇。",
         "trigger_failed": "設定已儲存，但套用即時效果時發生錯誤。",
         "value_too_large": "設定值不可大於 {maximum}。",
         "value_too_small": "設定值不可小於 {minimum}。"
