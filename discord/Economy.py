@@ -408,6 +408,8 @@ def record_sale(guild_id: int, amount: float, is_admin_item: bool = False):
 # ==================== Transaction Log ====================
 
 ECONOMY_WEBHOOK_CONFIG_KEY = "economy_log_webhook_url"
+# 審計日誌在背景送出，可能同時有好幾筆；建立 webhook 要排隊，避免每筆各建一個
+_economy_webhook_lock = asyncio.Lock()
 
 
 def _economy_scope_label(guild_id: int) -> str:
@@ -497,42 +499,53 @@ async def _get_economy_log_channel():
     return None
 
 
-async def _get_or_create_economy_webhook(channel: discord.TextChannel):
-    webhook_url = get_server_config(channel.guild.id, ECONOMY_WEBHOOK_CONFIG_KEY)
-    webhook = None
+async def _get_or_create_economy_webhook(channel: discord.TextChannel, *, invalid_url: str = None):
+    """取得審計日誌用的 webhook，沒有就建立。
 
-    if webhook_url:
+    已儲存的 URL 直接拿來用，不先向 Discord 驗證；送出時才發現失效的話，
+    把失效的 URL 傳進 invalid_url 再呼叫一次，就會換成新的。
+    """
+    guild_id = channel.guild.id
+    async with _economy_webhook_lock:
+        webhook_url = get_server_config(guild_id, ECONOMY_WEBHOOK_CONFIG_KEY)
+        if webhook_url:
+            try:
+                webhook = discord.Webhook.from_url(webhook_url, client=bot)
+            except ValueError:
+                webhook = None
+            # 排隊期間別筆日誌可能已經換好新的，這時直接用新的
+            if webhook and webhook.url != invalid_url:
+                return webhook
+
         try:
-            webhook = discord.SyncWebhook.from_url(webhook_url)
-            webhook.fetch()
-        except Exception:
-            webhook = None
+            webhook = await channel.create_webhook(
+                name=f"{bot.user.name}-Economy",
+                avatar=await bot.user.default_avatar.read(),
+            )
+        except discord.HTTPException as e:
+            if e.code != 30007:  # 頻道的 webhook 數量已達上限
+                raise
+            webhook = next(
+                (existing for existing in await channel.webhooks() if existing.token and existing.url != invalid_url),
+                None,
+            )
+            if webhook is None:
+                return None
 
-    if webhook:
+        set_server_config(guild_id, ECONOMY_WEBHOOK_CONFIG_KEY, webhook.url)
         return webhook
 
-    try:
-        webhook_obj = await channel.create_webhook(
-            name=f"{bot.user.name}-Economy",
-            avatar=await bot.user.default_avatar.read(),
-        )
-        webhook_url = webhook_obj.url
-        set_server_config(channel.guild.id, ECONOMY_WEBHOOK_CONFIG_KEY, webhook_url)
-        return discord.SyncWebhook.from_url(webhook_url)
-    except discord.HTTPException as e:
-        if e.code != 30007:
-            raise
 
-    webhooks = await channel.webhooks()
-    for existing in webhooks:
-        try:
-            webhook = discord.SyncWebhook.from_url(existing.url)
-            webhook.fetch()
-            set_server_config(channel.guild.id, ECONOMY_WEBHOOK_CONFIG_KEY, existing.url)
-            return webhook
-        except Exception:
-            continue
-    return None
+async def _send_economy_webhook(channel: discord.TextChannel, webhook: discord.Webhook, **kwargs):
+    try:
+        await webhook.send(**kwargs)
+    except discord.HTTPException as e:
+        # 404：webhook 已被刪除；401：token 無效。其他錯誤（限流、5xx）換 webhook 也沒用
+        if e.status not in (401, 404):
+            raise
+        webhook = await _get_or_create_economy_webhook(channel, invalid_url=webhook.url)
+        if webhook:
+            await webhook.send(**kwargs)
 
 
 async def send_economy_audit_log(
@@ -654,7 +667,13 @@ async def send_economy_audit_log(
         embed.add_field(name=field[0], value=field[1], inline=field[2])
 
     try:
-        webhook.send(embed=embed, username=bot.user.name, avatar_url=bot.user.default_avatar.url)
+        await _send_economy_webhook(
+            channel,
+            webhook,
+            embed=embed,
+            username=bot.user.name,
+            avatar_url=bot.user.default_avatar.url,
+        )
     except Exception as e:
         log(f"Failed to send economy audit log: {e}", module_name="Economy", level=logging.ERROR)
 
