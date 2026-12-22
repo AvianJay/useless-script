@@ -33,7 +33,7 @@
 | 防刷頻 `anti_spam` | 同一人在 `time_window` 秒內發的訊息裡，最新一則和前面至少 `max_messages - 1` 則一模一樣或相似度達標，也就是湊滿 `max_messages` 則就觸發，觸發後計數歸零 | `max_messages`（5）、`time_window`（30）、`similarity` 相似度門檻 0–100（75）；預設動作：禁言 10 分鐘並刪訊息警告 |
 | 表情符號過多 `too_many_emojis` | 一則訊息的表情（自訂表情＋Unicode emoji）超過上限 | `max_emojis`（10）；預設動作：`warn` |
 | 標題過多 `too_many_h1` | 所有 `# ` 開頭的大標題行，字數加總超過上限；自訂表情算 1 個字，`##` 以下的標題不算 | `max_length`（20）；預設動作：`warn` |
-| 邀請連結 `anti_invite_link` | 訊息含 `discord.gg/…`、`discord.com/invite/…` 或 `discordapp.com/invite/…` | `allow_current_server`（否）：開啟後連到本伺服器的邀請不算，查不到的邀請（失效、亂打）一律當外部連結；預設動作：刪訊息並警告 |
+| 邀請連結 `anti_invite_link` | 訊息含 `discord.gg/…`、`discord.com/invite/…` 或 `discordapp.com/invite/…` | 可分別允許本伺服器 `allow_current_server`（否）、其他指定伺服器 `allowed_server_ids`（空）及 Discord Activity 邀請 `allow_activity_invites`（否）。只要有一個邀請未獲允許或查不到，就會觸發處置；預設刪訊息並警告 |
 | 用戶安裝應用程式濫用 `anti_uispam` | 成員用「裝在自己帳號上」的應用程式在伺服器裡下指令，`time_window` 秒內超過 `max_count` 次 | `max_count`（5）、`time_window`（60）；預設動作：刪訊息警告並禁言 10 分鐘 |
 
 ## 詐騙陷阱 scamtrap
@@ -86,5 +86,7 @@ Discord 原生 AutoMod 規則被觸發時，我把詳情貼到 `log_channel`：�
 ## 設定小技巧
 
 - 用 `/automod settings` 設 `ignore_channels` 時，`value` 填頻道提及或頻道 ID，用逗號分隔；填 `clear` 就清空。
-- 是非題設定（`allow_current_server`、`log_into_voice_channel`）填 `true` 或 `false`（`yes`／`no`、`on`／`off`、`1`／`0` 也行）。
+- 用 `/automod settings` 設 `anti_invite_link-allowed_server_ids` 時，填伺服器 ID，不是邀請連結。多個 ID 用逗號、空格或換行分隔；每次設定都會取代整份名單，填 `clear` 清空。
+- 將 `anti_invite_link-allow_activity_invites` 設為 `true`，可允許任何伺服器的 Discord Activity（嵌入式應用程式）邀請，不會因此放行一般邀請、直播或排程活動邀請。
+- 是非題設定（`allow_current_server`、`allow_activity_invites`、`log_into_voice_channel`）填 `true` 或 `false`（`yes`／`no`、`on`／`off`、`1`／`0` 也行）。
 - 設定頻道類參數時，我會先確認自己在那個頻道看得到也能發言，不行就不給存。

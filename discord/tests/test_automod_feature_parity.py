@@ -134,6 +134,19 @@ class AutomodFeatureParityTests(unittest.TestCase):
         self.assertEqual(set(AutoModerate.AUTOMOD_BOOLEAN_SETTINGS),
                          set(GuildPanel.AUTOMOD_BOOLEAN_KEYS))
 
+    def test_invite_exceptions_round_trip_through_web_panel(self):
+        self.assertCountEqual(_panel_js_features()["anti_invite_link"], _settings_pairs()["anti_invite_link"])
+        ids = ["123456789012345678", "987654321098765432"]
+        data = {"anti_invite_link": {"allowed_server_ids": "\n".join(ids), "allow_activity_invites": "false"}}
+        saved = GuildPanel._coerce(data, "automod_config")
+        self.assertEqual(saved["anti_invite_link"]["allowed_server_ids"], list(map(int, ids)))
+        self.assertIs(saved["anti_invite_link"]["allow_activity_invites"], False)
+        response = GuildPanel._serialize(saved, "automod_config")
+        self.assertEqual(response["anti_invite_link"]["allowed_server_ids"], ids)
+        self.assertEqual(GuildPanel._coerce(response, "automod_config")["anti_invite_link"], saved["anti_invite_link"])
+        with self.assertRaises(ValueError):
+            GuildPanel._coerce({"anti_invite_link": {"allowed_server_ids": "abc123"}}, "automod_config")
+
     def test_boolean_fields_declared_as_boolean_in_wizard(self):
         """AUTOMOD_BOOLEAN_SETTINGS 列到的欄位，在精靈 schema 裡必須是 boolean 型別。"""
         for schema in gs.automod_feature_schemas():

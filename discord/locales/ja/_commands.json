@@ -523,7 +523,9 @@
         },
         "setting": {
             "anti_invite_link-action": "anti_invite_link-action",
+            "anti_invite_link-allow_activity_invites": "anti_invite_link-allow_activity_invites",
             "anti_invite_link-allow_current_server": "anti_invite_link-allow_current_server",
+            "anti_invite_link-allowed_server_ids": "anti_invite_link-allowed_server_ids",
             "anti_invite_link-ignore_channels": "anti_invite_link-ignore_channels",
             "anti_raid-action": "アンチレイドアクション",
             "anti_raid-max_joins": "anti_raid-max_joins",

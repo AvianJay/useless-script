@@ -4,7 +4,7 @@ from discord import app_commands
 from globalenv import bot, start_bot, get_user_data, set_user_data, get_all_user_data, get_server_config, set_server_config, modules, config, get_command_mention
 from datetime import datetime, timezone, timedelta
 import asyncio
-from typing import Optional
+from typing import NamedTuple, Optional
 from difflib import SequenceMatcher
 import re
 import emoji
@@ -18,6 +18,7 @@ import sys
 from contextlib import closing
 
 import i18n
+from automod_invites import INVITE_ALLOW_FLAGS, AllowedServerIdsModal, format_allowed_server_ids, parse_allowed_server_ids
 from i18n import t, t_enum
 
 
@@ -71,6 +72,8 @@ all_settings = [
     "scamtrap-channel_id",
     "scamtrap-action",
     "anti_invite_link-allow_current_server",
+    "anti_invite_link-allowed_server_ids",
+    "anti_invite_link-allow_activity_invites",
     "anti_invite_link-action",
     "anti_invite_link-ignore_channels",
     "anti_uispam-max_count",
@@ -120,12 +123,20 @@ _voice_spam_tracker: dict[int, dict[tuple[int, int | None], list[datetime]]] = {
 # 單一伺服器的 key 數上限；只有超過才做一次全掃，平時是 O(1)
 _VOICE_SPAM_TRACKER_MAX_KEYS = 500
 
+
+class _InviteTarget(NamedTuple):
+    guild_id: int | None
+    is_activity: bool
+
+
 INVITE_LINK_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9-]+)",
-    re.IGNORECASE,
+    r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([A-Za-z0-9_-]+)",
+    re.IGNORECASE | re.ASCII,
 )
-_INVITE_GUILD_CACHE_TTL = timedelta(minutes=10)
-_invite_guild_cache: dict[str, tuple[int | None, datetime]] = {}
+_INVITE_CACHE_TTL = timedelta(minutes=10)
+_INVITE_CACHE_LIMIT = 4096
+# 僅快取 Discord 回傳的目標，不快取各伺服器的放行結果。
+_invite_cache: dict[str, tuple[datetime, _InviteTarget | None]] = {}
 AUTOMOD_IGNORE_CHANNEL_FEATURES = {
     "anti_invite_link",
     "too_many_h1",
@@ -142,7 +153,7 @@ AUTOMOD_IGNORE_CHANNEL_TYPES = {
 # 而完成按鈕還要一列，所以最多 4 個 Select。
 AUTOMOD_MAX_WIZARD_SELECTS = 4
 # 需要以布林值儲存的設定欄位（而非字串）
-AUTOMOD_BOOLEAN_SETTINGS = {"allow_current_server", "log_into_voice_channel"}
+AUTOMOD_BOOLEAN_SETTINGS = {*INVITE_ALLOW_FLAGS, "log_into_voice_channel"}
 # 處置在「沒有觸發訊息」的情境下執行的功能，必須用 analyze_member_join_action 驗證
 MESSAGELESS_ACTION_FEATURES = {"flagged_user", "anti_voice_spam"}
 
@@ -439,49 +450,63 @@ def _prune_voice_spam_tracker(guild_id: int, now: datetime, time_window: int) ->
 
 
 def _extract_invite_codes(content: str) -> list[str]:
-    seen = set()
-    codes = []
-    for code in INVITE_LINK_RE.findall(content or ""):
-        normalized = code.lower()
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        codes.append(normalized)
-    return codes
+    # 網域不分大小寫，但向 Discord 查詢和快取時都要保留邀請碼的原始大小寫。
+    return list(dict.fromkeys(INVITE_LINK_RE.findall(content or "")))
 
 
-async def _resolve_invite_guild_id(invite_code: str) -> int | None:
+async def _resolve_invite_target(invite_code: str) -> _InviteTarget | None:
     now = datetime.now(timezone.utc)
-    cached = _invite_guild_cache.get(invite_code)
-    if cached and (now - cached[1]) < _INVITE_GUILD_CACHE_TTL:
-        return cached[0]
+    cached = _invite_cache.get(invite_code)
+    if cached and now < cached[0]:
+        return cached[1]
 
-    guild_id = None
     try:
         invite = await bot.fetch_invite(invite_code)
-        invite_guild = getattr(invite, "guild", None)
-        if invite_guild:
-            guild_id = invite_guild.id
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        guild_id = None
+    except discord.NotFound:
+        target = None
+    except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, asyncio.TimeoutError):
+        # 暫時查不到時仍攔截，但不讓一次連線失敗影響接下來十分鐘。
+        return None
+    else:
+        # Activity 是嵌入式應用程式，不是直播、排程活動或網址上的查詢參數。
+        target_type = getattr(invite, "target_type", None)
+        is_activity = target_type == discord.InviteTarget.embedded_application or (
+            target_type in (None, discord.InviteTarget.unknown)
+            and getattr(invite, "target_application", None) is not None
+        )
+        guild = getattr(invite, "guild", None)
+        target = _InviteTarget(guild.id if guild is not None else None, is_activity)
 
-    _invite_guild_cache[invite_code] = (guild_id, now)
-    return guild_id
+    if len(_invite_cache) >= _INVITE_CACHE_LIMIT:
+        _invite_cache.pop(next(iter(_invite_cache)))
+    _invite_cache[invite_code] = (now + _INVITE_CACHE_TTL, target)
+    return target
 
 
-async def _get_external_invite_codes(message: discord.Message, guild_id: int, allow_current_server: bool) -> list[str]:
+async def _get_external_invite_codes(
+    message: discord.Message,
+    guild_id: int,
+    allow_current_server: bool,
+    allowed_server_ids: list[int | str] | str | None = None,
+    allow_activity_invites: bool = False,
+) -> list[str]:
     invite_codes = _extract_invite_codes(message.content)
     if not invite_codes:
         return []
-    if not allow_current_server:
+    allowed_ids = set(parse_allowed_server_ids(allowed_server_ids, strict=False))
+    if allow_current_server:
+        allowed_ids.add(guild_id)
+    if not allowed_ids and not allow_activity_invites:
         return invite_codes
 
     external_codes = []
     for invite_code in invite_codes:
-        invite_guild_id = await _resolve_invite_guild_id(invite_code)
-        if invite_guild_id != guild_id:
-            external_codes.append(invite_code)
+        target = await _resolve_invite_target(invite_code)
+        if target and (target.guild_id in allowed_ids or (allow_activity_invites and target.is_activity)):
+            continue
+        external_codes.append(invite_code)
     return external_codes
+
 
 def _text_similarity(a: str, b: str) -> float:
     """計算兩個字串的相似度 (0.0 ~ 1.0)"""
@@ -690,6 +715,8 @@ class QuickSetupView(discord.ui.View):
                         embed.add_field(name=t("automoderate.field.channel"), value=ch.mention if ch else v, inline=False)
                     elif k == "ignore_channels":
                         embed.add_field(name=t("automoderate.field.ignore_channels"), value=self._format_channel_list(guild, v), inline=False)
+                    elif k == "allowed_server_ids":
+                        embed.add_field(name=t("automoderate.field.allowed_server_ids"), value=format_allowed_server_ids(v), inline=False)
                     elif k in AUTOMOD_BOOLEAN_SETTINGS:
                         embed.add_field(name=t_enum("automoderate.field", k), value=t("common.state.yes") if _is_truthy(v) else t("common.state.no"), inline=False)
                     elif k == "action":
@@ -719,9 +746,6 @@ class QuickSetupView(discord.ui.View):
 
     def _update_components_step2(self, guild: discord.Guild):
         self.clear_items()
-        automod_settings = get_server_config(self.guild_id, "automod", {}).get(self.feature, {})
-        defaults = automod_settings.copy()
-
         if self.feature == "scamtrap":
             ch_sel = discord.ui.ChannelSelect(
                 placeholder=t("automoderate.quick_setup.trap_channel_ph"),
@@ -731,12 +755,17 @@ class QuickSetupView(discord.ui.View):
             ch_sel.callback = self._on_scamtrap_channel
             self.add_item(ch_sel)
         elif self.feature == "anti_invite_link":
-            allow_sel = discord.ui.Select(placeholder=t("automoderate.quick_setup.allow_invite_ph"), options=[
-                discord.SelectOption(label=t("common.state.yes"), value="True", description=t("automoderate.quick_setup.allow_invite_yes_desc")),
-                discord.SelectOption(label=t("common.state.no"), value="False", description=t("automoderate.quick_setup.allow_invite_no_desc")),
-            ])
-            allow_sel.callback = self._on_invite_allow_current_server_select
-            self.add_item(allow_sel)
+            stored = get_server_config(self.guild_id, "automod", {}).get(self.feature, {})
+            self.config["allowed_server_ids"] = parse_allowed_server_ids(stored.get("allowed_server_ids"), strict=False)
+            self.invite_flags = discord.ui.Select(
+                placeholder=t("automoderate.quick_setup.allow_invite_ph"),
+                min_values=0, max_values=len(INVITE_ALLOW_FLAGS),
+            )
+            for key in INVITE_ALLOW_FLAGS:
+                self.config[key] = _is_truthy(stored.get(key))
+                self.invite_flags.add_option(label=t_enum("automoderate.field", key), value=key, default=self.config[key])
+            self.invite_flags.callback = self._on_invite_flags_select
+            self.add_item(self.invite_flags)
         elif self.feature == "escape_punish":
             punish_sel = discord.ui.Select(placeholder=t("automoderate.quick_setup.punishment_ph"), options=[
                 discord.SelectOption(label=t("moderate.action_name.ban"), value="ban", description=t("moderate.duration.permanent")),
@@ -900,6 +929,11 @@ class QuickSetupView(discord.ui.View):
         action_sel.callback = self._on_action_select
         self.add_item(action_sel)
 
+        if self.feature == "anti_invite_link":
+            edit_servers = discord.ui.Button(label=t("automoderate.field.allowed_server_ids"), style=discord.ButtonStyle.secondary)
+            edit_servers.callback = self._edit_allowed_servers
+            self.add_item(edit_servers)
+
         btn = discord.ui.Button(label=t("automoderate.quick_setup.finish_btn"), style=discord.ButtonStyle.success)
         btn.callback = self._on_finish
         self.add_item(btn)
@@ -911,7 +945,6 @@ class QuickSetupView(discord.ui.View):
         feat_defaults = {
             "too_many_h1": {"max_length": "20"},
             "too_many_emojis": {"max_emojis": "10"},
-            "anti_invite_link": {"allow_current_server": "False"},
             "anti_uispam": {"max_count": "5", "time_window": "60"},
             "anti_raid": {"max_joins": "5", "time_window": "60"},
             "anti_spam": {"max_messages": "5", "time_window": "30", "similarity": "75"},
@@ -949,10 +982,19 @@ class QuickSetupView(discord.ui.View):
         await interaction.response.defer()
         await interaction.message.edit(embed=self._get_embed(interaction.guild), view=self)
 
-    async def _on_invite_allow_current_server_select(self, interaction: discord.Interaction):
-        self.config["allow_current_server"] = interaction.data["values"][0]
-        await interaction.response.defer()
-        await interaction.message.edit(embed=self._get_embed(interaction.guild), view=self)
+    async def _on_invite_flags_select(self, interaction: discord.Interaction):
+        selected = interaction.data.get("values", [])
+        for option in self.invite_flags.options:
+            option.default = option.value in selected
+            self.config[option.value] = option.default
+        await interaction.response.edit_message(embed=self._get_embed(interaction.guild), view=self)
+
+    async def _edit_allowed_servers(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(AllowedServerIdsModal(self.config["allowed_server_ids"], self._set_allowed_servers))
+
+    async def _set_allowed_servers(self, interaction: discord.Interaction, ids: list[int]):
+        self.config["allowed_server_ids"] = ids
+        await interaction.response.edit_message(embed=self._get_embed(interaction.guild), view=self)
 
     async def _on_uispam_count_select(self, interaction: discord.Interaction):
         self.config["max_count"] = interaction.data["values"][0]
@@ -1053,6 +1095,8 @@ class QuickSetupView(discord.ui.View):
             if k and v is not None:
                 if k == "ignore_channels":
                     automod_settings[self.feature][k] = _normalize_channel_id_list(v)
+                elif k == "allowed_server_ids":
+                    automod_settings[self.feature][k] = v
                 elif k in AUTOMOD_BOOLEAN_SETTINGS:
                     automod_settings[self.feature][k] = _is_truthy(v)
                 else:
@@ -1243,6 +1287,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         for key, value in automod_settings.items():
             desc += f"**{key}**:"
             for subkey, subvalue in value.items():
+                if subkey == "allowed_server_ids":
+                    subvalue = format_allowed_server_ids(subvalue)
                 desc += f"\n - {subkey}: {subvalue}"
             desc += "\n"
         embed.description = desc
@@ -1337,6 +1383,12 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
             automod_settings = {}
         setting_base = setting.split("-")[0]
         setting_key = setting.split("-")[1] if len(setting.split("-")) > 1 else None
+        if setting_base == "anti_invite_link" and setting_key == "allowed_server_ids":
+            try:
+                value = parse_allowed_server_ids(value)
+            except ValueError as error:
+                await interaction.response.send_message(str(error), ephemeral=True)
+                return
         if setting_base not in automod_settings:
             if setting_base == "flagged_user":
                 _ensure_flagged_user_settings(automod_settings, guild_id)
@@ -1456,6 +1508,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                 embed=build_action_preview_embed(action_analysis, title=t("automoderate.action_setup_done_title"), saved=True),
             )
         else:
+            if setting_key == "allowed_server_ids":
+                value = format_allowed_server_ids(value)
             await interaction.response.send_message(t("automoderate.msg.setting_set", setting=setting, value=value))
     
     @app_commands.command(name=app_commands.locale_str("check-action", i18n_key="cmd.automoderate.automod.check_action.name"), description=app_commands.locale_str("Check whether an automod action command is valid", i18n_key="cmd.automoderate.automod.check_action.desc"))
@@ -2204,7 +2258,11 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         if anti_invite_settings.get("enabled", False) and not _is_ignored_channel(anti_invite_settings, message_channel_id):
             allow_current_server = _is_truthy(anti_invite_settings.get("allow_current_server", False))
             action = anti_invite_settings.get("action") or t("automoderate.default_action.invite_link")
-            external_invite_codes = await _get_external_invite_codes(message, guild_id, allow_current_server)
+            external_invite_codes = await _get_external_invite_codes(
+                message, guild_id, allow_current_server,
+                allowed_server_ids=anti_invite_settings.get("allowed_server_ids"),
+                allow_activity_invites=_is_truthy(anti_invite_settings.get("allow_activity_invites")),
+            )
             if external_invite_codes:
                 try:
                     await do_action_str(action, guild=message.guild, user=message.author, message=message)

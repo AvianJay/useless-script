@@ -523,7 +523,9 @@
         },
         "setting": {
             "anti_invite_link-action": "邀請連結-執行動作",
+            "anti_invite_link-allow_activity_invites": "邀請連結-允許 Activity 邀請",
             "anti_invite_link-allow_current_server": "邀請連結-允許本伺服器連結",
+            "anti_invite_link-allowed_server_ids": "邀請連結-額外允許的伺服器 ID",
             "anti_invite_link-ignore_channels": "邀請連結-忽略頻道",
             "anti_raid-action": "防突襲（大量加入偵測）-執行動作",
             "anti_raid-max_joins": "防突襲（大量加入偵測）-最大加入數量",

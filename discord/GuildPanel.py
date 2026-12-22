@@ -4,6 +4,7 @@ from globalenv import (
 )
 from logger import log
 import i18n
+from automod_invites import INVITE_ALLOW_FLAGS, parse_allowed_server_ids
 from i18n import t
 
 if "Website" not in modules:
@@ -46,7 +47,7 @@ AUTOMOD_FEATURE_IDS = (
     "flagged_user",
 )
 # 需以布林值往返的 automod 欄位（對應 AutoModerate.AUTOMOD_BOOLEAN_SETTINGS）
-AUTOMOD_BOOLEAN_KEYS = ("allow_current_server", "log_into_voice_channel")
+AUTOMOD_BOOLEAN_KEYS = (*INVITE_ALLOW_FLAGS, "log_into_voice_channel")
 
 
 def _analyze_automod_action(feature_name, action, guild_id):
@@ -913,6 +914,9 @@ def _serialize(value, stype, guild_id=None):
                     continue
                 if key in AUTOMOD_BOOLEAN_KEYS:
                     row[key] = _coerce_bool(item_value)
+                elif key == "allowed_server_ids":
+                    # Discord ID 超過 JavaScript 安全整數範圍。
+                    row[key] = [str(server_id) for server_id in parse_allowed_server_ids(item_value, strict=False)]
                 elif key == "ignore_channels":
                     raw_channels = item_value if isinstance(item_value, list) else re.findall(r"\d+", str(item_value))
                     row[key] = [str(channel_id) for channel_id in raw_channels if str(channel_id).isdigit()]
@@ -1071,6 +1075,9 @@ def _coerce(value, stype, guild_id=None):
                         row[k] = v
                     else:
                         row[k] = str(v).strip().lower() in ("true", "1", "yes", "on")
+                    continue
+                if k == "allowed_server_ids":
+                    row[k] = parse_allowed_server_ids(v)
                     continue
                 if k == "ignore_channels":
                     if isinstance(v, list):

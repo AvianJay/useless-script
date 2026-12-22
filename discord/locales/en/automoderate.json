@@ -32,6 +32,8 @@
     },
     "err": {
         "action_source_invalid": "`action_source` only accepts local / api / both.",
+        "invalid_server_ids": "Enter server IDs, not invite links. Separate IDs with commas, spaces, or new lines. Use `clear` to empty the list.",
+        "server_ids_too_long": "The comma-separated list of server IDs cannot exceed 4,000 characters.",
         "automod_detect_needs_channel": "Pick a notification channel for AutoMod detection first.",
         "boolean_expected": "`{setting}` only accepts true or false.",
         "channel_no_perms": "⚠️ The bot can't view or send messages in {channel}; adjust its permissions before configuring this.",
@@ -87,7 +89,9 @@
     },
     "field": {
         "action": "Action",
+        "allow_activity_invites": "Allow Discord Activity invites",
         "allow_current_server": "Allow this server's links",
+        "allowed_server_ids": "Additional allowed server IDs",
         "channel": "Channel",
         "executed_action": "Action taken",
         "ignore_channels": "Ignored channels",
@@ -124,7 +128,7 @@
         "action_syntax_title": "⚙️ Action string syntax",
         "desc": "AutoModerate provides several automated protections to help admins keep order in the server.\nUse {quick_setup} for the interactive quick setup (recommended), {setup} to configure all options for one feature at once, {toggle} to enable or disable a feature, {settings} to tweak individual parameters, and {view} to see the current configuration.",
         "feature_body": {
-            "anti_invite_link": "Detects Discord invite links; you can choose whether to allow invites to this server.\nSettings: `allow_current_server`, `action`, `ignore_channels`",
+            "anti_invite_link": "Checks each Discord invite separately. Allow this server (`allow_current_server`), other servers (`allowed_server_ids`, comma-separated IDs or `clear`), or Discord Activity invites (`allow_activity_invites`). Unresolved invites still trigger the action.\nOther settings: `action`, `ignore_channels`",
             "anti_raid": "Detects a burst of users joining, then actions everyone who joined in the window.\nSettings: `max_joins` (default 5), `time_window` (seconds, default 60), `action`",
             "anti_spam": "Detects a user sending identical or highly similar messages in a short window.\nSettings: `max_messages` (default 5), `time_window` (seconds, default 30), `similarity` (threshold 0-100, default 75), `action`, `ignore_channels`",
             "anti_uispam": "Detects how often a user triggers commands via User Install, to prevent abuse.\nSettings: `max_count` (default 5), `time_window` (seconds, default 60), `action`, `ignore_channels`",
@@ -140,6 +144,7 @@
         "title": "Auto-moderation features"
     },
     "modal": {
+        "server_ids_label": "Server IDs (comma or newline; blank to clear)",
         "custom_action_label": "Action string",
         "custom_action_ph": "e.g. mute 30m spamming, delete {user} please don't spam",
         "custom_action_title": "Custom action"
@@ -152,9 +157,7 @@
     "quick_setup": {
         "action_ph": "Action (pick one)",
         "action_source_ph": "Pick the action source",
-        "allow_invite_no_desc": "Any Discord invite link triggers it",
-        "allow_invite_ph": "Allow invite links to this server?",
-        "allow_invite_yes_desc": "Only block invites to other servers",
+        "allow_invite_ph": "Choose which invites to allow (zero or more)",
         "ban_duration_ph": "Ban duration",
         "days_30": "30 days",
         "days_7": "7 days",

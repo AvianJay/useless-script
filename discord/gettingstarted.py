@@ -29,6 +29,7 @@ from globalenv import (
 )
 from logger import log
 import i18n
+from automod_invites import AllowedServerIdsModal, format_allowed_server_ids
 from i18n import t
 
 
@@ -2368,6 +2369,8 @@ def automod_feature_schemas(*, locale: str | None = None) -> list[dict]:
             "description": tt("gettingstarted.automod.feature.anti_invite_link.desc"),
             "fields": [
                 {"key": "allow_current_server", "label": tt("gettingstarted.automod.feature.anti_invite_link.field.allow_current_server"), "type": "boolean", "default": False},
+                {"key": "allowed_server_ids", "label": tt("automoderate.field.allowed_server_ids"), "type": "server_id_list", "default": []},
+                {"key": "allow_activity_invites", "label": tt("automoderate.field.allow_activity_invites"), "type": "boolean", "default": False},
                 {
                     "key": "action",
                     "label": tt("gettingstarted.automod.field.action"),
@@ -2553,6 +2556,8 @@ def format_automod_field(guild: discord.Guild, field_schema: dict, value: Any) -
     field_type = field_schema.get("type")
     if field_type == "boolean":
         return t("common.state.yes") if bool(value) else t("common.state.no")
+    if field_type == "server_id_list":
+        return format_allowed_server_ids(value)
     if field_type == "channel":
         channel = guild.get_channel(int(value)) if str(value).isdigit() else None
         return channel.mention if channel else t("gettingstarted.value.unknown_channel", value=value)
@@ -3034,6 +3039,10 @@ class AutoModerateFieldView(SetupView):
         await self.save_value(interaction, False)
 
     async def edit(self, interaction: discord.Interaction):
+        if self.field_schema["type"] == "server_id_list":
+            data = get_automod_feature_data(self.session.guild.id, self.feature_id)
+            await interaction.response.send_modal(AllowedServerIdsModal(data.get(self.field_schema["key"]), self.save_value))
+            return
         await interaction.response.send_modal(AutoModerateFieldModal(self))
 
     async def clear(self, interaction: discord.Interaction):

@@ -33,7 +33,7 @@ These skip members with the "Administrator" permission and ignore messages sent 
 | Anti-spam `anti_spam` | Within `time_window` seconds, a user's newest message is identical or similar enough to at least `max_messages - 1` earlier ones, i.e. `max_messages` near-duplicates in total. The counter resets after it fires | `max_messages` (5), `time_window` (30), `similarity` threshold 0–100 (75); default action: 10-minute timeout plus delete with a warning |
 | Too many emojis `too_many_emojis` | A message with more emojis (custom + Unicode) than the limit | `max_emojis` (10); default action: `warn` |
 | Too many headings `too_many_h1` | The combined length of all lines starting with `# ` exceeds the limit. A custom emoji counts as 1 character; `##` and smaller headings don't count | `max_length` (20); default action: `warn` |
-| Invite links `anti_invite_link` | Messages containing `discord.gg/…`, `discord.com/invite/…` or `discordapp.com/invite/…` | `allow_current_server` (no): when on, invites to this server are fine; invites I can't resolve (expired, made up) are treated as external. Default action: delete with a warning |
+| Invite links `anti_invite_link` | Messages containing `discord.gg/…`, `discord.com/invite/…` or `discordapp.com/invite/…` | Independently allow this server with `allow_current_server` (no), other servers with `allowed_server_ids` (empty), or Discord Activity invites with `allow_activity_invites` (no). A single disallowed or unresolved invite triggers the action. Default: delete with a warning |
 | User-installed app abuse `anti_uispam` | A member using an app installed on their own account to run commands in your server more than `max_count` times within `time_window` seconds | `max_count` (5), `time_window` (60); default action: delete with a warning plus a 10-minute timeout |
 
 ## Scam trap `scamtrap`
@@ -86,5 +86,7 @@ When someone joins, I check them against two lists. On a hit I post to `log_chan
 ## Settings tips
 
 - For `ignore_channels` in `/automod settings`, put channel mentions or IDs in `value`, separated by commas. Use `clear` to empty the list.
-- Yes/no settings (`allow_current_server`, `log_into_voice_channel`) take `true` or `false` (`yes`/`no`, `on`/`off`, `1`/`0` work too).
+- For `anti_invite_link-allowed_server_ids` in `/automod settings`, enter server IDs, not invite links. Separate IDs with commas, spaces, or new lines. Each update replaces the list; use `clear` to empty it.
+- Set `anti_invite_link-allow_activity_invites` to `true` to allow Discord Activity (embedded app) invites from any server. This does not exempt regular, stream, or scheduled event invites.
+- Yes/no settings (`allow_current_server`, `allow_activity_invites`, `log_into_voice_channel`) take `true` or `false` (`yes`/`no`, `on`/`off`, `1`/`0` work too).
 - For channel settings, I first check that I can see and talk in that channel. If not, the setting isn't saved.

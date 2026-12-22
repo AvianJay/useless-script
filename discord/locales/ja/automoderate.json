@@ -32,6 +32,8 @@
     },
     "err": {
         "action_source_invalid": "`action_source` は、ローカル / API / 両方のみを受け入れます。",
+        "invalid_server_ids": "招待リンクではなくサーバー ID を入力してください。複数の ID はカンマ、スペース、改行で区切り、`clear` でリストを空にできます。",
+        "server_ids_too_long": "サーバー ID のリストはカンマ区切りで 4000 文字以内にしてください。",
         "automod_detect_needs_channel": "まず、AutoMod 検出用の通知チャンネルを選択します。",
         "boolean_expected": "`{setting}` には true または false のみ指定できます。",
         "channel_no_perms": "⚠️ ボットは {channel} のメッセージを表示または送信できません。これを設定する前に権限を調整してください。",
@@ -87,7 +89,9 @@
     },
     "field": {
         "action": "アクション",
+        "allow_activity_invites": "Discord アクティビティへの招待を許可",
         "allow_current_server": "このサーバーのリンクを許可する",
+        "allowed_server_ids": "追加で許可するサーバー ID",
         "channel": "チャンネル",
         "executed_action": "講じられたアクション",
         "ignore_channels": "無視されたチャンネル",
@@ -124,7 +128,7 @@
         "action_syntax_title": "⚙️ アクション文字列の構文",
         "desc": "AutoModerate は、管理者がサーバー内の秩序を保つのに役立ついくつかの自動保護を提供します。\n対話型のクイック セットアップには {quick_setup} を使用し (推奨)、1 つの機能のすべてのオプションを一度に構成するには {setup}、機能を有効または無効にするには {toggle} を使用します。 {settings} を使用して個々のパラメーターを調整し、{view} を使用して現在の構成を確認します。",
         "feature_body": {
-            "anti_invite_link": "Discordの招待リンクを検出します。このサーバーへの招待を許可するかどうかを選択できます。\n設定: `allow_current_server`、`action`、`ignore_channels`",
+            "anti_invite_link": "Discord の招待リンクを 1 件ずつ確認します。このサーバー（`allow_current_server`）、指定したサーバー（`allowed_server_ids`、ID はカンマ区切り、`clear` で消去）、アクティビティへの招待（`allow_activity_invites`）を個別に許可できます。確認できない招待も処置の対象です。\nその他の設定: `action`、`ignore_channels`",
             "anti_raid": "大量のユーザーの参加を検出し、ウィンドウに参加した全員にアクションを実行します。\n設定: `max_joins` (デフォルト 5)、`time_window` (秒、デフォルト 60)、`action`",
             "anti_spam": "短いウィンドウで同一または非常に類似したメッセージを送信するユーザーを検出します。\n設定: `max_messages` (デフォルト 5)、`time_window` (秒、デフォルト 30)、`similarity` (しきい値 0 ～ 100、デフォルト 75)、 `action`、`ignore_channels`",
             "anti_uispam": "悪用を防ぐために、ユーザーがユーザー インストールを介してコマンドをトリガーする頻度を検出します。\n設定: `max_count` (デフォルト 5)、`time_window` (秒、デフォルト 60)、`action`、`ignore_channels`",
@@ -140,6 +144,7 @@
         "title": "自動モデレーション機能"
     },
     "modal": {
+        "server_ids_label": "サーバー ID（カンマまたは改行で区切り、空欄で消去）",
         "custom_action_label": "アクション文字列",
         "custom_action_ph": "例： 30 分間スパムをミュートします。{user} を削除してください。スパムを送信しないでください。",
         "custom_action_title": "カスタムアクション"
@@ -152,9 +157,7 @@
     "quick_setup": {
         "action_ph": "アクション (1 つ選択)",
         "action_source_ph": "アクションソースを選択してください",
-        "allow_invite_no_desc": "Discord の招待リンクがトリガーされます",
-        "allow_invite_ph": "このサーバーへの招待リンクを許可しますか?",
-        "allow_invite_yes_desc": "他のサーバーへの招待のみをブロックする",
+        "allow_invite_ph": "許可する招待を選択（複数選択・選択なしも可）",
         "ban_duration_ph": "禁止期間",
         "days_30": "30日",
         "days_7": "7日間",

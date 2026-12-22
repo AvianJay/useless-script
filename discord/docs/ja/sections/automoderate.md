@@ -33,7 +33,7 @@
 | スパム対策 `anti_spam` | `time_window` 秒以内に、同じ人の最新メッセージが直前の `max_messages - 1` 件以上と同一または十分に似ている、つまり似たメッセージが合計 `max_messages` 件そろうと発動。発動後はカウントをリセット | `max_messages`（5）、`time_window`（30）、`similarity` 類似度のしきい値 0–100（75）。既定の処置：10 分タイムアウト＋削除して警告 |
 | 絵文字が多すぎる `too_many_emojis` | 1 つのメッセージの絵文字（カスタム絵文字＋Unicode 絵文字）が上限を超える | `max_emojis`（10）。既定の処置：`warn` |
 | 見出しが多すぎる `too_many_h1` | `# ` で始まる大見出しの行の文字数合計が上限を超える。カスタム絵文字は 1 文字扱いで、`##` 以下の見出しは数えません | `max_length`（20）。既定の処置：`warn` |
-| 招待リンク `anti_invite_link` | `discord.gg/…`、`discord.com/invite/…`、`discordapp.com/invite/…` を含むメッセージ | `allow_current_server`（いいえ）：オンにするとこのサーバーへの招待は OK。確認できない招待（期限切れ、でたらめ）は外部扱い。既定の処置：削除して警告 |
+| 招待リンク `anti_invite_link` | `discord.gg/…`、`discord.com/invite/…`、`discordapp.com/invite/…` を含むメッセージ | このサーバー `allow_current_server`（いいえ）、指定したサーバー `allowed_server_ids`（空）、Discord アクティビティへの招待 `allow_activity_invites`（いいえ）を個別に許可できます。許可されていない招待や確認できない招待が 1 件でもあれば処置の対象です。既定の処置：削除して警告 |
 | ユーザーインストールアプリの乱用 `anti_uispam` | メンバーが自分のアカウントに入れたアプリでサーバー内のコマンドを `time_window` 秒以内に `max_count` 回より多く実行 | `max_count`（5）、`time_window`（60）。既定の処置：削除して警告＋10 分タイムアウト |
 
 ## 詐欺トラップ `scamtrap`
@@ -86,5 +86,7 @@ Discord 標準の AutoMod ルールが発動すると、詳細を `log_channel` 
 ## 設定のコツ
 
 - `/automod settings` で `ignore_channels` を設定するときは、`value` にチャンネルのメンションか ID をカンマ区切りで入れます。`clear` で空にできます。
-- はい／いいえの設定（`allow_current_server`、`log_into_voice_channel`）は `true` か `false`（`yes`／`no`、`on`／`off`、`1`／`0` も可）。
+- `/automod settings` で `anti_invite_link-allowed_server_ids` を設定する際は、招待リンクではなくサーバー ID を入力します。複数の ID はカンマ、スペース、改行で区切ります。毎回リスト全体が置き換わり、`clear` で空にできます。
+- `anti_invite_link-allow_activity_invites` を `true` にすると、どのサーバーの Discord アクティビティ（埋め込みアプリ）への招待も許可します。通常の招待、配信や予定されたイベントへの招待は対象外です。
+- はい／いいえの設定（`allow_current_server`、`allow_activity_invites`、`log_into_voice_channel`）は `true` か `false`（`yes`／`no`、`on`／`off`、`1`／`0` も可）。
 - チャンネル系の設定では、そのチャンネルを私が閲覧・発言できるか先に確認し、できなければ保存しません。

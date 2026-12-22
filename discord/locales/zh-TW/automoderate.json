@@ -40,10 +40,12 @@
         "detect_mode_invalid": "`detect_mode` 只接受 `same_channel` 或 `any_channel`。",
         "flagged_user_needs_channel": "標記用戶加入偵測請先選擇通知頻道。",
         "invalid_feature": "無效的功能。",
+        "invalid_server_ids": "請輸入伺服器 ID，並用逗號、空格或換行分隔。不要填邀請連結。輸入 `clear` 可清空名單。",
         "local_match_mode_invalid": "`local_match_mode` 只接受 active / history。",
         "not_enabled": "自動管理尚未啟用。",
         "pick_action": "請選擇處置動作。",
         "scamtrap_needs_channel": "詐騙陷阱請先選擇陷阱頻道。",
+        "server_ids_too_long": "伺服器 ID 清單過長。以逗號分隔後不得超過 4000 個字元。",
         "unparseable_channels": "⚠️ 無法解析以下頻道：`{channels}`。請使用頻道提及或頻道 ID，並以逗號分隔。"
     },
     "feature_desc": {
@@ -87,7 +89,9 @@
     },
     "field": {
         "action": "處置動作",
+        "allow_activity_invites": "允許 Discord Activity 邀請",
         "allow_current_server": "允許本伺服器連結",
+        "allowed_server_ids": "額外允許的伺服器 ID",
         "channel": "頻道",
         "executed_action": "執行動作",
         "ignore_channels": "忽略頻道",
@@ -118,7 +122,7 @@
         "action_syntax_title": "⚙️ 動作指令語法",
         "desc": "自動管理 (AutoModerate) 提供多種自動化保護功能，協助管理員維護伺服器秩序。\n使用 {quick_setup} 互動式快速設定（推薦），使用 {setup} 一次設定某功能的所有選項，使用 {toggle} 啟用或停用功能，使用 {settings} 單獨調整參數，使用 {view} 查看目前設定。",
         "feature_body": {
-            "anti_invite_link": "偵測 Discord 邀請連結，可選擇是否允許本伺服器的邀請連結。\n設定項: `allow_current_server`（是否允許本服邀請）、`action`、`ignore_channels`（忽略頻道）",
+            "anti_invite_link": "逐一檢查 Discord 邀請連結。可分別允許本伺服器（`allow_current_server`）、指定伺服器（`allowed_server_ids`，多個 ID 用逗號分隔，`clear` 清空）及 Discord Activity 邀請（`allow_activity_invites`）。查不到的邀請仍會觸發處置。\n其他設定：`action`、`ignore_channels`",
             "anti_raid": "偵測短時間內大量用戶加入伺服器，觸發時對所有新加入者執行處置。\n設定項: `max_joins`（最大加入數，預設5）、`time_window`（秒，預設60）、`action`",
             "anti_spam": "偵測用戶短時間內發送相同或高度相似的訊息。\n設定項: `max_messages`（最大訊息數，預設5）、`time_window`（秒，預設30）、`similarity`（相似度閾值 0~100，預設75）、`action`、`ignore_channels`（忽略頻道）",
             "anti_uispam": "偵測用戶透過 User Install 方式觸發的指令頻率，防止濫用。\n設定項: `max_count`（最大次數，預設5）、`time_window`（秒，預設60）、`action`、`ignore_channels`（忽略頻道）",
@@ -134,6 +138,7 @@
         "title": "自動管理功能介紹"
     },
     "modal": {
+        "server_ids_label": "伺服器 ID（逗號或換行分隔，留空清除）",
         "custom_action_label": "處置動作指令",
         "custom_action_ph": "例：mute 30m 刷頻, delete {user} 請勿刷頻",
         "custom_action_title": "自訂處置動作"
@@ -146,9 +151,7 @@
     "quick_setup": {
         "action_ph": "處置動作（選一個）",
         "action_source_ph": "選擇處置來源",
-        "allow_invite_no_desc": "任何 Discord 邀請連結都會觸發",
-        "allow_invite_ph": "是否允許本伺服器邀請連結",
-        "allow_invite_yes_desc": "只阻擋其他伺服器的邀請連結",
+        "allow_invite_ph": "選擇允許的邀請類型（可複選或不選）",
         "ban_duration_ph": "封禁時長",
         "days_30": "30 天",
         "days_7": "7 天",

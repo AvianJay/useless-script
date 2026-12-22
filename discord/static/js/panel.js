@@ -1061,6 +1061,8 @@ const AUTOMOD_FEATURES = [
     ]},
     { id: 'anti_invite_link', label: '🔗 ' + t('web.js.automod.invite'), desc: t('web.js.automod.invite_desc'), fields: [
         { key: 'allow_current_server', label: t('web.js.automod.f_allow_current'), type: 'boolean', default: false },
+        { key: 'allowed_server_ids', label: t('web.js.automod.f_allowed_server_ids'), type: 'server_id_list', default: [] },
+        { key: 'allow_activity_invites', label: t('web.js.automod.f_allow_activity_invites'), type: 'boolean', default: false },
         { key: 'action', label: t('web.js.automod.f_action'), type: 'string', default: 'delete {user}，請勿發送其他伺服器的邀請連結。' },
         { key: 'ignore_channels', label: t('web.js.automod.f_ignore_channels'), type: 'channel_list', default: [] },
     ]},
@@ -1314,6 +1316,16 @@ function buildAutomodConfigEditor(mod, s, value, channels) {
                 row.appendChild(wrap);
             } else if (field.type === 'channel_list') {
                 row.appendChild(buildAutomodChannelListEditor(rawCur, val => setFeatValue(feat.id, field.key, val), field.channelTypes));
+            } else if (field.type === 'server_id_list') {
+                const input = document.createElement('textarea');
+                input.className = 'form-input';
+                input.rows = 2;
+                input.value = Array.isArray(rawCur) ? rawCur.join('\n') : cur;
+                input.placeholder = '123456789012345678, 987654321098765432';
+                input.setAttribute('aria-label', field.label);
+                input.style.flex = '1';
+                input.addEventListener('input', () => setFeatValue(feat.id, field.key, input.value));
+                row.appendChild(input);
             } else if (field.type === 'number') {
                 const input = document.createElement('input');
                 input.type = 'number';
