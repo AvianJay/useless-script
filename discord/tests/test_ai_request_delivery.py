@@ -14,7 +14,7 @@ import discord
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
-from ai import AIAskUserView, AICommands, BrowserApprovalView, SAFE_MENTIONS
+from ai import AIAskUserView, AICommands, BrowserApprovalView, MentionResolver, SAFE_MENTIONS
 
 
 class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -260,6 +260,138 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctx.reply.await_args.kwargs["files"], [attachment])
         self.ctx.send.assert_not_awaited()
         self.assertEqual(self.add_message.call_count, 2)
+        self.assertEqual(self.balance, 83.0)  # input 3 + output 6 + separate file 8
+
+    async def test_long_reply_is_billed_once_and_file_length_stays_in_history(self):
+        # Use the real delivery preparation to exercise the automatic file threshold.
+        prepare = AICommands._prepare_ai_response_delivery.__get__(self.cog)
+        with (
+            patch.object(self.cog, "_prepare_ai_response_delivery", new=prepare),
+            patch.object(self.cog, "_build_pending_file_attachment", return_value=object()),
+            patch.object(self.cog, "_build_pending_image_files", side_effect=lambda _: []),
+            patch("ai.render_rich_markdown_images", side_effect=lambda text, **_: (text, [])),
+        ):
+            for length in (3650, 3651):
+                for slash in (False, True):
+                    with self.subTest(length=length, slash=slash):
+                        self.balance = 10000.0
+                        self.generate.return_value = ("a" * length, "test model", 0.1, None)
+                        if slash:
+                            interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
+                            await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+                        else:
+                            await self._wait(self._start_text())
+                        self.assertEqual(self.balance, 10000 - 3 - length)
+                        self.assertEqual(self.charge.call_args.args, (99, length))
+                        history = self.add_message.call_args.args[2]
+                        if length == 3651:
+                            self.assertIn("[file:ai-response-long.txt, chars=3651]", history)
+                        else:
+                            self.assertNotIn("[file:", history)
+        self.refund.assert_not_called()
+
+    async def test_text_delivery_failure_refunds_only_actual_debits_even_when_error_reply_fails(self):
+        self.balance = 5.0
+        self.ctx.reply.side_effect = RuntimeError("unavailable")
+        with patch("ai.log"), self.assertRaisesRegex(RuntimeError, "unavailable"):
+            await self._wait(self._start_text())
+        self.refund.assert_called_once_with(99, 5.0)
+        self.assertEqual(self.balance, 5.0)
+        self.assertEqual(self.ctx.reply.await_count, 2)
+        self.add_message.assert_not_called()
+        self.assertEqual(self.cog._active_ai_requests, {})
+
+    async def test_slash_required_file_failure_refunds_input_and_output(self):
+        interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
+        interaction.followup.send.side_effect = RuntimeError("file failed")
+        pending = {"filename": "answer.txt", "content": "filedata"}
+        with (
+            patch("ai.log"),
+            patch.object(self.cog, "_prepare_ai_response_delivery", return_value=("answer", "answer", pending, [])),
+            patch.object(self.cog, "_can_inline_file_response", return_value=False),
+            patch.object(self.cog, "_build_pending_file_attachment", return_value=object()),
+        ):
+            await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+        interaction.followup.send.assert_awaited_once()
+        self.refund.assert_called_once_with(99, 17.0)
+        self.assertEqual(self.balance, 100.0)
+        self.add_message.assert_not_called()
+        self.assertEqual(self.audit.call_args.kwargs["action"], "ai_refund")
+        self.assertEqual(self.audit.call_args.kwargs["amount"], 17.0)
+        self.assertIs(self.audit.call_args.kwargs["interaction"], interaction)
+
+    async def test_text_failure_before_typing_refunds_input(self):
+        self.ctx.typing.side_effect = RuntimeError("typing failed")
+        with self.assertRaisesRegex(RuntimeError, "typing failed"):
+            await self._wait(self._start_text())
+        self.refund.assert_called_once_with(99, 3.0)
+        self.assertEqual(self.balance, 100.0)
+        self.generate.assert_not_awaited()
+
+    async def test_rejected_input_write_is_not_recorded_or_refunded(self):
+        with (
+            patch.object(self.cog, "_charge_global_balance", new=AICommands._charge_global_balance),
+            patch.object(AICommands, "_get_global_balance", return_value=100.0),
+            patch("ai.set_user_data", return_value=False),
+        ):
+            await self._wait(self._start_text())
+        self.ctx.reply.assert_awaited_once()
+        self.audit.assert_not_called()
+        self.refund.assert_not_called()
+        self.generate.assert_not_awaited()
+
+    def test_rejected_refund_write_retains_amount_until_successful_retry(self):
+        state = SimpleNamespace(
+            refundable_amount=9.0,
+            billing={"payer_id": 99, "model": "test", "billing_actor": self.user,
+                     "billing_detail_suffix": "", "audit_context": {"ctx": self.ctx}},
+        )
+        with (
+            patch.object(self.cog, "_refund_global_balance", new=AICommands._refund_global_balance),
+            patch.object(AICommands, "_get_global_balance", return_value=91.0),
+            patch("ai.set_user_data", side_effect=[False, True]) as save,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Failed to save AI balance"):
+                self.cog._refund_ai_request(state)
+            self.assertEqual(state.refundable_amount, 9.0)
+            self.audit.assert_not_called()
+            self.cog._refund_ai_request(state)
+            self.cog._refund_ai_request(state)
+        self.assertEqual(state.refundable_amount, 0.0)
+        self.assertEqual(save.call_count, 2)
+        self.audit.assert_called_once()
+
+    async def test_history_failure_after_delivery_does_not_refund_or_replace_reply(self):
+        interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
+        self.add_message.side_effect = RuntimeError("unavailable")
+        with patch("ai.log"):
+            await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+        interaction.edit_original_response.assert_awaited_once()
+        self.add_message.assert_called_once()
+        self.refund.assert_not_called()
+        self.assertEqual(self.balance, 91.0)
+
+    async def test_deletion_during_uncached_mention_lookup_stops_request(self):
+        started = asyncio.Event()
+
+        async def fetch_user(_user_id):
+            started.set()
+            await asyncio.Event().wait()
+
+        bot = SimpleNamespace(get_user=lambda _: None, fetch_user=fetch_user)
+
+        async def lookup(*_args, **_kwargs):
+            return await MentionResolver._get_user_name(123, bot=bot)
+
+        with patch("ai.MentionResolver.resolve_mentions", side_effect=lookup):
+            pending = self._start_text()
+            await self._wait(started.wait())
+            await self._delete_origin()
+            await self._wait(pending)
+        self.charge.assert_not_called()
+        self.generate.assert_not_awaited()
+        self.channel.send.assert_awaited_once()
+        self.ctx.reply.assert_not_awaited()
 
     async def test_success_records_history_only_after_response_delivery(self):
         delivery_started = asyncio.Event()
@@ -551,7 +683,31 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_not_awaited()
         self.charge.assert_not_called()
 
-    async def test_slash_cancellation_during_defer_refunds_pre_try_charge(self):
+    async def test_slash_defer_failure_does_not_charge(self):
+        interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
+        interaction.response.defer.side_effect = RuntimeError("expired")
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+        self.charge.assert_not_called()
+        self.refund.assert_not_called()
+        self.generate.assert_not_awaited()
+        self.assertEqual(self.cog._active_ai_requests, {})
+
+    async def test_partial_input_charge_after_defer_is_refunded(self):
+        interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
+
+        async def defer(**_kwargs):
+            self.balance = 2.0  # Another request charged the guild's payer while we waited.
+
+        interaction.response.defer.side_effect = defer
+        await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
+        self.refund.assert_called_once_with(99, 2.0)
+        self.assertEqual(self.balance, 2.0)
+        self.generate.assert_not_awaited()
+        interaction.edit_original_response.assert_awaited_once()
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_slash_cancellation_during_defer_does_not_charge(self):
         defer_started = asyncio.Event()
 
         async def defer(**_kwargs):
@@ -567,12 +723,13 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         pending = self._start(AICommands.ai_chat.callback(self.cog, interaction, message="ask"))
         await self._wait(defer_started.wait())
-        self.assertEqual(self.balance, 97.0)
+        self.assertEqual(self.balance, 100.0)
         pending.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await self._wait(pending)
 
-        self.refund.assert_called_once_with(99, 3.0)
+        self.charge.assert_not_called()
+        self.refund.assert_not_called()
         self.assertEqual(self.balance, 100.0)
         self.generate.assert_not_awaited()
         self.get_history.assert_not_called()
@@ -581,9 +738,7 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_not_awaited()
         self.assertEqual(self.cog._active_ai_requests, {})
         self.assertEqual(self.cog._ai_request_message_ids, {})
-        refund_audit = [call for call in self.audit.call_args_list if call.kwargs["action"] == "ai_refund"]
-        self.assertEqual(len(refund_audit), 1)
-        self.assertIs(refund_audit[0].kwargs["interaction"], interaction)
+        self.audit.assert_not_called()
 
 
 if __name__ == "__main__":

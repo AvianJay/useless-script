@@ -945,6 +945,76 @@ def _mapping_in(conn: sqlite3.Connection, guild_id: int, user_id: int, key: str)
     return item_mapping(value, field=f"stored {key}")
 
 
+def _take_item_in(
+    conn: sqlite3.Connection,
+    guild_id: int,
+    user_id: int,
+    item_id: str,
+    quantity: int,
+    *,
+    allow_partial: bool,
+) -> tuple[int, int]:
+    """Remove gifts first. Return (units taken, tagged units taken) for drops/transfers."""
+    quantity = positive_item_quantity(quantity)
+    items = _mapping_in(conn, guild_id, user_id, "items")
+    owned = items.get(item_id, 0)
+    if not allow_partial and owned < quantity:
+        raise EconomyInsufficientFunds("insufficient item quantity")
+    if not owned:
+        return 0, 0
+    taken = min(quantity, owned)
+    if taken == owned:
+        del items[item_id]
+    else:
+        items[item_id] = owned - taken
+    write_user_value(conn, guild_id, user_id, "items", items)
+
+    admin = _mapping_in(conn, guild_id, user_id, "admin_items")
+    tagged = min(owned, admin.get(item_id, 0))
+    if tagged:
+        if taken >= tagged:
+            del admin[item_id]
+        else:
+            admin[item_id] = tagged - taken
+        write_user_value(conn, guild_id, user_id, "admin_items", admin)
+    return taken, min(tagged, taken)
+
+
+def _grant_item_in(
+    conn: sqlite3.Connection, guild_id: int, user_id: int, item_id: str, quantity: int, tagged: int,
+) -> None:
+    items = _mapping_in(conn, guild_id, user_id, "items")
+    owned = items.get(item_id, 0)
+    items[item_id] = owned + quantity
+    write_user_value(conn, guild_id, user_id, "items", items)
+
+    # Clamp legacy excess tags *before* adding, so a new purchase isn't treated as a gift.
+    admin = _mapping_in(conn, guild_id, user_id, "admin_items")
+    previous = admin.get(item_id, 0)
+    if tagged or previous > owned:
+        total = min(previous, owned) + tagged
+        if total:
+            admin[item_id] = total
+        else:
+            admin.pop(item_id, None)
+        write_user_value(conn, guild_id, user_id, "admin_items", admin)
+
+
+def remove_item(db_path: str, guild_id: int, user_id: int, item_id: str, quantity: int) -> tuple[int, int]:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _take_item_in(conn, guild_id, user_id, item_id, quantity, allow_partial=True)
+
+
+def grant_item(
+    db_path: str, guild_id: int, user_id: int, item_id: str, quantity: int, *, admin: bool = False,
+) -> None:
+    quantity = positive_item_quantity(quantity)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _grant_item_in(conn, guild_id, user_id, item_id, quantity, quantity if admin else 0)
+
+
 def _transfer_item_in(
     conn: sqlite3.Connection,
     guild_id: int,
@@ -952,29 +1022,26 @@ def _transfer_item_in(
     receiver_id: int,
     item_id: str,
     quantity: int,
-) -> None:
-    quantity = positive_item_quantity(quantity)
-    sender = _mapping_in(conn, guild_id, sender_id, "items")
-    receiver = _mapping_in(conn, guild_id, receiver_id, "items")
-    if sender.get(item_id, 0) < quantity:
-        raise EconomyInsufficientFunds("insufficient item quantity")
-    sender[item_id] -= quantity
-    if sender[item_id] <= 0:
-        sender.pop(item_id, None)
-    receiver[item_id] = receiver.get(item_id, 0) + quantity
-    write_user_value(conn, guild_id, sender_id, "items", sender)
-    write_user_value(conn, guild_id, receiver_id, "items", receiver)
+    *,
+    allow_partial: bool = False,
+) -> int:
+    if int(sender_id) == int(receiver_id):
+        raise EconomyIntegrityError("cannot transfer an item to self")
+    taken, tagged = _take_item_in(
+        conn, guild_id, sender_id, item_id, quantity, allow_partial=allow_partial,
+    )
+    if taken:
+        _grant_item_in(conn, guild_id, receiver_id, item_id, taken, tagged)
+    return taken
 
-    sender_admin = _mapping_in(conn, guild_id, sender_id, "admin_items")
-    admin_moved = min(sender_admin.get(item_id, 0), quantity)
-    if admin_moved:
-        receiver_admin = _mapping_in(conn, guild_id, receiver_id, "admin_items")
-        sender_admin[item_id] -= admin_moved
-        if sender_admin[item_id] <= 0:
-            sender_admin.pop(item_id, None)
-        receiver_admin[item_id] = receiver_admin.get(item_id, 0) + admin_moved
-        write_user_value(conn, guild_id, sender_id, "admin_items", sender_admin)
-        write_user_value(conn, guild_id, receiver_id, "admin_items", receiver_admin)
+
+def transfer_item(
+    db_path: str, guild_id: int, sender_id: int, receiver_id: int, item_id: str, quantity: int,
+) -> int:
+    """Direct gifts move up to the requested amount; negotiated trades must remain exact."""
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _transfer_item_in(conn, guild_id, sender_id, receiver_id, item_id, quantity, allow_partial=True)
 
 
 @dataclass(frozen=True)
@@ -1109,9 +1176,7 @@ def buy_item(
             success, _, after = mutate_balance_in(conn, guild_id, user_id, -total_price)
             if not success:
                 raise EconomyInsufficientFunds("insufficient balance")
-            inventory = _mapping_in(conn, guild_id, user_id, "items")
-            inventory[item_id] = inventory.get(item_id, 0) + quantity
-            write_user_value(conn, guild_id, user_id, "items", inventory)
+            _grant_item_in(conn, guild_id, user_id, item_id, quantity, 0)
             if is_server:
                 supply_after = supply_in(conn, guild_id)
                 verify_server_settlement_invariant(
@@ -1413,6 +1478,14 @@ REDPACKET_MODE_LUCKY = "lucky"
 REDPACKET_MODES = (REDPACKET_MODE_EQUAL, REDPACKET_MODE_LUCKY)
 
 
+def redpacket_cents(amount: float) -> int:
+    """Convert a rounded monetary amount before checking or dividing the shares."""
+    cents = amount * 100
+    if not math.isfinite(cents) or cents < 0 or cents > 2**53 - 1:
+        raise EconomyIntegrityError("red packet amount outside supported precision")
+    return round(cents)
+
+
 def ensure_redpacket_tables(conn: sqlite3.Connection) -> None:
     """建立紅包相關資料表（idempotent）。"""
     conn.execute(
@@ -1541,9 +1614,11 @@ def create_redpacket(
     count = positive_item_quantity(count, field="red packet shares")
     if mode not in REDPACKET_MODES:
         raise EconomyIntegrityError("invalid red packet mode")
-    per_share = round(total / count, 2)
-    if per_share < 0.01 or total < round(count * 0.01, 2):
+    total_cents = redpacket_cents(total)
+    if total_cents < count:
         raise EconomyIntegrityError("red packet share is below the minimum amount")
+    # Keep the existing column for compatibility, not as the source of claim amounts.
+    per_share = round(total / count, 2)
     guild_id = int(guild_id or GLOBAL_GUILD_ID)
     with closing(sqlite3.connect(db_path, timeout=30)) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1657,20 +1732,20 @@ def claim_redpacket(
                 raise EconomyIntegrityError("red packet already claimed")
 
             remaining = round(float(packet["remaining"]), 2)
+            remaining_cents = redpacket_cents(remaining)
             shares_left = int(packet["shares_left"])
             if packet["mode"] == REDPACKET_MODE_LUCKY:
-                amount = _lucky_share(remaining, shares_left, rng)
+                amount_cents = redpacket_cents(_lucky_share(remaining, shares_left, rng))
             else:
-                amount = round(float(packet["per_share"]), 2)
-                if amount > remaining:
-                    amount = remaining
-            amount = round(amount, 2)
-            if amount < 0.01:
-                amount = round(min(remaining, 0.01), 2)
-            if amount <= 0:
+                # Split the actual escrow (including legacy packets). Each early
+                # claimant gets one extra cent until the remainder is exhausted.
+                base, extra = divmod(remaining_cents, shares_left)
+                amount_cents = base + int(extra > 0)
+            if not 0 < amount_cents <= remaining_cents:
                 conn.rollback()
                 raise EconomyIntegrityError("invalid red packet share")
 
+            amount = amount_cents / 100
             before = balance_in(conn, guild_id, user_id)
             success, _, after = mutate_balance_in(
                 conn, guild_id, user_id, amount, update_supply=False,
@@ -1678,19 +1753,10 @@ def claim_redpacket(
             if not success:
                 conn.rollback()
                 raise EconomyIntegrityError("invalid red packet claim")
-            new_remaining = round(remaining - amount, 2)
+            new_remaining = (remaining_cents - amount_cents) / 100
             new_shares_left = shares_left - 1
             last_claim = new_shares_left <= 0 or new_remaining <= 0
             if last_claim:
-                # 收尾：把任何分不掉的零頭一併給最後一位，並把託管歸零
-                if new_remaining > 0:
-                    success, _, after2 = mutate_balance_in(
-                        conn, guild_id, user_id, new_remaining, update_supply=False,
-                    )
-                    if success:
-                        amount = round(amount + new_remaining, 2)
-                        after = after2
-                new_remaining = 0.0
                 new_shares_left = 0
             conn.execute(
                 f"INSERT INTO {REDPACKET_CLAIM_TABLE} (packet_id, user_id, amount, claimed_at) VALUES (?, ?, ?, ?)",

@@ -16,6 +16,7 @@ import shlex
 import string
 import time
 from collections import defaultdict
+from weakref import WeakValueDictionary
 from embed_template import (
     EmbedTemplateSyntaxError,
     build_embed_from_tokens,
@@ -445,28 +446,71 @@ def check_member_hierarchy(
     return True, ""
 
 
-async def ban_user(guild: discord.Guild, user: Union[discord.Member, discord.User], reason: str, duration: int = 0, delete_message_seconds: int = 0, moderator: Optional[discord.Member] = None) -> bool:
-    notifymsg = None
+_ban_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
+_pending_unban_times: dict[tuple[int, int], str | None] = {}
+
+
+def _ban_lock(guild_id: int, user_id: int) -> asyncio.Lock:
+    # 只保留進行中或有人等待的鎖，不永久累積曾被封禁的使用者。
+    return _ban_locks.setdefault((guild_id, user_id), asyncio.Lock())
+
+
+def _save_unban_time(guild_id: int, user_id: int, deadline: str | None) -> None:
+    # Discord 已成功，資料庫寫入失敗時不能讓舊期限繼續生效。
+    key = (guild_id, user_id)
     try:
-        if duration > 0:
-            unban_time = datetime.now(timezone.utc) + timedelta(seconds=duration)
-            set_user_data(guild.id, user.id, "unban_time", unban_time.isoformat())
-        ModerationNotify.ignore_user(user.id)  # 避免重複通知
+        if set_user_data(guild_id, user_id, "unban_time", deadline):
+            _pending_unban_times.pop(key, None)
+            return
+    except Exception:
+        pass
+    _pending_unban_times[key] = deadline
+    log(f"Failed to persist unban time for {user_id} in {guild_id}; will retry", level=logging.ERROR, module_name="Moderate")
+
+
+def _get_unban_time(guild_id: int, user_id: int) -> str | None:
+    key = (guild_id, user_id)
+    if key in _pending_unban_times:
+        return _pending_unban_times[key]
+    return get_user_data(guild_id, user_id, "unban_time")
+
+
+async def ban_user(guild: discord.Guild, user: Union[discord.Member, discord.User], reason: str, duration: int = 0, delete_message_seconds: int = 0, moderator: Optional[discord.Member] = None) -> bool:
+    async with _ban_lock(guild.id, user.id):
+        notifymsg = None
         try:
-            notifymsg = await ModerationNotify.notify_user(user, guild, "封禁", reason, end_time=unban_time if duration > 0 else None, moderator=moderator)  # i18n: skip (ModerationNotify action token)
-        except Exception:
-            pass
-        if isinstance(user, discord.Member):
-            await user.ban(reason=reason, delete_message_seconds=delete_message_seconds)
-        else:
-            await guild.ban(user, reason=reason, delete_message_seconds=delete_message_seconds)
-        log(f"Banned {user}, reason: {reason}, unban time: {'none' if duration == 0 else unban_time.isoformat()}", module_name="Moderate", guild=guild)
+            unban_time = datetime.now(timezone.utc) + timedelta(seconds=duration) if duration > 0 else None
+            ModerationNotify.ignore_user(user.id)  # 避免重複通知
+            try:
+                notifymsg = await ModerationNotify.notify_user(user, guild, "封禁", reason, end_time=unban_time, moderator=moderator)  # i18n: skip (ModerationNotify action token)
+            except Exception:
+                pass
+            if isinstance(user, discord.Member):
+                await user.ban(reason=reason, delete_message_seconds=delete_message_seconds)
+            else:
+                await guild.ban(user, reason=reason, delete_message_seconds=delete_message_seconds)
+        except Exception as e:
+            log(f"Failed to ban {user}: {e}", level=logging.ERROR, module_name="Moderate", guild=guild)
+            if notifymsg:
+                try:
+                    await notifymsg.delete()
+                except discord.HTTPException:
+                    pass
+            return False
+        deadline = unban_time.isoformat() if unban_time else None
+        _save_unban_time(guild.id, user.id, deadline)
+        log(f"Banned {user}, reason: {reason}, unban time: {deadline or 'none'}", module_name="Moderate", guild=guild)
         return True
-    except Exception as e:
-        log(f"Failed to ban {user}: {e}", level=logging.ERROR, module_name="Moderate", guild=guild)
-        if notifymsg:
-            await notifymsg.delete()
-        return False
+
+
+async def _unban_user(guild, user, reason: str, *, expected_deadline: str | None = None) -> bool:
+    async with _ban_lock(guild.id, user.id):
+        # 封鎖清單可能跨頁；掃描後到真正解封前，管理員可能已更改處分。
+        if expected_deadline is not None and _get_unban_time(guild.id, user.id) != expected_deadline:
+            return False
+        await guild.unban(user, reason=reason)
+        _save_unban_time(guild.id, user.id, None)
+        return True
 
 
 async def check_unban():
@@ -474,6 +518,8 @@ async def check_unban():
     log("Auto-unban task started", module_name="Moderate")
     try:
         while not bot.is_closed():
+            for (guild_id, user_id), deadline in list(_pending_unban_times.items()):
+                _save_unban_time(guild_id, user_id, deadline)
             for guild in bot.guilds:
                 if bot.is_closed():
                     return
@@ -484,7 +530,7 @@ async def check_unban():
                     # 使用 async for 逐項讀取封鎖列表（memory-friendly）
                     async for entry in guild.bans():
                         user = entry.user
-                        unban_time_str = get_user_data(guild_id, user.id, "unban_time")
+                        unban_time_str = _get_unban_time(guild_id, user.id)
                         if unban_time_str is None:
                             continue
                         try:
@@ -494,15 +540,15 @@ async def check_unban():
                         if unban_time.tzinfo is None:
                             unban_time = unban_time.replace(tzinfo=timezone.utc)
                         if unban_time <= datetime.now(timezone.utc):
-                            to_unban.append(user)
-                except Exception as e:
+                            to_unban.append((user, unban_time_str))
+                except Exception:
                     continue
 
-                for user in to_unban:
+                for user, deadline in to_unban:
                     try:
-                        await guild.unban(user, reason=t("moderate.audit.auto_unban", locale=i18n.resolve_locale(guild_id=guild_id)))
-                        set_user_data(guild_id, user.id, "unban_time", None)
-                        log(f"Auto-unbanned {user} in {guild.name}.", module_name="Moderate", guild=guild)
+                        reason = t("moderate.audit.auto_unban", locale=i18n.resolve_locale(guild_id=guild_id))
+                        if await _unban_user(guild, user, reason, expected_deadline=deadline):
+                            log(f"Auto-unbanned {user} in {guild.name}.", module_name="Moderate", guild=guild)
                     except Exception as e:
                         log(f"Error unbanning {user}: {e}", level=logging.ERROR, module_name="Moderate", guild=guild)
 
@@ -1155,8 +1201,7 @@ async def do_action_str(
                     logs.append(t("moderate.log.unban_skipped", reason=msg))
                 else:
                     try:
-                        await guild.unban(user, reason=reason)
-                        set_user_data(guild.id, user.id, "unban_time", None)
+                        await _unban_user(guild, user, reason)
                         logs.append(t("moderate.log.unban_done", reason=reason))
                     except Exception as e:
                         logs.append(t("moderate.log.unban_failed", error=e))
@@ -1876,13 +1921,10 @@ class Moderate(commands.Cog):
                             await user.kick(reason=action.get("reason") or None)
                             results.append(t("moderate.multi_action.kick_result", user=user.mention))
                         elif action["action"] == "ban":
-                            ModerationNotify.ignore_user(user.id)  # 避免重複通知
-                            try:
-                                await ModerationNotify.notify_user(user, interaction.guild, "封禁", action.get("reason") or None)  # i18n: skip (ModerationNotify action token)
-                            except Exception as e:
-                                print(f"[!] Failed to DM {user}: {e}")
-                            await user.ban(reason=action.get("reason") or None)
-                            results.append(t("moderate.multi_action.ban_result", user=user.mention))
+                            if await ban_user(interaction.guild, user, action.get("reason") or None, moderator=interaction.user):
+                                results.append(t("moderate.multi_action.ban_result", user=user.mention))
+                            else:
+                                results.append(t("moderate.err.ban_failed"))
                         elif action["action"] == "add_role":
                             role = interaction.guild.get_role(action["role"])
                             if role:
@@ -2010,8 +2052,7 @@ class Moderate(commands.Cog):
 
         # 執行解封
         try:
-            await guild.unban(user, reason=t("moderate.audit.manual_unban"))
-            set_user_data(guild.id, user_id, "unban_time", None)
+            await _unban_user(guild, user, t("moderate.audit.manual_unban"))
         except Exception as e:
             await interaction.followup.send(t("moderate.err.unban_error", error=e))
             return

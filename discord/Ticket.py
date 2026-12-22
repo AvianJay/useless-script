@@ -85,6 +85,7 @@ def resolve_ticket(guild_id: int, channel) -> dict | None:
         match = re.search(r"票口 #(\d+)｜開啟者: (\d+)", topic)  # i18n: skip (legacy topic reader)
     if match:
         return {
+            "topic_fallback": True,
             "channel_id": channel.id,
             "owner_id": int(match.group(2)),
             "claimed_by": None,
@@ -210,11 +211,21 @@ def get_staff_role_ids(guild_id: int) -> list[int]:
     return out
 
 
-def is_staff(member: discord.Member, guild_id: int) -> bool:
+def is_staff(member: discord.Member, guild_id: int, entry: dict | None = None) -> bool:
     if member.guild_permissions.manage_guild:
         return True
-    staff_ids = set(get_staff_role_ids(guild_id))
+    type_id = (entry or {}).get("type_id")
+    ticket_type = find_ticket_type(guild_id, type_id) if type_id else None
+    staff_ids = set(effective_staff_role_ids(guild_id, ticket_type))
     return any(role.id in staff_ids for role in member.roles)
+
+
+def can_close_ticket(member: discord.Member, guild_id: int, entry: dict) -> bool:
+    # Only administrators can recover an untracked legacy ticket. An editable
+    # channel topic alone must not grant close rights to a purported owner.
+    if entry.get("topic_fallback"):
+        return member.guild_permissions.manage_guild
+    return member.id == int(entry.get("owner_id", 0)) or is_staff(member, guild_id, entry)
 
 
 def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
@@ -569,7 +580,7 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
         else:
             log(f"Missing Read Message History permission; skipping transcript (Channel: {channel.id})", module_name="Ticket", level=logging.WARNING)
 
-        # 發送逐字稿到紀錄頻道
+        # 先準備逐字稿；關閉成功後才通知紀錄頻道，失敗重試不重複發送。
         log_channel_id = get_server_config(guild.id, "ticket_log_channel", None)
         log_channel = guild.get_channel(int(log_channel_id)) if log_channel_id else None
         if log_channel is not None:
@@ -577,6 +588,31 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
             if not (log_perms.view_channel and log_perms.send_messages and log_perms.attach_files):
                 log(f"Missing Send Messages / Attach Files permission in log channel; skipping transcript (Guild: {guild.id})", module_name="Ticket", level=logging.WARNING)
                 log_channel = None
+
+        if isinstance(channel, discord.Thread):
+            error = await _close_ticket_thread(channel, entry, closer)
+            if error:
+                return error
+        else:
+            try:
+                await channel.delete(reason=f"Ticket #{number} closed by {closer}")
+            except discord.NotFound:
+                pass  # 頻道已被其他人刪除
+            except discord.HTTPException as exc:
+                if isinstance(exc, discord.Forbidden):
+                    try:
+                        await channel.send(t("ticket.err.delete_no_permission", locale=i18n.resolve_locale(guild_id=guild.id)))
+                    except discord.HTTPException:
+                        pass
+                log(f"Could not delete ticket channel {channel.id}: {exc}", module_name="Ticket", level=logging.WARNING)
+                return t("ticket.err.saved_but_not_deleted")
+
+        # 重讀清單，避免覆蓋 await 期間建立的工單或與刪除事件重複清理。
+        tickets = get_active_tickets(guild.id)
+        remaining = [ticket for ticket in tickets if int(ticket.get("channel_id", 0)) != channel.id]
+        if len(remaining) != len(tickets):
+            save_active_tickets(guild.id, remaining)
+
         if log_channel and transcript_file:
             guild_loc = i18n.resolve_locale(guild_id=guild.id)
             embed = discord.Embed(title=t("ticket.embed.closed_title", locale=guild_loc, number=number), color=discord.Color.red())
@@ -616,26 +652,6 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
             except (discord.Forbidden, discord.HTTPException) as e:
                 log(f"Failed to send transcript to log channel: {e}", module_name="Ticket", level=logging.WARNING)
 
-        # 先移除追蹤再刪頻道，讓 on_guild_channel_delete 冪等
-        tickets = [t for t in get_active_tickets(guild.id) if int(t.get("channel_id", 0)) != channel.id]
-        save_active_tickets(guild.id, tickets)
-
-        if isinstance(channel, discord.Thread):
-            error = await _close_ticket_thread(channel, entry, closer)
-            if error is None:
-                log(f"Ticket #{number} closed by {closer.id} (Guild: {guild.id})", module_name="Ticket")
-            return error
-
-        try:
-            await channel.delete(reason=f"Ticket #{number} closed by {closer}")
-        except discord.Forbidden:
-            try:
-                await channel.send(t("ticket.err.delete_no_permission", locale=i18n.resolve_locale(guild_id=guild.id)))
-            except discord.HTTPException:
-                pass
-            log(f"Could not delete ticket channel {channel.id} (missing permission)", module_name="Ticket", level=logging.WARNING)
-            return t("ticket.err.saved_but_not_deleted")
-
         log(f"Ticket #{number} closed by {closer.id} (Guild: {guild.id})", module_name="Ticket")
         return None
     finally:
@@ -652,6 +668,7 @@ async def _close_ticket_thread(thread: discord.Thread, entry: dict, closer: disc
     guild = thread.guild
     guild_loc = i18n.resolve_locale(guild_id=guild.id)
     reason = f"Ticket #{entry.get('number', '?')} closed by {closer}"
+    controls = notice = None
     try:
         if not archive_threads_on_close(guild.id):
             await thread.delete(reason=reason)
@@ -660,23 +677,36 @@ async def _close_ticket_thread(thread: discord.Thread, entry: dict, closer: disc
         # 封存後首訊息的按鈕已無作用，先拿掉避免誤按
         if entry.get("message_id"):
             try:
-                await thread.get_partial_message(int(entry["message_id"])).edit(view=None)
+                message = thread.get_partial_message(int(entry["message_id"]))
+                await message.edit(view=None)
+                controls = message
             except discord.HTTPException:
                 pass
         try:
-            await thread.send(t("ticket.msg.thread_closed", locale=guild_loc, user=closer.mention))
+            notice = await thread.send(t("ticket.msg.thread_closed", locale=guild_loc, user=closer.mention))
         except discord.HTTPException:
             pass
         await thread.edit(archived=True, locked=True, reason=reason)
         return None
-    except discord.Forbidden:
-        try:
-            await thread.send(t("ticket.err.thread_close_no_permission", locale=guild_loc))
-        except discord.HTTPException:
-            pass
-        log(f"Could not close ticket thread {thread.id} (missing permission)", module_name="Ticket", level=logging.WARNING)
-        return t("ticket.err.saved_but_thread_not_closed")
+    except discord.NotFound:
+        return None  # 討論串已被其他人刪除
     except discord.HTTPException as e:
+        # 封存失敗時恢復可操作的按鈕，並撤回已關閉的訊息。
+        if controls:
+            try:
+                await controls.edit(view=TicketControlView())
+            except discord.HTTPException:
+                pass
+        if notice:
+            try:
+                await notice.delete()
+            except discord.HTTPException:
+                pass
+        if isinstance(e, discord.Forbidden):
+            try:
+                await thread.send(t("ticket.err.thread_close_no_permission", locale=guild_loc))
+            except discord.HTTPException:
+                pass
         log(f"Failed to close ticket thread {thread.id}: {e}", module_name="Ticket", level=logging.WARNING)
         return t("ticket.err.saved_but_thread_not_closed")
 
@@ -698,7 +728,7 @@ async def claim_ticket(interaction: discord.Interaction) -> str | None:
     entry = find_ticket(guild.id, channel.id)
     if entry is None:
         return t("ticket.err.not_a_ticket")
-    if not is_staff(interaction.user, guild.id):
+    if not is_staff(interaction.user, guild.id, entry):
         return t("ticket.err.staff_only_claim")
     if entry.get("claimed_by"):
         return t("ticket.err.already_claimed", user=f"<@{entry['claimed_by']}>")
@@ -889,11 +919,21 @@ class TicketCloseConfirmView(i18n.I18nView):
 
     @discord.ui.button(label=i18n.K("ticket.btn.confirm_close"), style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        entry = resolve_ticket(interaction.guild.id, interaction.channel)
+        if entry is None:
+            await interaction.response.edit_message(content=t("ticket.err.not_a_ticket"), view=None)
+            self.stop()
+            return
+        if interaction.user.id != self.closer.id or not can_close_ticket(interaction.user, interaction.guild.id, entry):
+            await interaction.response.send_message(t("ticket.err.close_permission"), ephemeral=True)
+            return
         await interaction.response.edit_message(content=t("ticket.msg.closing"), view=None)
         error = await close_ticket(interaction.channel, self.closer, reason=self.reason)
-        if error:
+        if error or isinstance(interaction.channel, discord.Thread):
             try:
-                await interaction.edit_original_response(content=error)
+                await interaction.edit_original_response(
+                    content=error or t("ticket.embed.closed_title", number=entry.get("number", "?")),
+                )
             except discord.HTTPException:
                 pass
         self.stop()
@@ -922,7 +962,7 @@ class TicketControlView(i18n.I18nView):
         if entry is None:
             await interaction.response.send_message(t("ticket.err.not_a_ticket"), ephemeral=True)
             return
-        if not is_staff(interaction.user, interaction.guild.id) and interaction.user.id != int(entry.get("owner_id", 0)):
+        if not can_close_ticket(interaction.user, interaction.guild.id, entry):
             await interaction.response.send_message(t("ticket.err.close_permission"), ephemeral=True)
             return
         await interaction.response.send_message(
@@ -998,8 +1038,8 @@ async def refresh_panel(guild: discord.Guild) -> bool:
 
 # ============= Slash commands =============
 
+# 讓客服與開票人能使用各自的指令；設定類指令個別驗證 manage_guild。
 @app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_key="cmd.ticket.ticket.root.name")):
@@ -1095,7 +1135,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         if entry is None:
             await interaction.response.send_message(t("ticket.err.not_a_ticket"), ephemeral=True)
             return
-        if not is_staff(interaction.user, interaction.guild.id) and interaction.user.id != int(entry.get("owner_id", 0)):
+        if not can_close_ticket(interaction.user, interaction.guild.id, entry):
             await interaction.response.send_message(t("ticket.err.close_permission"), ephemeral=True)
             return
         await interaction.response.send_message(
@@ -1119,7 +1159,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         if entry is None:
             await interaction.response.send_message(t("ticket.err.not_a_ticket"), ephemeral=True)
             return
-        if not is_staff(interaction.user, interaction.guild.id):
+        if not is_staff(interaction.user, interaction.guild.id, entry):
             await interaction.response.send_message(t("ticket.err.staff_only_members"), ephemeral=True)
             return
         channel = interaction.channel
@@ -1156,7 +1196,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         if entry is None:
             await interaction.response.send_message(t("ticket.err.not_a_ticket"), ephemeral=True)
             return
-        if not is_staff(interaction.user, interaction.guild.id):
+        if not is_staff(interaction.user, interaction.guild.id, entry):
             await interaction.response.send_message(t("ticket.err.staff_only_members"), ephemeral=True)
             return
         if member.id == int(entry.get("owner_id", 0)):
@@ -1186,6 +1226,8 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
     )
 
     async def _type_id_autocomplete(self, interaction: discord.Interaction, current: str):
+        if not interaction.user.guild_permissions.manage_guild:
+            return []
         return [
             app_commands.Choice(name=f"{t.get('emoji', '') or ''} {t.get('label', '?')}".strip(), value=str(t["id"]))
             for t in get_ticket_types(interaction.guild.id)

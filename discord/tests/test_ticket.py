@@ -236,7 +236,7 @@ def _fake_thread(guild, thread_id=99):
     thread.guild = guild
     thread.archived = False
     thread.mention = f"<#{thread_id}>"
-    thread.send = AsyncMock(return_value=SimpleNamespace(id=500))
+    thread.send = AsyncMock(return_value=SimpleNamespace(id=500, delete=AsyncMock()))
     return thread
 
 
@@ -437,6 +437,64 @@ class TicketThreadModeTests(unittest.IsolatedAsyncioTestCase):
         thread.delete.assert_awaited_once()
         thread.edit.assert_not_awaited()
 
+    async def test_archive_failure_keeps_ticket_and_controls_then_retry_logs_once(self):
+        log_channel = MagicMock()
+        log_channel.id = 10
+        log_channel.send = AsyncMock()
+        guild = self._guild(log_channel)
+        thread = _fake_thread(guild)
+        thread.edit.side_effect = [
+            Ticket.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied"), None,
+        ]
+        controls = MagicMock()
+        controls.edit = AsyncMock()
+        thread.get_partial_message.return_value = controls
+        closer = SimpleNamespace(id=3, mention="<@3>")
+        entry = {"channel_id": 99, "owner_id": 2, "message_id": 500, "kind": "thread", "parent_id": 10}
+        config = {Ticket.ACTIVE_TICKETS_KEY: [entry], "ticket_log_channel": 10}
+        with (
+            patch.object(Ticket, "get_server_config", side_effect=_config_getter(config)),
+            patch.object(Ticket, "set_server_config", side_effect=lambda guild, key, data: config.update({key: data})),
+            patch.object(Ticket, "config", return_value=""),
+            patch.object(Ticket, "build_transcript_file", AsyncMock(return_value=(object(), 5))),
+            patch.object(Ticket, "log"),
+            patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key),
+            patch.object(i18n, "resolve_locale", return_value="en"),
+        ):
+            self.assertEqual(await Ticket.close_ticket(thread, closer), "ticket.err.saved_but_thread_not_closed")
+            self.assertEqual(Ticket.find_ticket(1, 99), entry)
+            self.assertEqual(Ticket.count_open_tickets(guild, 2), (1, [99]))
+            self.assertIsInstance(controls.edit.await_args.kwargs["view"], Ticket.TicketControlView)
+            thread.send.return_value.delete.assert_awaited_once()
+            log_channel.send.assert_not_awaited()
+            self.assertNotIn(99, Ticket._closing_channels)
+            self.assertIsNone(await Ticket.close_ticket(thread, closer))
+            self.assertIsNone(Ticket.find_ticket(1, 99))
+            log_channel.send.assert_awaited_once()
+
+    async def test_channel_delete_failure_keeps_ticket_until_deleted_or_not_found(self):
+        channel = MagicMock(spec=Ticket.discord.TextChannel)
+        channel.id = 99
+        channel.guild = self._guild()
+        channel.permissions_for.return_value = SimpleNamespace(read_message_history=False)
+        channel.delete.side_effect = [
+            Ticket.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied"),
+            Ticket.discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "deleted"),
+        ]
+        entry = {"channel_id": 99, "owner_id": 2}
+        closer = SimpleNamespace(id=3)
+        with (
+            patch.object(Ticket, "get_server_config", side_effect=_config_getter({Ticket.ACTIVE_TICKETS_KEY: [entry]})),
+            patch.object(Ticket, "save_active_tickets") as save,
+            patch.object(Ticket, "log"),
+            patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key),
+            patch.object(i18n, "resolve_locale", return_value="en"),
+        ):
+            self.assertEqual(await Ticket.close_ticket(channel, closer), "ticket.err.saved_but_not_deleted")
+            save.assert_not_called()
+            self.assertIsNone(await Ticket.close_ticket(channel, closer))
+            save.assert_called_once_with(1, [])
+
     def test_archived_thread_counts_while_parent_exists(self):
         parent, me = _fake_parent()
         entry = {"channel_id": 99, "kind": "thread", "parent_id": parent.id}
@@ -460,6 +518,90 @@ class TicketThreadModeTests(unittest.IsolatedAsyncioTestCase):
             save.reset_mock()
             await Ticket.TicketCog.on_guild_channel_delete(None, SimpleNamespace(id=6, guild=SimpleNamespace(id=1)))
             save.assert_called_once_with(1, [tickets[0], tickets[2]])
+
+
+class TicketTypeStaffTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.entry = {"channel_id": 99, "owner_id": 2, "type_id": "support"}
+        self.config = {
+            Ticket.ACTIVE_TICKETS_KEY: [self.entry],
+            Ticket.TICKET_TYPES_KEY: [
+                {"id": "support", "staff_roles": ["42"]},
+                {"id": "billing", "staff_roles": [43]},
+            ],
+            "ticket_staff_roles": [44],
+        }
+        self.staff = SimpleNamespace(
+            id=3, mention="<@3>", roles=[SimpleNamespace(id=42)], guild_permissions=SimpleNamespace(manage_guild=False),
+        )
+        self.interaction = SimpleNamespace(
+            guild=SimpleNamespace(id=1), user=self.staff, message=None,
+            channel=SimpleNamespace(id=99, send=AsyncMock(), set_permissions=AsyncMock()),
+            response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+        )
+        self.enterContext(patch.object(Ticket, "get_server_config", side_effect=_config_getter(self.config)))
+        self.enterContext(patch.object(Ticket, "save_active_tickets"))
+        self.enterContext(patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key))
+        self.enterContext(patch.object(i18n, "resolve_locale", return_value="en"))
+
+    async def test_type_staff_can_claim_close_and_manage_members(self):
+        interaction = self.interaction
+        self.assertIsNone(await Ticket.claim_ticket(interaction))
+        self.assertEqual(self.entry["claimed_by"], self.staff.id)
+        member = SimpleNamespace(id=4, mention="<@4>")
+        await Ticket.TicketCog.add.callback(None, interaction, member)
+        await Ticket.TicketCog.remove.callback(None, interaction, member)
+        self.assertEqual(interaction.channel.set_permissions.await_count, 2)
+        await Ticket.TicketCog.close.callback(None, interaction)
+        self.assertIsInstance(interaction.response.send_message.await_args.kwargs["view"], Ticket.TicketCloseConfirmView)
+        await Ticket.TicketControlView().close_button.callback(interaction)
+        self.assertIsInstance(interaction.response.send_message.await_args.kwargs["view"], Ticket.TicketCloseConfirmView)
+
+    async def test_type_staff_not_promoted_to_other_types_or_default(self):
+        for type_id in ("billing", None, "removed"):
+            with self.subTest(type_id=type_id):
+                self.entry["type_id"] = type_id
+                self.assertEqual(await Ticket.claim_ticket(self.interaction), "ticket.err.staff_only_claim")
+                self.assertFalse(Ticket.can_close_ticket(self.staff, 1, self.entry))
+        self.staff.roles = [SimpleNamespace(id=44)]
+        self.assertTrue(Ticket.is_staff(self.staff, 1, self.entry))
+        self.staff.roles = []
+        self.staff.id = self.entry["owner_id"]
+        self.assertTrue(Ticket.can_close_ticket(self.staff, 1, self.entry))
+        self.assertFalse(Ticket.is_staff(self.staff, 1, self.entry))
+
+    async def test_close_confirmation_rechecks_revoked_role(self):
+        view = Ticket.TicketCloseConfirmView(self.staff)
+        self.staff.roles = []
+        with patch.object(Ticket, "close_ticket", AsyncMock()) as close:
+            await view.confirm.callback(self.interaction)
+            close.assert_not_awaited()
+            self.interaction.response.send_message.assert_awaited_once_with("ticket.err.close_permission", ephemeral=True)
+
+    async def test_untracked_channel_topic_is_not_proof_of_ownership(self):
+        self.interaction.channel = SimpleNamespace(id=100, topic="[t:42:3]")
+        await Ticket.TicketCog.close.callback(None, self.interaction)
+        self.interaction.response.send_message.assert_awaited_once_with("ticket.err.close_permission", ephemeral=True)
+        self.staff.guild_permissions.manage_guild = True
+        await Ticket.TicketCog.close.callback(None, self.interaction)
+        self.assertIsInstance(self.interaction.response.send_message.await_args.kwargs["view"], Ticket.TicketCloseConfirmView)
+
+    async def test_close_confirmation_reports_archive_result(self):
+        self.interaction.channel = _fake_thread(self.interaction.guild)
+        self.interaction.edit_original_response = AsyncMock()
+        for error in (None, "ticket.err.saved_but_thread_not_closed"):
+            with patch.object(Ticket, "close_ticket", AsyncMock(return_value=error)):
+                await Ticket.TicketCloseConfirmView(self.staff).confirm.callback(self.interaction)
+            self.interaction.edit_original_response.assert_awaited_with(content=error or "ticket.embed.closed_title")
+
+    async def test_group_allows_staff_but_setup_commands_still_require_manage_guild(self):
+        group = Ticket.TicketCog(None).__cog_app_commands_group__
+        self.assertIsNone(group.default_permissions)
+        interaction = SimpleNamespace(permissions=Ticket.discord.Permissions.none())
+        for command in ("panel", "setup", "types_add", "types_edit", "types_remove", "types_list"):
+            with self.subTest(command=command), self.assertRaises(Ticket.app_commands.MissingPermissions):
+                for check in getattr(Ticket.TicketCog, command).checks:
+                    check(interaction)
 
 
 if __name__ == "__main__":

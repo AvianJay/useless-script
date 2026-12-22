@@ -90,8 +90,8 @@
         "create_failed": "An error occurred while creating the ticket channel. Please try again later.",
         "not_a_ticket": "This is not a valid ticket channel.",
         "already_closing": "This ticket is already being closed.",
-        "delete_no_permission": "⚠️ The bot lacks permission to delete this channel. Please delete it manually.",
-        "saved_but_not_deleted": "The transcript was saved, but the bot lacks permission to delete the channel. Please delete it manually.",
+        "delete_no_permission": "⚠️ The bot can't delete this channel. Grant it Manage Channels and try again.",
+        "saved_but_not_deleted": "The channel couldn't be deleted. The ticket is still open. Check the bot's permissions and try again.",
         "staff_only_claim": "Only staff can claim tickets.",
         "already_claimed": "This ticket is already claimed by {user}.",
         "type_removed": "This ticket type was removed. Please ask an administrator to republish the panel.",
@@ -113,8 +113,8 @@
         "bot_thread_perms": "The bot is missing Create Private Threads, Send Messages in Threads, Manage Threads or Embed Links in {channel}. Please ask an administrator to fix this.",
         "member_thread_perms": "You can't view {channel} or send messages in its threads, so you can't open a ticket. Please ask an administrator to fix this.",
         "thread_create_failed": "An error occurred while creating the ticket thread. Please try again later.",
-        "thread_close_no_permission": "⚠️ The bot lacks Manage Threads and can't close this thread. Please archive or delete it manually.",
-        "saved_but_thread_not_closed": "The transcript was saved, but the bot couldn't archive or delete this thread. Please handle it manually.",
+        "thread_close_no_permission": "⚠️ The bot can't close this thread. Grant it Manage Threads and try again.",
+        "saved_but_thread_not_closed": "The thread couldn't be archived or deleted. The ticket is still open. Check the bot's permissions and try again.",
         "member_cannot_view_parent": "{member} can't see {channel}, so they won't be able to view this thread even if added. Please adjust the channel permissions first.",
         "bot_thread_members": "The bot can't change this thread's members. Make sure it has Manage Threads."
     }

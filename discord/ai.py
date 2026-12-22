@@ -396,7 +396,7 @@ class MentionResolver:
             try:
                 user = await bot.fetch_user(user_id)
                 return user.display_name
-            except:
+            except Exception:
                 pass
         
         return f"用戶{user_id}"
@@ -1905,6 +1905,10 @@ class _AutoSummaryStaleError(RuntimeError):
     """Raised when the conversation changes while an idle summary is running."""
 
 
+class _AIBalanceWriteError(RuntimeError):
+    """A rejected balance update is neither a successful charge nor a refund."""
+
+
 class AIStreamProgress:
     """Live counters for one streamed completion, written by the stream collector thread.
 
@@ -2288,6 +2292,18 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
     async def cog_load(self):
         self._auto_summary_shutting_down = False
         self._start_knowledge_worker()
+        # Cold imports register the cog on a temporary loop; hot loads may already be ready.
+        if getattr(self.bot, "is_ready", lambda: False)():
+            self._start_auto_idle_restore()
+
+    @commands.Cog.listener("on_ready")
+    async def _auto_idle_on_ready(self):
+        self._start_auto_idle_restore()
+
+    def _start_auto_idle_restore(self):
+        # A successful restore is one-shot: reconnects must not replace live timers.
+        if self._auto_summary_shutting_down or self._auto_summary_restore_task is not None:
+            return
         self._auto_summary_restore_task = asyncio.create_task(
             self._restore_auto_idle_tasks(),
             name="ai-auto-idle-restore",
@@ -2295,6 +2311,16 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
 
     async def cog_unload(self):
         self._auto_summary_shutting_down = True
+        idle_tasks = [*self._auto_summary_tasks.values(), *self._auto_clear_tasks.values()]
+        if self._auto_summary_restore_task is not None:
+            idle_tasks.append(self._auto_summary_restore_task)
+        for task in idle_tasks:
+            task.cancel()
+        if idle_tasks:
+            await asyncio.gather(*idle_tasks, return_exceptions=True)
+        self._auto_summary_restore_task = None
+        self._auto_summary_tasks.clear()
+        self._auto_clear_tasks.clear()
         await self._stop_knowledge_worker()
         request_tasks = [state.task for state in tuple(self._active_ai_requests.values())]
         for task in request_tasks:
@@ -2302,14 +2328,6 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 task.cancel()
         if request_tasks:
             await asyncio.gather(*request_tasks, return_exceptions=True)
-        if self._auto_summary_restore_task is not None:
-            self._auto_summary_restore_task.cancel()
-        for task in tuple(self._auto_summary_tasks.values()):
-            task.cancel()
-        self._auto_summary_tasks.clear()
-        for task in tuple(self._auto_clear_tasks.values()):
-            task.cancel()
-        self._auto_clear_tasks.clear()
 
     def _is_ai_request_busy(self, user_id: int) -> bool:
         return int(user_id) in self._active_ai_requests
@@ -2337,7 +2355,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             try:
                 await state.task
             except asyncio.CancelledError:
-                self._refund_cancelled_ai_request(state)
+                self._refund_ai_request(state, cancelled=True)
                 if state.tool_notice_message is not None:
                     try:
                         await state.tool_notice_message.delete()
@@ -2351,6 +2369,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                         users=[discord.Object(id=user_id)], roles=False, everyone=False,
                     ),
                 )
+            except Exception:
+                # Also cover failures outside the generation handlers (e.g. entering typing()).
+                self._refund_ai_request(state)
+                raise
             return True
         finally:
             if self._active_ai_requests.get(user_id) is state:
@@ -2358,16 +2380,18 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             if message_id is not None and self._ai_request_message_ids.get(message_id) is state:
                 self._ai_request_message_ids.pop(message_id, None)
 
-    def _refund_cancelled_ai_request(self, state) -> None:
+    def _refund_ai_request(self, state, *, cancelled: bool = False) -> None:
+        """Refund only charges still awaiting delivery, at most once per request."""
         billing = state.billing
-        amount = state.refundable_amount
+        amount = round(state.refundable_amount, 2)
         if not billing or amount <= 0:
             return
-        state.refundable_amount = 0.0
         payer_id = billing["payer_id"]
         balance_before = self._get_global_balance(payer_id)
         balance_after = self._refund_global_balance(payer_id, amount)
-        detail = f"model={billing['model']} refund_on_cancel{billing['billing_detail_suffix']}"
+        state.refundable_amount = 0.0
+        reason = "cancel" if cancelled else "error"
+        detail = f"model={billing['model']} refund_on_{reason}{billing['billing_detail_suffix']}"
         self._log_economy_transaction(payer_id, "AI refund", amount, detail)
         self._queue_economy_audit_log(
             user=billing["billing_actor"],
@@ -2379,6 +2403,77 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             color=0x27AE60,
             **billing["audit_context"],
         )
+
+    def _charge_ai_request_part(self, state, part: str, chars: int, rate: float, cost: float) -> float:
+        """Track the actual debit before logging, so even partial debits can be refunded."""
+        billing = state.billing
+        payer_id = billing["payer_id"]
+        try:
+            charged, after = self._charge_global_balance(payer_id, cost)
+        except _AIBalanceWriteError:
+            if part == "input":
+                return 0.0  # Use the handler's existing charge-failed response.
+            raise
+        state.refundable_amount = round(state.refundable_amount + charged, 2)
+        detail = f"model={billing['model']} {part}_chars={chars} rate={rate:.2f}"
+        suffix = billing["billing_detail_suffix"]
+        self._log_economy_transaction(payer_id, f"AI {part} charge", -charged, f"{detail}/char{suffix}")
+        self._queue_economy_audit_log(
+            user=billing["billing_actor"],
+            action=f"ai_{part}_charge",
+            amount=charged,
+            detail=f"{detail}{suffix}",
+            balance_before=round(after + charged, 2),
+            balance_after=after,
+            color=0xE67E22 if part == "input" else 0xD35400,
+            **billing["audit_context"],
+        )
+        return charged
+
+    def _charge_ai_output(
+        self, state, response_text: str, file_payload: dict | None, tool_context: dict | None,
+        *, emoji_map: dict, rate: float, input_chars: int, input_cost: float, payer_name: str,
+    ) -> tuple[int, str]:
+        """Return the real attachment length for history and the billing line for the response."""
+        file_chars = 0
+        output_chars = len(response_text) + self._pop_uploaded_html_chars(tool_context)
+        if file_payload:
+            file_chars = int(file_payload.get("char_count") or len(str(file_payload.get("content") or "")))
+            # An automatic text attachment is the response itself, not a second tool output.
+            if not file_payload.get("auto_generated"):
+                output_chars += file_chars
+            if file_payload.get("summary"):
+                file_payload["summary"] = self._resolve_ai_emojis(str(file_payload["summary"]), emoji_map)
+
+        cost = round(output_chars * rate, 2)
+        charged = self._charge_ai_request_part(state, "output", output_chars, rate, cost)
+        info = (
+            f"{rate:.2f}/C | I {input_chars}C/{input_cost:,.2f} | "
+            f"O {output_chars}C/{cost:,.2f} | TC {state.refundable_amount:,.2f}"
+        )
+        info += self._build_ai_billing_info_suffix(state.user_id, state.billing["payer_id"], payer_name)
+        shortfall = round(cost - charged, 2)
+        if shortfall > 0 and "ctx" in state.billing["audit_context"]:
+            info += " | " + t("ai.value.shortfall_suffix", shortfall=f"{shortfall:,.2f}", total_cost=f"{input_cost + cost:,.2f}")
+        return file_chars, info
+
+    def _record_delivered_ai_response(
+        self, state, guild_id, message, request_text, assistant_text, *, request_at, reasoning_content, tool_history,
+    ):
+        # The response and any required file are delivered. Bookkeeping failures must not
+        # refund a completed request or overwrite its response with a generation error.
+        state.refundable_amount = 0.0
+        message_id = getattr(message, "id", None)
+        try:
+            ConversationManager.add_message(state.user_id, "user", request_text, guild_id, timestamp=request_at)
+            ConversationManager.add_message(
+                state.user_id, "assistant", assistant_text, guild_id,
+                reasoning_content=reasoning_content, tool_history=tool_history, response_message_id=message_id,
+            )
+            self._remember_ai_response_message(guild_id, message_id)
+            self._record_ai_idle_activity(state.user_id, guild_id)
+        except Exception as error:
+            log(f"AI post-delivery bookkeeping failed: {type(error).__name__}", module_name="AI", level=logging.ERROR)
 
     def _cancel_ai_message_requests(self, message_ids, channel_id: int) -> None:
         for message_id in message_ids:
@@ -2424,7 +2519,8 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
     @staticmethod
     def _set_global_balance(user_id: int, amount: float):
         """設定使用者全域幣餘額"""
-        set_user_data(GLOBAL_GUILD_ID, user_id, GLOBAL_BALANCE_KEY, round(max(amount, 0.0), 2))
+        if set_user_data(GLOBAL_GUILD_ID, user_id, GLOBAL_BALANCE_KEY, round(max(amount, 0.0), 2)) is False:
+            raise _AIBalanceWriteError("Failed to save AI balance")
 
     @classmethod
     def _charge_global_balance(cls, user_id: int, amount: float) -> tuple[float, float]:
@@ -6472,9 +6568,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         except asyncio.CancelledError:
             raise
         finally:
-            if self._auto_summary_tasks.get(key) is current_task:
+            owns_timer = self._auto_summary_tasks.get(key) is current_task
+            if owns_timer:
                 self._auto_summary_tasks.pop(key, None)
-            if not self._auto_summary_shutting_down:
+            if owns_timer and not self._auto_summary_shutting_down:
                 config_data = self._get_auto_summary_config(user_id, guild_id)
                 next_due_at = self._coerce_timestamp(config_data.get("due_at"))
                 if config_data.get("enabled") and next_due_at and next_due_at > time.time():
@@ -6489,9 +6586,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         except asyncio.CancelledError:
             raise
         finally:
-            if self._auto_clear_tasks.get(key) is current_task:
+            owns_timer = self._auto_clear_tasks.get(key) is current_task
+            if owns_timer:
                 self._auto_clear_tasks.pop(key, None)
-            if not self._auto_summary_shutting_down:
+            if owns_timer and not self._auto_summary_shutting_down:
                 config_data = self._get_auto_clear_config(user_id, guild_id)
                 next_due_at = self._coerce_timestamp(config_data.get("due_at"))
                 if config_data.get("enabled") and next_due_at and next_due_at > time.time():
@@ -6595,8 +6693,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             for user_id, guild_id in rows:
                 self._restore_auto_idle_scope(int(user_id), int(guild_id or 0) or None)
         except asyncio.CancelledError:
+            self._auto_summary_restore_task = None
             raise
         except Exception as error:
+            self._auto_summary_restore_task = None
             log(f"AI auto-idle restore failed: {error}", module_name="AI", level=logging.ERROR)
 
     def _restore_auto_idle_scope(self, user_id: int, guild_id: int | None) -> None:
@@ -14396,8 +14496,8 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
             return
 
-        balance_before_input = global_balance
-        charged_input, balance_after_input = self._charge_global_balance(payer_id, input_cost)
+        # Do not debit the payer until Discord acknowledges the interaction.
+        await interaction.response.defer(thinking=True)
         request_state.billing = {
             "payer_id": payer_id,
             "model": selected_model,
@@ -14405,30 +14505,13 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             "billing_detail_suffix": billing_detail_suffix,
             "audit_context": {"interaction": interaction},
         }
-        request_state.refundable_amount = charged_input
+        charged_input = self._charge_ai_request_part(request_state, "input", input_chars, rate_per_char, input_cost)
         if charged_input < input_cost:
+            self._refund_ai_request(request_state)
             view = AIResponseBuilder.create_error_view(t("ai.err.charge_failed"))
-            await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
+            await interaction.edit_original_response(view=view, allowed_mentions=SAFE_MENTIONS)
             return
-        self._log_economy_transaction(
-            payer_id,
-            "AI input charge",
-            -charged_input,
-            f"model={selected_model} input_chars={input_chars} rate={rate_per_char:.2f}/char{billing_detail_suffix}"
-        )
-        self._queue_economy_audit_log(
-            user=billing_actor,
-            action="ai_input_charge",
-            amount=charged_input,
-            detail=f"model={selected_model} input_chars={input_chars} rate={rate_per_char:.2f}{billing_detail_suffix}",
-            balance_before=balance_before_input,
-            balance_after=balance_after_input,
-            interaction=interaction,
-            color=0xE67E22,
-        )
-        
-        # 延遲回應（因為 AI 生成可能需要時間）
-        await interaction.response.defer(thinking=True)
+
         pending_image_attachments: list[dict] = []
         pending_images_delivered_inline = False
         tool_context: dict | None = None
@@ -14623,51 +14706,11 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 pending_image_attachments,
             )
 
-            raw_output_chars = len(response_text)
-            file_output_chars = 0
-            if pending_file_response:
-                file_output_chars = int(
-                    pending_file_response.get("char_count")
-                    or len(str(pending_file_response.get("content") or ""))
-                )
-                if pending_file_response.get("summary"):
-                    pending_file_response["summary"] = self._resolve_ai_emojis(
-                        str(pending_file_response.get("summary") or ""),
-                        emoji_map,
-                    )
-
-            output_chars = raw_output_chars + file_output_chars + self._pop_uploaded_html_chars(tool_context)
-            output_cost = round(output_chars * rate_per_char, 2)
-            balance_before_output = self._get_global_balance(payer_id)
-            charged_output, final_balance = self._charge_global_balance(payer_id, output_cost)
-            request_state.refundable_amount += charged_output
-            self._log_economy_transaction(
-                payer_id,
-                "AI output charge",
-                -charged_output,
-                f"model={selected_model} output_chars={output_chars} rate={rate_per_char:.2f}/char{billing_detail_suffix}"
+            file_output_chars, billing_info = self._charge_ai_output(
+                request_state, response_text, pending_file_response, tool_context,
+                emoji_map=emoji_map, rate=rate_per_char, input_chars=input_chars,
+                input_cost=input_cost, payer_name=payer_name,
             )
-
-            self._queue_economy_audit_log(
-                user=billing_actor,
-                action="ai_output_charge",
-                amount=charged_output,
-                detail=f"model={selected_model} output_chars={output_chars} rate={rate_per_char:.2f}{billing_detail_suffix}",
-                balance_before=balance_before_output,
-                balance_after=final_balance,
-                interaction=interaction,
-                color=0xD35400,
-            )
-            shortfall = round(max(output_cost - charged_output, 0.0), 2)
-            total_cost = round(input_cost + output_cost, 2)
-            total_charged = round(charged_input + charged_output, 2)
-            billing_info = (
-                f"{rate_per_char:.2f}/C | I {input_chars}C/{input_cost:,.2f} | "
-                f"O {output_chars}C/{output_cost:,.2f} | TC {total_charged:,.2f}"
-            )
-            billing_info += self._build_ai_billing_info_suffix(user.id, payer_id, payer_name)
-            # if shortfall > 0:
-            #     billing_info += f" | 餘額不足少扣 {shortfall:,.2f}（原應扣 {total_cost:,.2f}）"
             
             # 準備對話歷史文字（圖片為一次性，不存入歷史）
             has_rendered_markdown_attachments = any(
@@ -14731,48 +14774,16 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     file=self._build_pending_file_attachment(pending_file_response),
                     allowed_mentions=SAFE_MENTIONS,
                 )
-            request_state.refundable_amount = 0.0
-            ConversationManager.add_message(
-                user.id, "user", f"{reply_context}{resolved_message}", guild_id, timestamp=request_at
+            self._record_delivered_ai_response(
+                request_state, guild_id, response_message, f"{reply_context}{resolved_message}", assistant_history_text,
+                request_at=request_at, reasoning_content=reasoning_content, tool_history=tool_history,
             )
-            ConversationManager.add_message(
-                user.id,
-                "assistant",
-                assistant_history_text,
-                guild_id,
-                reasoning_content=reasoning_content,
-                tool_history=tool_history,
-                response_message_id=getattr(response_message, "id", None),
-            )
-            self._remember_ai_response_message(
-                getattr(interaction.guild, "id", None),
-                getattr(response_message, "id", None),
-            )
-            self._record_ai_idle_activity(user.id, guild_id)
 
         except Exception as e:
+            self._refund_ai_request(request_state)
             if not pending_image_attachments:
                 pending_image_attachments = self._pop_pending_image_attachments(tool_context)
-            balance_before_refund = self._get_global_balance(payer_id)
-            balance_after_refund = self._refund_global_balance(payer_id, charged_input)
-            request_state.refundable_amount = max(0.0, request_state.refundable_amount - charged_input)
-            self._log_economy_transaction(
-                payer_id,
-                "AI refund",
-                charged_input,
-                f"model={selected_model} refund_on_error{billing_detail_suffix}"
-            )
             log(f"AI command error: {e}", module_name="AI", level=logging.ERROR)
-            self._queue_economy_audit_log(
-                user=billing_actor,
-                action="ai_refund",
-                amount=charged_input,
-                detail=f"model={selected_model} refunded_input={charged_input:.2f} because_generation_failed{billing_detail_suffix}",
-                balance_before=balance_before_refund,
-                balance_after=balance_after_refund,
-                interaction=interaction,
-                color=0x27AE60,
-            )
             view = AIResponseBuilder.create_error_view(
                 t("ai.err.generation_failed", error=str(e)[:200])
             )
@@ -15434,8 +15445,6 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             )
             return
 
-        balance_before_input = global_balance
-        charged_input, balance_after_input = self._charge_global_balance(payer_id, input_cost)
         request_state.billing = {
             "payer_id": payer_id,
             "model": selected_model,
@@ -15443,28 +15452,13 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             "billing_detail_suffix": billing_detail_suffix,
             "audit_context": {"ctx": ctx},
         }
-        request_state.refundable_amount = charged_input
+        charged_input = self._charge_ai_request_part(request_state, "input", input_chars, rate_per_char, input_cost)
         if charged_input < input_cost:
+            self._refund_ai_request(request_state)
             await ctx.reply(t("ai.err.charge_failed_text"), allowed_mentions=SAFE_MENTIONS)
             return
-        self._log_economy_transaction(
-            payer_id,
-            "AI input charge",
-            -charged_input,
-            f"model={selected_model} input_chars={input_chars} rate={rate_per_char:.2f}/char{billing_detail_suffix}"
-        )
-        
+
         # 處理回覆訊息
-        self._queue_economy_audit_log(
-            user=billing_actor,
-            action="ai_input_charge",
-            amount=charged_input,
-            detail=f"model={selected_model} input_chars={input_chars} rate={rate_per_char:.2f}{billing_detail_suffix}",
-            balance_before=balance_before_input,
-            balance_after=balance_after_input,
-            ctx=ctx,
-            color=0xE67E22,
-        )
         reply_context = ""
         replied_visual_metadata = None
         if ctx.message.reference:
@@ -15662,51 +15656,11 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     pending_image_attachments,
                 )
 
-                raw_output_chars = len(response_text)
-                file_output_chars = 0
-                if pending_file_response:
-                    file_output_chars = int(
-                        pending_file_response.get("char_count")
-                        or len(str(pending_file_response.get("content") or ""))
-                    )
-                    if pending_file_response.get("summary"):
-                        pending_file_response["summary"] = self._resolve_ai_emojis(
-                            str(pending_file_response.get("summary") or ""),
-                            emoji_map,
-                        )
-
-                output_chars = raw_output_chars + file_output_chars + self._pop_uploaded_html_chars(tool_context)
-                output_cost = round(output_chars * rate_per_char, 2)
-                balance_before_output = self._get_global_balance(payer_id)
-                charged_output, final_balance = self._charge_global_balance(payer_id, output_cost)
-                request_state.refundable_amount += charged_output
-                self._log_economy_transaction(
-                    payer_id,
-                    "AI output charge",
-                    -charged_output,
-                    f"model={selected_model} output_chars={output_chars} rate={rate_per_char:.2f}/char{billing_detail_suffix}"
+                file_output_chars, billing_info = self._charge_ai_output(
+                    request_state, response_text, pending_file_response, tool_context,
+                    emoji_map=emoji_map, rate=rate_per_char, input_chars=input_chars,
+                    input_cost=input_cost, payer_name=payer_name,
                 )
-
-                self._queue_economy_audit_log(
-                    user=billing_actor,
-                    action="ai_output_charge",
-                    amount=charged_output,
-                    detail=f"model={selected_model} output_chars={output_chars} rate={rate_per_char:.2f}{billing_detail_suffix}",
-                    balance_before=balance_before_output,
-                    balance_after=final_balance,
-                    ctx=ctx,
-                    color=0xD35400,
-                )
-                shortfall = round(max(output_cost - charged_output, 0.0), 2)
-                total_cost = round(input_cost + output_cost, 2)
-                total_charged = round(charged_input + charged_output, 2)
-                billing_info = (
-                    f"{rate_per_char:.2f}/C | I {input_chars}C/{input_cost:,.2f} | "
-                    f"O {output_chars}C/{output_cost:,.2f} | TC {total_charged:,.2f}"
-                )
-                billing_info += self._build_ai_billing_info_suffix(user.id, payer_id, payer_name)
-                if shortfall > 0:
-                    billing_info += " | " + t("ai.value.shortfall_suffix", shortfall=f"{shortfall:,.2f}", total_cost=f"{total_cost:,.2f}")
                 
                 # 準備對話歷史文字（圖片為一次性，不存入歷史）
                 has_rendered_markdown_attachments = any(
@@ -15772,46 +15726,16 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                         file=self._build_pending_file_attachment(pending_file_response),
                         allowed_mentions=SAFE_MENTIONS,
                     )
-                request_state.refundable_amount = 0.0
-                ConversationManager.add_message(user.id, "user", final_message, guild_id, timestamp=request_at)
-                ConversationManager.add_message(
-                    user.id,
-                    "assistant",
-                    assistant_history_text,
-                    guild_id,
-                    reasoning_content=reasoning_content,
-                    tool_history=tool_history,
-                    response_message_id=getattr(response_message, "id", None),
+                self._record_delivered_ai_response(
+                    request_state, guild_id, response_message, final_message, assistant_history_text,
+                    request_at=request_at, reasoning_content=reasoning_content, tool_history=tool_history,
                 )
-                self._remember_ai_response_message(
-                    getattr(guild, "id", None),
-                    getattr(response_message, "id", None),
-                )
-                self._record_ai_idle_activity(user.id, guild_id)
 
             except Exception as e:
+                self._refund_ai_request(request_state)
                 if not pending_image_attachments:
                     pending_image_attachments = self._pop_pending_image_attachments(tool_context)
-                balance_before_refund = self._get_global_balance(payer_id)
-                balance_after_refund = self._refund_global_balance(payer_id, charged_input)
-                request_state.refundable_amount = max(0.0, request_state.refundable_amount - charged_input)
-                self._log_economy_transaction(
-                    payer_id,
-                    "AI refund",
-                    charged_input,
-                    f"model={selected_model} refund_on_error{billing_detail_suffix}"
-                )
                 log(f"AI text command error: {e}", module_name="AI", level=logging.ERROR)
-                self._queue_economy_audit_log(
-                    user=billing_actor,
-                    action="ai_refund",
-                    amount=charged_input,
-                    detail=f"model={selected_model} refunded_input={charged_input:.2f} because_generation_failed{billing_detail_suffix}",
-                    balance_before=balance_before_refund,
-                    balance_after=balance_after_refund,
-                    ctx=ctx,
-                    color=0x27AE60,
-                )
                 view = AIResponseBuilder.create_error_view(
                     t("ai.err.generation_failed", error=str(e)[:200])
                 )

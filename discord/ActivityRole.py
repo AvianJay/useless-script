@@ -421,8 +421,15 @@ class ActivityRole(commands.GroupCog,
         self.refresh_enabled_guilds()
 
     async def cog_load(self):
-        # 定時任務必須在 event loop 裡啟動：本模組的 cog 是在 asyncio.run() 的引數
-        # 位置建構的，__init__ 跑的時候還沒有 running loop。
+        # 初次匯入時 add_cog 使用暫時的事件迴圈；熱載入才可能已 ready。
+        if self.bot.is_ready():
+            self._start_loops()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self._start_loops()
+
+    def _start_loops(self):
         for task in (self.flush_observed, self.process_pending_removals, self.refresh_games_index):
             if not task.is_running():
                 task.start()
@@ -517,7 +524,9 @@ class ActivityRole(commands.GroupCog,
 
     @tasks.loop(hours=24)
     async def refresh_games_index(self):
-        await games.refresh()
+        # _startup loads the disk cache and refreshes on ready; don't race it.
+        if self.refresh_games_index.current_loop:
+            await games.refresh()
 
     @refresh_games_index.before_loop
     async def before_refresh_games_index(self):

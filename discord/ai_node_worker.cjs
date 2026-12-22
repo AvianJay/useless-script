@@ -31,16 +31,18 @@ let serial = 0;
 let busy = false;
 let rpcCount = 0;
 let rejectEvaluation = null;
+function handleEvaluationError(error) {
+  if (rejectEvaluation) rejectEvaluation(error);
+  return 'ignore';
+}
 const server = repl.start({
   prompt: '', terminal: false, useGlobal: false, ignoreUndefined: true,
   input: new PassThrough(), output: new Writable({ write(_chunk, _encoding, done) { done(); } }),
+  handleError: handleEvaluationError,
 });
-// REPL's default evaluator sends uncaught errors to its domain rather than the
-// eval callback. Forward those errors so a rejected await does not hang until
-// the host's timeout. The container image fixes the supported Node major.
-server._domain.on('error', error => {
-  if (rejectEvaluation) rejectEvaluation(error);
-});
+// Node 24 sends rejected awaits to the REPL domain instead of the eval
+// callback. Newer REPLs use handleError above and no longer expose a domain.
+server._domain?.on('error', handleEvaluationError);
 
 function rpc(name, args = {}) {
   const scope = execution.getStore();
@@ -224,7 +226,7 @@ async function evaluate(message) {
   } catch (error) {
     scope.finished = true;
     send({ type: 'result', id: message.id, ok: false, output: scope.output,
-      error: String(error.message || error).slice(0, 1000), details: error.details || null });
+      error: String(error?.message ?? error).slice(0, 1000), details: error?.details || null });
   } finally {
     rejectEvaluation = null;
     busy = false;

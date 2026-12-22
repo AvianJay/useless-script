@@ -1202,39 +1202,16 @@ def get_admin_item_count(guild_id: int, user_id: int, item_id: str) -> int:
     return admin_items.get(item_id, 0)
 
 
-def add_admin_item(guild_id: int, user_id: int, item_id: str, amount: int):
-    """記錄管理員給予的物品"""
-    admin_items = get_user_data(guild_id, user_id, "admin_items", {})
-    admin_items[item_id] = admin_items.get(item_id, 0) + amount
-    set_user_data(guild_id, user_id, "admin_items", admin_items)
-
-
-def remove_admin_item(guild_id: int, user_id: int, item_id: str, amount: int) -> int:
-    """移除管理員給予的物品，返回實際移除數量"""
-    admin_items = get_user_data(guild_id, user_id, "admin_items", {})
-    current = admin_items.get(item_id, 0)
-    removed = min(current, amount)
-    if removed > 0:
-        admin_items[item_id] = current - removed
-        if admin_items[item_id] <= 0:
-            del admin_items[item_id]
-        set_user_data(guild_id, user_id, "admin_items", admin_items)
-    return removed
-
-
 async def on_admin_item_action(guild_id: int, action: str, item_id: str, amount: int, user_id: int = None):
     """
     由 ItemSystem 的管理員操作觸發
-    當管理員使用 /itemmod give 時，根據物品價值觸發通膨並標記為管理員物品
+    庫存與贈品標記已一併提交，這裡僅根據物品價值觸發通膨。
     """
     if action == "give" and guild_id and user_id:
         item = get_item_by_id(item_id, guild_id)
         worth = item.get("worth", 0) if item else 0
         total_value = worth * amount
         if total_value > 0:
-            # 標記為管理員給予的物品
-            add_admin_item(guild_id, user_id, item_id, amount)
-            # 觸發通膨
             record_admin_injection(guild_id, total_value)
             log(f"Admin item injection: {item_id} x{amount} (worth {total_value}) to user {user_id} in guild {guild_id}",
                 module_name="Economy")
@@ -1643,7 +1620,7 @@ def _redpacket_scope(interaction: discord.Interaction, scope: str | None) -> tup
     return None, None
 
 
-def build_redpacket_embed(packet: economy_db.RedPacket) -> discord.Embed:
+def build_redpacket_embed(packet: economy_db.RedPacket, *, refunded: float | None = None) -> discord.Embed:
     """依紅包狀態組出訊息 embed（領取時會重新呼叫以更新剩餘）。"""
     currency = display_currency(packet.currency)
     if packet.status == "finished":
@@ -1658,7 +1635,7 @@ def build_redpacket_embed(packet: economy_db.RedPacket) -> discord.Embed:
         embed = discord.Embed(title=t("economy.redpacket.title_refunded"), color=0xe67e22)
         embed.description = t(
             "economy.redpacket.desc_refunded",
-            remaining=i18n.fmt_num(packet.remaining, decimals=2),
+            remaining=i18n.fmt_num(refunded if refunded is not None else packet.remaining, decimals=2),
             currency=currency,
         )
     else:
@@ -1807,7 +1784,10 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
                 try:
                     channel = bot.get_channel(packet.channel_id) or await bot.fetch_channel(packet.channel_id)
                     message = await channel.fetch_message(packet.message_id)
-                    await message.edit(embed=build_redpacket_embed(result.packet), view=build_redpacket_view(result.packet))
+                    await message.edit(
+                        embed=build_redpacket_embed(result.packet, refunded=result.refunded),
+                        view=build_redpacket_view(result.packet),
+                    )
                 except Exception:
                     pass
             queue_economy_audit_log(
@@ -2203,10 +2183,11 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         try:
             amount = economy_db.money(amount)
             count = economy_db.positive_item_quantity(count)
+            cents = economy_db.redpacket_cents(amount)
         except economy_db.EconomyIntegrityError:
             await interaction.response.send_message(t("economy.redpacket.err_bounds"), ephemeral=True)
             return
-        if count * 0.01 > amount:
+        if cents < count:
             await interaction.response.send_message(t("economy.redpacket.err_too_small"), ephemeral=True)
             return
         try:

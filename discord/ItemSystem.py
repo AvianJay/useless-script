@@ -3,15 +3,17 @@ import discord
 import asyncio
 import logging
 import secrets
+import sqlite3
 from types import SimpleNamespace
 from globalenv import (
-    bot, start_bot, get_user_data, set_user_data, get_server_config, set_server_config,
+    bot, db, start_bot, get_user_data, set_user_data, get_server_config, set_server_config,
     interaction_uses_guild_scope, get_interaction_scope_guild_id,
 )
 from discord import app_commands
 from discord.ext import commands
 from logger import log
 
+import economy_integrity as economy_db
 import i18n
 from i18n import t
 
@@ -22,6 +24,7 @@ items = []
 admin_action_callbacks = []  # Economy module hooks into this
 
 CUSTOM_ITEMS_KEY = "custom_items"
+INVENTORY_ERRORS = (sqlite3.Error, economy_db.EconomyIntegrityError)
 
 
 def _get_autoreply_cog():
@@ -189,8 +192,16 @@ def _make_custom_text_callback(item_id: str, content: str, remove_after_use: boo
         guild_id = getattr(interaction, "guild_id", interaction.guild.id if interaction.guild else 0)
         user_id = interaction.user.id
         
-        removed = await remove_item_from_user(guild_id, user_id, item_id, 1)
-        if removed <= 0:
+        # Reusable items must retain their origin; don't remove and re-grant them.
+        try:
+            if remove_after_use:
+                owned = await remove_item_from_user(guild_id, user_id, item_id, 1)
+            else:
+                owned = await get_user_items(guild_id, user_id, item_id)
+        except INVENTORY_ERRORS:
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
+        if owned <= 0:
             await interaction.response.send_message(t("itemsystem.err.not_owned"), ephemeral=True)
             return
         if remove_after_use:
@@ -207,9 +218,6 @@ def _make_custom_text_callback(item_id: str, content: str, remove_after_use: boo
                 if revenue_share_user is None:
                     revenue_share_user = bot.get_user(revenue_share_user_id)
                 queue_economy_audit_log("item_sale_income", guild_id=guild_id, actor=interaction.user, target=revenue_share_user, interaction=interaction, currency=get_currency_name(guild_id), amount=revenue_amount, target_balance_before=balance_before, target_balance_after=balance_after, item_name=item_id, item_amount=1, detail=f"User {interaction.user.id} used item {item_id} worth {worth}", color=0x2ECC71)
-        else:
-            # 如果不使用後移除，則補回去
-            await give_item_to_user(guild_id, user_id, item_id, 1)
         await _send_custom_item_content(interaction, item_id, content, ephemeral_response)
         log(f"Custom item {item_id} used by {interaction.user} in guild {guild_id}", module_name="ItemSystem")
 
@@ -352,11 +360,8 @@ async def get_user_items_scoped_autocomplete(interaction: discord.Interaction, c
     return [app_commands.Choice(name=f"{scope_label} {item['name']} x{user_items[item['id']]}", value=item["id"]) for item in choices[:25]]
 
 
-async def give_item_to_user(guild_id: int, user_id: int, item_id: str, amount: int = 1):
-    user_items = get_user_data(guild_id, user_id, "items", {})
-    user_items[item_id] = user_items.get(item_id, 0) + amount
-    set_user_data(guild_id, user_id, "items", user_items)
-    # print(f"[ItemSystem] Gave {amount} of {item_id} to user {user_id} in guild {guild_id}")
+async def give_item_to_user(guild_id: int, user_id: int, item_id: str, amount: int = 1, *, admin: bool = False):
+    await asyncio.to_thread(economy_db.grant_item, db.db_path, guild_id, user_id, item_id, amount, admin=admin)
     log(f"Gave {amount} of {item_id} to user {user_id} in guild {guild_id}", module_name="ItemSystem")
 
 
@@ -370,16 +375,9 @@ async def remove_item_from_user(guild_id: int, user_id: int, item_id: str, amoun
     if amount <= 0:
         return 0
 
-    user_items = get_user_data(guild_id, user_id, "items", {})
-    original_amount = user_items.get(item_id, 0)
-    if original_amount == 0:
-        return 0
-
-    removed_amount = min(original_amount, amount)
-    user_items[item_id] = max(0, original_amount - amount)
-    set_user_data(guild_id, user_id, "items", user_items)
-
-    # print(f"[ItemSystem] Removed {removed_amount} of {item_id} from user {user_id} in guild {guild_id}")
+    removed_amount, _ = await asyncio.to_thread(
+        economy_db.remove_item, db.db_path, guild_id, user_id, item_id, amount,
+    )
     log(f"Removed {removed_amount} of {item_id} from user {user_id} in guild {guild_id}", module_name="ItemSystem")
     return removed_amount
 
@@ -512,7 +510,7 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
         target_item = get_item_by_id(item_id, guild_id if guild_id else None)
         if not target_item:
             # 背包裡有、但定義已不存在的道具（管理員刪掉自訂道具、或發放時寫錯 id）。
-            # 一定要在 remove_item_from_user 之前擋下來：原本會先把道具刪掉，
+            # 一定要在扣庫存之前擋下來：原本會先把道具刪掉，
             # 之後才在組訊息時 TypeError，道具就這樣永久消失且沒有回滾。
             await interaction.response.send_message(t("itemsystem.err.invalid_item"), ephemeral=True)
             return
@@ -522,22 +520,24 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
                 await interaction.response.send_message(t("itemsystem.err.pickup_duration_range"), ephemeral=True)
                 return
 
-        amount = await remove_item_from_user(guild_id, user_id, item_id, min(amount, user_item_count))
+        try:
+            amount, remaining_admin_count = await asyncio.to_thread(
+                economy_db.remove_item, db.db_path, guild_id, user_id, item_id, amount,
+            )
+        except INVENTORY_ERRORS:
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
+        if not amount:
+            await interaction.response.send_message(t("itemsystem.err.not_owned"), ephemeral=True)
+            return
         remaining_count = amount  # 剩餘可撿起的數量
-        remaining_admin_count = 0
-        if guild_id:
-            from Economy import get_admin_item_count, remove_admin_item, add_admin_item
-
-            admin_count = get_admin_item_count(guild_id, user_id, item_id)
-            remaining_admin_count = min(admin_count, amount)
-            if remaining_admin_count > 0:
-                remove_admin_item(guild_id, user_id, item_id, remaining_admin_count)
         picked_up = set()  # user ids who picked up
         # drop to current channel
         class DropView(discord.ui.View):
             def __init__(self):
                 super().__init__(timeout=pickup_duration)
                 self.interaction = interaction
+                self.pickup_lock = asyncio.Lock()
             
             async def on_timeout(self):
                 for child in self.children:
@@ -547,24 +547,26 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
             @discord.ui.button(label=t("itemsystem.btn.pick_up"), style=discord.ButtonStyle.green, custom_id="pick_up_item")
             async def pick_up(self, interaction: discord.Interaction, button: discord.ui.Button):
                 nonlocal remaining_count, remaining_admin_count
-                if pickup_only_once and interaction.user.id in picked_up:
-                    await interaction.response.send_message(t("itemsystem.err.already_picked"), ephemeral=True)
-                    return
-                picked_up.add(interaction.user.id)
-                if remaining_count <= 0:
-                    await interaction.response.send_message(t("itemsystem.err.all_picked"), ephemeral=True)
-                    return
                 user_id = interaction.user.id
-                other_user_items = get_user_data(guild_id, user_id, "items", {})
-                remaining_count -= 1  # 減少剩餘數量
-                other_user_items[item_id] = other_user_items.get(item_id, 0) + 1
-                set_user_data(guild_id, user_id, "items", other_user_items)
-                if guild_id and remaining_admin_count > 0:
-                    add_admin_item(guild_id, user_id, item_id, 1)
-                    remaining_admin_count -= 1
+                async with self.pickup_lock:
+                    if pickup_only_once and user_id in picked_up:
+                        await interaction.response.send_message(t("itemsystem.err.already_picked"), ephemeral=True)
+                        return
+                    if remaining_count <= 0:
+                        await interaction.response.send_message(t("itemsystem.err.all_picked"), ephemeral=True)
+                        return
+                    try:
+                        await give_item_to_user(guild_id, user_id, item_id, 1, admin=remaining_admin_count > 0)
+                    except INVENTORY_ERRORS:
+                        await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+                        return
+                    picked_up.add(user_id)
+                    remaining_count -= 1
+                    remaining_admin_count = max(0, remaining_admin_count - 1)
+                    last_pickup = remaining_count == 0
                 log(f"{interaction.user} picked up {target_item['id']} in guild {guild_id}", module_name="ItemSystem")
                 await interaction.response.send_message(t("itemsystem.msg.picked_up", item=target_item["name"]), ephemeral=True)
-                if remaining_count <= 0:
+                if last_pickup:
                     await self.interaction.edit_original_response(content=t("itemsystem.msg.drop_all_picked", user=self.interaction.user.display_name, item=target_item["name"], amount=amount), view=None)
                     self.stop()
 
@@ -660,36 +662,28 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
             await interaction.followup.send(t("itemsystem.err.give_bot"))
             return
         
-        giver_item_count = await get_user_items(guild_id, giver_id, item_id)
-        if giver_item_count <= 0:
-            await interaction.followup.send(t("itemsystem.err.not_owned"))
-            return
-        
         item = get_item_by_id(item_id, guild_id if guild_id else None)
         if not item:
             await interaction.followup.send(t("itemsystem.err.invalid_item"))
             return
 
-        # Remove from giver
-        removed = await remove_item_from_user(guild_id, giver_id, item_id, amount)
-        
-        # Add to receiver
-        await give_item_to_user(guild_id, receiver_id, item_id, removed)
-        if guild_id:
-            from Economy import get_admin_item_count, remove_admin_item, add_admin_item
-
-            admin_count = get_admin_item_count(guild_id, giver_id, item_id)
-            if admin_count > 0:
-                transferred = min(admin_count, removed)
-                remove_admin_item(guild_id, giver_id, item_id, transferred)
-                add_admin_item(guild_id, receiver_id, item_id, transferred)
+        try:
+            removed = await asyncio.to_thread(
+                economy_db.transfer_item, db.db_path, guild_id, giver_id, receiver_id, item_id, amount,
+            )
+        except INVENTORY_ERRORS:
+            await interaction.followup.send(t("common.err.generic"), ephemeral=True)
+            return
+        if not removed:
+            await interaction.followup.send(t("itemsystem.err.not_owned"), ephemeral=True)
+            return
         
         await interaction.followup.send(t("itemsystem.msg.gave", user=f"{user.display_name}(`{user.name}`)", count=removed, item=item["name"]), allowed_mentions=discord.AllowedMentions.none())
         # dm the receiver
         try:
             recipient_loc = i18n.resolve_locale(user_id=user.id)
             scope_name = interaction.guild.name if interaction_uses_guild_scope(interaction) and interaction.guild else t("itemsystem.scope.dm", locale=recipient_loc)
-            await user.send(t("itemsystem.msg.received", locale=recipient_loc, sender=f"{interaction.user.display_name}(`{interaction.user.name}`)", count=amount, item=item["name"], scope=scope_name), allowed_mentions=discord.AllowedMentions.none())
+            await user.send(t("itemsystem.msg.received", locale=recipient_loc, sender=f"{interaction.user.display_name}(`{interaction.user.name}`)", count=removed, item=item["name"], scope=scope_name), allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             pass
 
@@ -735,7 +729,11 @@ class ItemModerate(commands.GroupCog, name=app_commands.locale_str("itemmod", i1
             await interaction.followup.send(t("itemsystem.err.item_unavailable"))
             return
         
-        await give_item_to_user(guild_id, receiver_id, item_id, amount)
+        try:
+            await give_item_to_user(guild_id, receiver_id, item_id, amount, admin=True)
+        except INVENTORY_ERRORS:
+            await interaction.followup.send(t("common.err.generic"), ephemeral=True)
+            return
 
         # Notify Economy module about admin injection
         for callback in admin_action_callbacks:
@@ -763,7 +761,11 @@ class ItemModerate(commands.GroupCog, name=app_commands.locale_str("itemmod", i1
         receiver_id = user.id
         guild_id = interaction.guild.id
         
-        removed_count = await remove_item_from_user(guild_id, receiver_id, item_id, amount)
+        try:
+            removed_count = await remove_item_from_user(guild_id, receiver_id, item_id, amount)
+        except INVENTORY_ERRORS:
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
         if removed_count == 0:
             await interaction.response.send_message(t("itemsystem.err.user_not_owned", user=user.name), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
             return

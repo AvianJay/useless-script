@@ -100,5 +100,42 @@ class DSizeScalpelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interaction.edits[-1]["embed"]["fields"][0]["name"], "13 cm")
 
 
+class DSizeRandomAttackTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.interaction = FakeInteraction()
+        self.interaction.response.defer = AsyncMock()
+        self.interaction.followup = types.SimpleNamespace(send=AsyncMock())
+        self.items = types.SimpleNamespace(
+            get_user_items=AsyncMock(return_value=1),
+            remove_item_from_user=AsyncMock(return_value=1),
+            give_item_to_user=AsyncMock(),
+        )
+        self.enterContext(patch.object(dsize, "ItemSystem", self.items, create=True))
+        self.candidates = self.enterContext(patch.object(dsize, "get_all_user_data", return_value={42: {}}))
+        self.size = 10
+        self.enterContext(patch.object(dsize, "get_user_data", side_effect=self.read))
+        self.write = self.enterContext(patch.object(dsize, "set_user_data"))
+        self.enterContext(patch.object(dsize.random, "randint", return_value=1))
+
+    def read(self, guild_id, user_id, key, default=None):
+        return self.size if key == "last_dsize_size" else default
+
+    async def test_invalid_targets_never_consume_or_reissue_a_gift(self):
+        self.candidates.return_value = {}
+        await dsize.use_random_attack(self.interaction)
+        self.candidates.return_value = {42: {}}
+        self.size = 1
+        await dsize.use_random_attack(self.interaction)
+        self.items.remove_item_from_user.assert_not_awaited()
+        self.items.give_item_to_user.assert_not_awaited()
+        self.write.assert_not_called()
+
+    async def test_valid_target_requires_successful_consumption(self):
+        self.items.remove_item_from_user.return_value = 0
+        await dsize.use_random_attack(self.interaction)
+        self.items.remove_item_from_user.assert_awaited_once_with(123, 7, "random_attack", 1)
+        self.write.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

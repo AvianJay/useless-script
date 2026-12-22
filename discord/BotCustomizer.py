@@ -1,10 +1,10 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
-from globalenv import bot, config
+from globalenv import bot, config, on_close_tasks
 import base64
 import mimetypes
-import requests
+import aiohttp
 import json
 from logger import log
 import asyncio
@@ -16,6 +16,28 @@ from ai_provider import create_ai_chat_completion, get_ai_review_model
 
 import i18n
 from i18n import t
+
+
+_session: aiohttp.ClientSession | None = None
+
+
+async def _close_session():
+    global _session
+    if _session is not None:
+        await _session.close()
+        _session = None
+
+
+async def _patch_profile(url, headers, payload):
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
+        on_close_tasks.add(_close_session)
+    async with _session.patch(url, json=payload, headers=headers, allow_redirects=False) as response:
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"Discord HTTP {response.status}")
+        # The returned member object is not needed; drain normal-sized responses for reuse.
+        await response.content.read(64 * 1024)
 
 
 def S(key, **params):
@@ -64,8 +86,7 @@ class HumanReviewView(discord.ui.View):
                     url = f"https://discord.com/api/v10/guilds/{self.guild_id}/members/@me"
                     headers = {"Authorization": f"Bot {bot.http.token}"}
                     payload = {"avatar": avatar_data}
-                    response = requests.patch(url, json=payload, headers=headers)
-                    response.raise_for_status()
+                    await _patch_profile(url, headers, payload)
                     log("Human review approved; avatar updated", module_name="BotCustomizer")
             elif self.review_type == "banner":
                 if self.data and self.mime_type:
@@ -74,16 +95,14 @@ class HumanReviewView(discord.ui.View):
                     url = f"https://discord.com/api/v10/guilds/{self.guild_id}/members/@me"
                     headers = {"Authorization": f"Bot {bot.http.token}"}
                     payload = {"banner": banner_data}
-                    response = requests.patch(url, json=payload, headers=headers)
-                    response.raise_for_status()
+                    await _patch_profile(url, headers, payload)
                     log("Human review approved; banner updated", module_name="BotCustomizer")
             elif self.review_type == "bio":
                 self.bio_text += f"\n\n----------\n{bot.user.name}#{bot.user.discriminator} - {config('website_url', 'https://example.com')}"
                 url = f"https://discord.com/api/v10/guilds/{self.guild_id}/members/@me"
                 headers = {"Authorization": f"Bot {bot.http.token}"}
                 payload = {"bio": self.bio_text}
-                response = requests.patch(url, json=payload, headers=headers)
-                response.raise_for_status()
+                await _patch_profile(url, headers, payload)
                 log(f"Human review approved; bio updated to: {self.bio_text}", module_name="BotCustomizer")
             
             # 更新 embed 狀態
@@ -242,6 +261,10 @@ class BotCustomizer(commands.GroupCog, name=app_commands.locale_str("change", i1
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_unload(self):
+        on_close_tasks.discard(_close_session)
+        await _close_session()
+
     @app_commands.command(name=app_commands.locale_str("avatar", i18n_key="cmd.botcustomizer.change.avatar.name"), description=app_commands.locale_str("Change the bot's avatar (omit to restore the default)", i18n_key="cmd.botcustomizer.change.avatar.desc"))
     @app_commands.describe(image=app_commands.locale_str("The new avatar image", i18n_key="cmd.botcustomizer.change.avatar.param.image"))
     @app_commands.default_permissions(administrator=True)
@@ -316,8 +339,7 @@ class BotCustomizer(commands.GroupCog, name=app_commands.locale_str("change", i1
             url = f"https://discord.com/api/v10/guilds/{guild_id}/members/@me"
             headers = {"Authorization": f"Bot {bot.http.token}"}
             payload = {"avatar": avatar_data}
-            response = requests.patch(url, json=payload, headers=headers)
-            response.raise_for_status()
+            await _patch_profile(url, headers, payload)
             await interaction.followup.send(t("botcustomizer.msg.avatar_updated"))
         except Exception as e:
             await interaction.followup.send(t("botcustomizer.msg.update_error_avatar", error=e))
@@ -399,8 +421,7 @@ class BotCustomizer(commands.GroupCog, name=app_commands.locale_str("change", i1
             url = f"https://discord.com/api/v10/guilds/{guild_id}/members/@me"
             headers = {"Authorization": f"Bot {bot.http.token}"}
             payload = {"banner": banner_data}
-            response = requests.patch(url, json=payload, headers=headers)
-            response.raise_for_status()
+            await _patch_profile(url, headers, payload)
             await interaction.followup.send(t("botcustomizer.msg.banner_updated"))
         except Exception as e:
             await interaction.followup.send(t("botcustomizer.msg.update_error_banner", error=e))
@@ -471,8 +492,7 @@ class BotCustomizer(commands.GroupCog, name=app_commands.locale_str("change", i1
             url = f"https://discord.com/api/v10/guilds/{guild_id}/members/@me"
             headers = {"Authorization": f"Bot {bot.http.token}"}
             payload = {"bio": bio}
-            response = requests.patch(url, json=payload, headers=headers)
-            response.raise_for_status()
+            await _patch_profile(url, headers, payload)
             log(f"Bio updated to: {bio}", module_name="BotCustomizer", user=interaction.user, guild=interaction.guild)
             await interaction.followup.send(t("botcustomizer.msg.bio_updated"))
         except Exception as e:

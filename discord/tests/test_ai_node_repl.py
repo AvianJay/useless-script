@@ -56,6 +56,15 @@ class NodeWorkerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first['runtime']['kernel_id'], second['runtime']['kernel_id'])
         self.assertEqual(second['runtime']['evaluation'], 2)
 
+    async def test_rejected_await_returns_error_and_preserves_kernel(self):
+        failed = await self.kernel.evaluate(
+            'await Promise.reject(new Error("fixture failure"))', self.broker, timeout=5)
+        self.assertFalse(failed['ok'])
+        self.assertIn('fixture failure', failed['error'])
+        next_result = await self.kernel.evaluate('write(42)', self.broker, timeout=5)
+        self.assertEqual(next_result['output'], ['42'])
+        self.assertEqual(failed['runtime']['kernel_id'], next_result['runtime']['kernel_id'])
+
     async def test_playwright_facade_serializes_locator_chain_and_keyboard(self):
         async def broker(name, arguments):
             return {'ok': True, 'data': {'value': 'Draft'} if arguments['operation']=='inner_text' else {'ok': True}}

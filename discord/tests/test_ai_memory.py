@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import unittest
@@ -24,6 +25,74 @@ class AIMemoryTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(get_guild=lambda guild_id: self.guilds.get(guild_id))
         )
         self.user = SimpleNamespace(id=42)
+
+    async def test_idle_timers_restore_once_on_live_loop_and_stop_on_unload(self):
+        self.cog.bot.is_ready = lambda: False
+        self.cog.bot.wait_until_ready = AsyncMock()
+        connection = MagicMock()
+        connection.execute.return_value.fetchall.return_value = [(42, 100), (43, 0)]
+        due = time.time() + 3600
+        with (
+            patch.object(self.cog, "_start_knowledge_worker"),
+            patch("ai.get_db_connection", return_value=connection) as connect,
+            patch.object(self.cog, "_get_auto_summary_config", side_effect=lambda uid, _: {"enabled": uid == 42, "due_at": due}),
+            patch.object(self.cog, "_get_auto_clear_config", side_effect=lambda uid, _: {"enabled": uid == 43, "due_at": due}),
+        ):
+            await self.cog.cog_load()
+            self.assertIsNone(self.cog._auto_summary_restore_task)
+            self.cog.bot.is_ready = lambda: True
+            await self.cog._auto_idle_on_ready()
+            restore = self.cog._auto_summary_restore_task
+            await self.cog._auto_idle_on_ready()
+            self.assertIs(self.cog._auto_summary_restore_task, restore)
+            await restore
+            summary = self.cog._auto_summary_tasks[(42, 100)]
+            clear = self.cog._auto_clear_tasks[(43, 0)]
+            await self.cog._auto_idle_on_ready()
+            self.assertIs(self.cog._auto_summary_restore_task, restore)
+            self.assertFalse(summary.done())
+            self.assertFalse(clear.done())
+            connect.assert_called_once()
+            connection.close.assert_called_once()
+            await self.cog.cog_unload()
+            self.assertTrue(summary.cancelled())
+            self.assertTrue(clear.cancelled())
+            await self.cog._auto_idle_on_ready()
+            self.assertIsNone(self.cog._auto_summary_restore_task)
+            self.assertEqual(self.cog._auto_summary_tasks, {})
+            self.assertEqual(self.cog._auto_clear_tasks, {})
+
+    async def test_hot_load_cancels_inflight_restore_on_unload(self):
+        self.cog.bot.is_ready = lambda: True
+        self.cog.bot.wait_until_ready = asyncio.Event().wait
+        with patch.object(self.cog, "_start_knowledge_worker"), patch("ai.get_db_connection") as connect:
+            await self.cog.cog_load()
+            restore = self.cog._auto_summary_restore_task
+            await asyncio.sleep(0)
+            await self.cog.cog_unload()
+            self.assertTrue(restore.cancelled())
+            connect.assert_not_called()
+
+    async def test_replaced_idle_timer_cannot_cancel_its_successor(self):
+        due = time.time() + 3600
+        with (
+            patch.object(self.cog, "_get_auto_summary_config", return_value={"enabled": True, "due_at": due}),
+            patch.object(self.cog, "_get_auto_clear_config", return_value={"enabled": True, "due_at": due}),
+        ):
+            for schedule, tasks in (
+                (self.cog._schedule_auto_summary, self.cog._auto_summary_tasks),
+                (self.cog._schedule_auto_clear, self.cog._auto_clear_tasks),
+            ):
+                schedule(42, 100, due)
+                old = tasks[(42, 100)]
+                await asyncio.sleep(0)
+                schedule(42, 100, due)
+                replacement = tasks[(42, 100)]
+                await asyncio.gather(old, return_exceptions=True)
+                self.assertTrue(old.cancelled())
+                self.assertIs(tasks[(42, 100)], replacement)
+                self.assertFalse(replacement.done())
+            await self.cog.cog_unload()
 
     def test_memory_serialization_keeps_full_configured_content(self):
         content = "偏好" * 700

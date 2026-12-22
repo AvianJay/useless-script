@@ -1,6 +1,6 @@
-import sqlite3
 import json
-import os
+import sqlite3
+from contextlib import closing
 from typing import Any, Dict, Optional
 
 DB_PATH = 'data.db'
@@ -24,6 +24,34 @@ DEFAULT_SERVER_CONFIG = {
     "dsize_drop_item_chance": 5,
 }
 
+
+def _encode_value(value: Any) -> str:
+    # Preserve the existing raw text/number format used by SQL filters. Quote
+    # literal boolean-looking strings so they round-trip as text, not flags.
+    if isinstance(value, (dict, list, bool)) or (
+        isinstance(value, str) and value.lower() in ("true", "false")
+    ):
+        return json.dumps(value)
+    return str(value)
+
+
+def _decode_value(raw: str, *, legacy_scalars: bool = True) -> Any:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        # Older writers used Python str() rather than JSON for scalar values.
+        if isinstance(raw, str) and raw.lower() in ("true", "false"):
+            return raw.lower() == "true"
+        if not legacy_scalars:
+            return raw
+        if isinstance(raw, str) and raw.lower() == "none":
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return raw
+
+
 class Database:
     def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
@@ -31,7 +59,7 @@ class Database:
     
     def init_database(self):
         """Initialize the database with required tables"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             
             # Create server_configs table
@@ -62,12 +90,18 @@ class Database:
                     UNIQUE(user_id, guild_id, data_key)
                 )
             ''')
+            # Rankings and scheduled jobs fetch one key across a whole guild.
+            # The unique index above starts with user_id and cannot serve that scan.
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_user_data_guild_key
+                ON user_data (guild_id, data_key)
+            ''')
 
             conn.commit()
     
     def get_server_config(self, guild_id: int, key: str, default: Any = None) -> Any:
         """Get a configuration value for a specific server"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 'SELECT config_value FROM server_configs WHERE guild_id = ? AND config_key = ?',
@@ -76,37 +110,17 @@ class Database:
             result = cursor.fetchone()
             
             if result:
-                try:
-                    return json.loads(result[0])
-                except (json.JSONDecodeError, TypeError):
-                    # Try to convert to bool
-                    if result[0].lower() in ('true', 'false'):
-                        return result[0].lower() == 'true'
-                    if result[0].lower() == 'none':
-                        return None
-                    # Try to convert to int if it looks like a number
-                    try:
-                        return int(result[0])
-                    except (ValueError, TypeError):
-                        return result[0]
+                return _decode_value(result[0])
             
             return default if default is not None else DEFAULT_SERVER_CONFIG.get(key)
     
     def set_server_config(self, guild_id: int, key: str, value: Any) -> bool:
         """Set a configuration value for a specific server"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 
-                # Convert value to JSON if it's a complex type, otherwise keep as string
-                if isinstance(value, (dict, list)):
-                    json_value = json.dumps(value)
-                elif isinstance(value, bool):
-                    json_value = str(value)  # Store booleans as "True" or "False"
-                elif isinstance(value, int):
-                    json_value = str(value)  # Store integers as strings for consistency
-                else:
-                    json_value = str(value)
+                json_value = _encode_value(value)
                 
                 cursor.execute('''
                     INSERT OR REPLACE INTO server_configs (guild_id, config_key, config_value)
@@ -123,7 +137,7 @@ class Database:
         """Get all configuration values for a specific server"""
         config = DEFAULT_SERVER_CONFIG.copy()
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 'SELECT config_key, config_value FROM server_configs WHERE guild_id = ?',
@@ -132,14 +146,7 @@ class Database:
             results = cursor.fetchall()
             
             for key, value in results:
-                try:
-                    config[key] = json.loads(value)
-                except (json.JSONDecodeError, TypeError):
-                    # Try to convert to int if it looks like a number
-                    try:
-                        config[key] = int(value)
-                    except (ValueError, TypeError):
-                        config[key] = value
+                config[key] = _decode_value(value)
         
         return config
     
@@ -147,7 +154,7 @@ class Database:
         """Get a specific configuration value for all servers"""
         configs = {}
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 'SELECT guild_id, config_value FROM server_configs WHERE config_key = ?',
@@ -156,20 +163,13 @@ class Database:
             results = cursor.fetchall()
             
             for guild_id, value in results:
-                try:
-                    configs[guild_id] = json.loads(value)
-                except (json.JSONDecodeError, TypeError):
-                    # Try to convert to int if it looks like a number
-                    try:
-                        configs[guild_id] = int(value)
-                    except (ValueError, TypeError):
-                        configs[guild_id] = value
+                configs[guild_id] = _decode_value(value)
         
         return configs
     
     def get_global_config(self, key: str, default: Any = None) -> Any:
         """Get a global configuration value (for backward compatibility)"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 'SELECT config_value FROM global_config WHERE config_key = ?',
@@ -178,24 +178,17 @@ class Database:
             result = cursor.fetchone()
             
             if result:
-                try:
-                    return json.loads(result[0])
-                except (json.JSONDecodeError, TypeError):
-                    return result[0]
+                return _decode_value(result[0], legacy_scalars=False)
             
             return default
     
     def set_global_config(self, key: str, value: Any) -> bool:
         """Set a global configuration value (for backward compatibility)"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 
-                # Convert value to JSON if it's a complex type
-                if isinstance(value, (dict, list)):
-                    json_value = json.dumps(value)
-                else:
-                    json_value = str(value)
+                json_value = _encode_value(value)
                 
                 cursor.execute('''
                     INSERT OR REPLACE INTO global_config (config_key, config_value)
@@ -212,7 +205,7 @@ class Database:
         """Get user-specific data, optionally scoped to a guild"""
         if not guild_id:
             guild_id = 0  # Use 0 to represent global data
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 'SELECT data_value FROM user_data WHERE user_id = ? AND guild_id = ? AND data_key = ?',
@@ -221,19 +214,7 @@ class Database:
             result = cursor.fetchone()
             
             if result:
-                try:
-                    return json.loads(result[0])
-                except (json.JSONDecodeError, TypeError):
-                    # Try to convert to bool
-                    if result[0].lower() in ('true', 'false'):
-                        return result[0].lower() == 'true'
-                    if result[0].lower() == 'none':
-                        return None
-                    # Try to convert to int if it looks like a number
-                    try:
-                        return int(result[0])
-                    except (ValueError, TypeError):
-                        return result[0]
+                return _decode_value(result[0])
             
             return default
     
@@ -242,14 +223,10 @@ class Database:
         try:
             if not guild_id:
                 guild_id = 0  # Use 0 to represent global data
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 
-                # Convert value to JSON if it's a complex type
-                if isinstance(value, (dict, list)):
-                    json_value = json.dumps(value)
-                else:
-                    json_value = str(value)
+                json_value = _encode_value(value)
                 
                 cursor.execute('''
                     INSERT OR REPLACE INTO user_data (user_id, guild_id, data_key, data_value)
@@ -268,7 +245,7 @@ class Database:
         if not guild_id:
             guild_id = 0  # Use 0 to represent global data
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             query = 'SELECT user_id, data_key, data_value FROM user_data WHERE 1=1'
             params = []
@@ -279,26 +256,27 @@ class Database:
             if key is not None:
                 query += ' AND data_key = ?'
                 params.append(key)
-            if value is not None:
+            if isinstance(value, bool):
+                # Match both legacy 'False' and JSON 'false' without matching quoted text.
+                query += ' AND data_value = ? COLLATE NOCASE'
+                params.append(_encode_value(value))
+            elif value is not None:
                 query += ' AND data_value = ?'
-                params.append(str(value))
+                params.append(_encode_value(value))
             cursor.execute(query, params)
             results = cursor.fetchall()
             
             for user_id, data_key, data_value in results:
                 if user_id not in data:
                     data[user_id] = {}
-                try:
-                    data[user_id][data_key] = json.loads(data_value)
-                except (json.JSONDecodeError, TypeError):
-                    data[user_id][data_key] = data_value
+                data[user_id][data_key] = _decode_value(data_value, legacy_scalars=False)
         
         return data
     
     def get_database_count(self) -> dict:
         """Get the total number of entries in the database"""
         total = 0
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT COUNT(*) FROM server_configs')
             server_config_count = cursor.fetchone()[0]

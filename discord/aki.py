@@ -19,7 +19,13 @@ class Aki(commands.Cog):
         self.bot = bot
 
     async def cog_load(self):
-        self.cleanup_task.start()
+        if self.bot.is_ready():
+            await self.on_ready()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self.cleanup_task.is_running():
+            self.cleanup_task.start()
 
     async def cog_unload(self):
         self.cleanup_task.cancel()

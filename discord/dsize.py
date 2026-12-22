@@ -2159,8 +2159,7 @@ async def use_japanese_cola(interaction: discord.Interaction):
 async def use_random_attack(interaction: discord.Interaction):
     await interaction.response.defer()
     guild_key = interaction.guild_id if interaction.guild else None
-    removed = await ItemSystem.remove_item_from_user(guild_key, interaction.user.id, "random_attack", 1)
-    if not removed:
+    if not await ItemSystem.get_user_items(guild_key, interaction.user.id, "random_attack"):
         await interaction.followup.send(t("dsize.item.err.missing", item=item_name("random_attack")))
         return
     leaderboard = []
@@ -2176,13 +2175,16 @@ async def use_random_attack(interaction: discord.Interaction):
     target = random.choice(leaderboard) if leaderboard else None
     if target is None:
         await interaction.followup.send(t("dsize.attack.err.no_target"))
-        await ItemSystem.give_item_to_user(guild_key, interaction.user.id, "random_attack", 1)  # refund
         return
     # perform the attack on the target
     reduced_size = random.randint(1, target[1] // 2 + 1)
     if reduced_size >= target[1]:
         await interaction.followup.send(t("dsize.attack.err.target_too_short"))
-        await ItemSystem.give_item_to_user(guild_key, interaction.user.id, "random_attack", 1)  # refund
+        return
+    # 找不到可攻擊的目標就不扣庫存，避免退款時把管理員贈品變成可出售的物品。
+    removed = await ItemSystem.remove_item_from_user(guild_key, interaction.user.id, "random_attack", 1)
+    if not removed:
+        await interaction.followup.send(t("dsize.item.err.missing", item=item_name("random_attack")))
         return
     set_user_data(guild_key, target[0], "last_dsize_size", target[1] - reduced_size)
     # update statistics

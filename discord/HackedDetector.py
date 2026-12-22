@@ -1322,9 +1322,14 @@ class HackedDetector(commands.Cog):
     async def cog_load(self):
         # 註冊 persistent view：timeout=None + 穩定 custom_id
         bot.add_view(self.StartUnlockView(self))
+        if bot.is_ready():
+            await self.on_ready()
+        log("HackedDetector cog loaded and persistent view registered.", level=logging.DEBUG, module_name="HackedDetector")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
         if not self.expired_unverified_kick_task.is_running():
             self.expired_unverified_kick_task.start()
-        log("HackedDetector cog loaded and persistent view registered.", level=logging.DEBUG, module_name="HackedDetector")
 
     async def cog_unload(self):
         self.expired_unverified_kick_task.cancel()

@@ -84,11 +84,11 @@ class EconomyIntegrityTests(unittest.TestCase):
             ).fetchone()
         return float(row[0]) if row else 0.0
 
-    def inventory(self, guild_id, user_id):
+    def inventory(self, guild_id, user_id, key="items"):
         with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute(
-                "SELECT data_value FROM user_data WHERE user_id = ? AND guild_id = ? AND data_key = 'items'",
-                (user_id, guild_id),
+                "SELECT data_value FROM user_data WHERE user_id = ? AND guild_id = ? AND data_key = ?",
+                (user_id, guild_id, key),
             ).fetchone()
         return json.loads(row[0]) if row else {}
 
@@ -228,6 +228,55 @@ class EconomyIntegrityTests(unittest.TestCase):
         self.assertEqual((result.sender_after, result.receiver_after), (897.0, 100.0))
         self.assertEqual(float(self.get_config("economy_total_supply")), 997.0)
         self.assertGreater(float(self.get_config("economy_exchange_rate")), 1.0)
+
+    def test_direct_gift_rolls_back_on_either_inventory_or_tag_write_failure(self):
+        guild = self.guild_id
+        economy.grant_item(self.db_path, guild, 1, "apple", 2, admin=True)
+        for user in (1, 2):
+            for key in ("items", "admin_items"):
+                with self.subTest(user=user, key=key):
+                    with closing(sqlite3.connect(self.db_path)) as conn:
+                        conn.executescript(f"""
+                            DROP TRIGGER IF EXISTS fail_write;
+                            CREATE TRIGGER fail_write BEFORE INSERT ON user_data
+                            WHEN NEW.user_id={user} AND NEW.data_key='{key}'
+                            BEGIN SELECT RAISE(ABORT, 'write failed'); END;
+                        """)
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        economy.transfer_item(self.db_path, guild, 1, 2, "apple", 1)
+                    for field in ("items", "admin_items"):
+                        self.assertEqual(self.inventory(guild, 1, field), {"apple": 2})
+                        self.assertEqual(self.inventory(guild, 2, field), {})
+
+    def test_parallel_direct_gifts_move_only_owned_quantity_and_tags(self):
+        guild = self.guild_id
+        economy.grant_item(self.db_path, guild, 1, "apple", 2, admin=True)
+        economy.grant_item(self.db_path, guild, 1, "apple", 1)
+
+        def give(receiver):
+            return economy.transfer_item(self.db_path, guild, 1, receiver, "apple", 10)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(give, (2, 3)))
+        self.assertCountEqual(results, [3, 0])
+        for uid, amount in enumerate([0, *results], 1):
+            self.assertEqual(self.inventory(guild, uid), {"apple": 3} if amount else {})
+            self.assertEqual(self.inventory(guild, uid, "admin_items"), {"apple": 2} if amount else {})
+
+    def test_mixed_inventory_consumes_admin_items_first_and_allows_resale(self):
+        guild = self.guild_id
+        economy.grant_item(self.db_path, guild, 1, "apple", 1)
+        economy.grant_item(self.db_path, guild, 1, "apple", 2, admin=True)
+        self.assertEqual(economy.remove_item(self.db_path, guild, 1, "apple", 1), (1, 1))
+        self.assertEqual(self.inventory(guild, 1, "admin_items"), {"apple": 1})
+        self.assertEqual(economy.remove_item(self.db_path, guild, 1, "apple", 5), (2, 1))
+        self.assertEqual(self.inventory(guild, 1, "admin_items"), {})
+        # Existing databases can already contain more tags than owned units.
+        self.set_inventory(guild, 1, {"apple": 1}, key="admin_items")
+        economy.buy_item(self.db_path, guild, 1, "apple", 1, 10)
+        economy.sell_item(self.db_path, guild, 1, "apple", 1, 5, exclude_admin_items=True)
+        self.assertEqual(self.inventory(guild, 1), {})
+        self.assertEqual(self.inventory(guild, 1, "admin_items"), {})
 
     def test_item_trade_rejects_zero_quantity_and_settles_once(self):
         self.set_inventory(self.guild_id, 1, {"apple": 1})
@@ -632,6 +681,23 @@ class RedPacketTests(unittest.TestCase):
         # 供給不變（錢只是在託管與使用者之間移動）
         self.assertEqual(self.supply(), 1000.0)
 
+    def test_equal_split_distributes_whole_cents_without_shorting_late_claimants(self):
+        for cents, count in ((100, 60), (10, 6), (35, 35), (100, 7)):
+            with self.subTest(cents=cents, count=count):
+                packet = self._create(cents / 100, count).packet
+                now = datetime.now(timezone.utc)
+                amounts = []
+                for i in range(count):
+                    result = economy.claim_redpacket(self.db_path, packet.packet_id, i + 2, now)
+                    amounts.append(round(result.amount * 100))
+                    self.assertEqual(result.packet.shares_left, count - i - 1)
+                    self.assertEqual(round(result.packet.remaining * 100), cents - sum(amounts))
+                    self.assertEqual(result.last_claim, i == count - 1)
+                self.assertGreaterEqual(min(amounts), 1)
+                self.assertLessEqual(max(amounts) - min(amounts), 1)
+                self.assertEqual(sum(amounts), cents)
+                self.assertEqual(result.packet.status, "finished")
+
     def test_lucky_all_claimed_conserves_total(self):
         res = self._create(100, 3, "lucky")
         now = datetime.now(timezone.utc)
@@ -663,7 +729,6 @@ class RedPacketTests(unittest.TestCase):
         res = self._create(60, 6, "equal", minutes=1)
         economy.claim_redpacket(self.db_path, res.packet.packet_id, 2, now)
         # 未過期不可退款（仍為 active，且仍有剩餘份數）
-        from datetime import timedelta
         still_fresh = now + timedelta(seconds=30)
         self.assertIsNone(economy.refund_redpacket(self.db_path, res.packet.packet_id, still_fresh))
         later = now + timedelta(minutes=2)
