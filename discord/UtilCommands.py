@@ -15,7 +15,6 @@ import psutil
 import time
 import aiohttp
 from database import db
-from CustomPrefix import get_prefix
 
 import i18n
 from i18n import t, t_enum
@@ -717,6 +716,7 @@ class ChangeLogView(discord.ui.View):
         self.versions = versions
         self.current_page = current_page
         self.interaction = interaction
+        self._page_lock = asyncio.Lock()
         # 內容讀自發起者語言的檔案，連結也要指向同一份，不隨按按鈕的人改變
         self.changelog_locale = i18n.current_locale()
         self.time = datetime.now(timezone.utc)
@@ -727,10 +727,11 @@ class ChangeLogView(discord.ui.View):
         self.next_button.emoji = await get_ui_button_emoji("nav_right")
 
     async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        # Disable buttons when timeout
-        await self.interaction.edit_original_response(view=self)
+        async with self._page_lock:
+            for item in self.children:
+                item.disabled = True
+            if self.interaction:
+                await self.interaction.edit_original_response(view=self)
 
     def update_buttons(self):
         self.prev_button.disabled = self.current_page <= 0
@@ -756,17 +757,29 @@ class ChangeLogView(discord.ui.View):
         embed.timestamp = self.time
         return embed
 
+    async def _turn_page(self, interaction: discord.Interaction, step: int):
+        await interaction.response.defer()
+        async with self._page_lock:
+            target = self.current_page + step
+            if self.is_finished() or not 0 <= target < len(self.versions):
+                return
+            previous = self.current_page
+            self.current_page = target
+            self.update_buttons()
+            try:
+                await interaction.edit_original_response(embed=self.get_embed(), view=self)
+            except (Exception, asyncio.CancelledError):
+                self.current_page = previous
+                self.update_buttons()
+                raise
+
     @discord.ui.button(style=discord.ButtonStyle.primary, custom_id="changelog_prev")
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.current_page -= 1
-        self.update_buttons()
-        await interaction.response.edit_message(embed=self.get_embed(), view=self)
+        await self._turn_page(interaction, -1)
 
     @discord.ui.button(style=discord.ButtonStyle.primary, custom_id="changelog_next")
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.current_page += 1
-        self.update_buttons()
-        await interaction.response.edit_message(embed=self.get_embed(), view=self)
+        await self._turn_page(interaction, 1)
 
 
 async def changelog_command(interaction: discord.Interaction):

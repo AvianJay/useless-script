@@ -438,6 +438,7 @@ class BusStopView(BaseBusView):
         self.ctx: Optional[dict] = None
         self.embed: Optional[discord.Embed] = None
         self.map_url: Optional[str] = None
+        self._navigating = False
 
     async def fetch(self) -> bool:
         ctx = await asyncio.to_thread(fetch_stop_context, self.route_key, self.stop_id)
@@ -484,23 +485,29 @@ class BusStopView(BaseBusView):
 
     async def _goto(self, interaction: discord.Interaction, stop_id: int):
         await interaction.response.defer()
-        old_stop_id = self.stop_id
-        self.stop_id = stop_id
+        if self._navigating or self.is_finished():
+            return
+        self._navigating = True
         try:
-            if not await self.fetch():
-                self.stop_id = old_stop_id
+            # Keep the visible station, favorite target and callbacks together
+            # until Discord accepts the entire replacement view.
+            view = BusStopView(self.owner_id, self.route_key, stop_id)
+            if not await view.fetch():
                 await interaction.followup.send(t("twbus.err.stop_info_not_found"), ephemeral=True)
                 return
-            self.rebuild_items()
-            await interaction.edit_original_response(embed=self.build_embed(), view=self)
+            if self.is_finished():
+                return
+            view.rebuild_items()
+            view.message = await interaction.edit_original_response(embed=view.build_embed(), view=view)
+            self.stop()
         except Exception as e:
-            self.stop_id = old_stop_id
             log(f"Error updating stop info: {e}", level=logging.ERROR, module_name="TWBus", user=interaction.user, guild=interaction.guild)
-            traceback.print_exc()
             try:
                 await interaction.followup.send(t("twbus.err.stop_update_failed", error=str(e)), ephemeral=True)
             except Exception:
                 pass
+        finally:
+            self._navigating = False
 
     async def on_refresh(self, interaction: discord.Interaction):
         await self._goto(interaction, self.stop_id)
@@ -519,6 +526,9 @@ class BusStopView(BaseBusView):
 
     async def on_route_overview(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        if self._navigating or self.is_finished():
+            return
+        self._navigating = True
         try:
             view = BusRouteView(
                 self.owner_id,
@@ -530,9 +540,10 @@ class BusStopView(BaseBusView):
             if not await view.fetch():
                 await interaction.followup.send(t("twbus.err.route_bus_info_not_found"), ephemeral=True)
                 return
+            if self.is_finished():
+                return
             view.rebuild_items()
-            await interaction.edit_original_response(embed=view.build_embed(), view=view)
-            view.message = interaction.message
+            view.message = await interaction.edit_original_response(embed=view.build_embed(), view=view)
             self.stop()
         except Exception as e:
             log(f"Error switching to route overview: {e}", level=logging.ERROR, module_name="TWBus", user=interaction.user, guild=interaction.guild)
@@ -541,6 +552,8 @@ class BusStopView(BaseBusView):
                 await interaction.followup.send(t("twbus.err.generic", error=str(e)), ephemeral=True)
             except Exception:
                 pass
+        finally:
+            self._navigating = False
 
     async def on_favorite(self, interaction: discord.Interaction):
         user_id = str(interaction.user.id)

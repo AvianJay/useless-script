@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +29,46 @@ class {name}(commands.Cog):
 async def setup(bot):
     await bot.add_cog({name}())
 '''
+
+
+class CriticalUpdateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_during_advance_waits_then_recovers_before_propagating(self):
+        started, release = threading.Event(), threading.Event()
+        steps = []
+
+        def advance(plan):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            steps.append("advance")
+
+        checkout = SimpleNamespace(advance=advance, rollback=lambda plan: steps.append("rollback"))
+        bot = MagicMock()
+        bot.is_closed.return_value = False
+        bot.extensions = {}
+        plan = SimpleNamespace(extensions=(), cold_reason="", base="fixture")
+        task = asyncio.create_task(updates.apply_hot(bot, checkout, plan))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(steps, ["advance", "rollback"])
+
+    async def test_precondition_failure_does_not_undo_external_change(self):
+        checkout = MagicMock()
+        checkout.advance.side_effect = updates.UpdateError("checkout changed")
+        bot = MagicMock()
+        bot.is_closed.return_value = False
+        plan = SimpleNamespace(extensions=(), cold_reason="")
+        with self.assertRaisesRegex(updates.UpdateError, "checkout changed"):
+            await updates.apply_hot(bot, checkout, plan)
+        checkout.rollback.assert_not_called()
 
 
 class CheckoutTests(unittest.IsolatedAsyncioTestCase):

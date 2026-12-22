@@ -5,6 +5,7 @@ from discord import app_commands
 import asyncio
 import ast
 import copy
+import hashlib
 import math
 import random
 import json
@@ -342,16 +343,36 @@ def percent_random(percent: int) -> bool:
         return False
 
 
+def _rule_selector(rule: dict) -> str:
+    # Derive the ID from the complete snapshot, not the truncated label or list
+    # position. Reordering is safe; a stale selection cannot overwrite an edit.
+    data = json.dumps(rule, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "ar:" + hashlib.sha256(data).hexdigest()[:32]
+
+
+def _rule_text(rule) -> str:
+    triggers = rule.get("trigger") if isinstance(rule, dict) else None
+    if not isinstance(triggers, list) or not all(isinstance(item, str) for item in triggers):
+        return ""
+    return ", ".join(triggers)
+
+
 async def list_autoreply_autocomplete(interaction: discord.Interaction, current: str):
     guild_id = interaction.guild.id
     autoreplies = get_server_config(guild_id, "autoreplies", [])
     choices = []
-    for ar in autoreplies:
-        text = ", ".join(ar["trigger"])
-        text = text if len(text) <= 100 else text[:97] + "..."
-        if current.lower() in text.lower():
-            choices.append(app_commands.Choice(name=text, value=text))
-    return choices[:25]  # Discord 限制最多 25 個選項
+    if not isinstance(autoreplies, list):
+        return choices
+    for number, rule in enumerate(autoreplies, 1):
+        text = _rule_text(rule)
+        if text and current.casefold() in text.casefold():
+            label = f"#{number} {text}"
+            if len(label) > 100:
+                label = label[:77] + "..." + text[-20:]
+            choices.append(app_commands.Choice(name=label, value=_rule_selector(rule)))
+            if len(choices) == 25:
+                break
+    return choices
 
 
 async def list_template_pack_autocomplete(interaction: discord.Interaction, current: str):
@@ -789,6 +810,60 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         except (TypeError, ValueError):
             return DEFAULT_AUTOREPLY_CONFIG_LIMIT
 
+    async def _select_rule(self, interaction, rules, selector: str) -> dict | None:
+        """Support old typed trigger strings only when exactly one rule matches."""
+        matches = []
+        if isinstance(rules, list):
+            for rule in rules:
+                text = _rule_text(rule)
+                if not text:
+                    continue
+                legacy = text if len(text) <= 100 else text[:97] + "..."
+                if selector in (text, legacy) or (selector.startswith("ar:") and selector == _rule_selector(rule)):
+                    matches.append(rule)
+        if len(matches) == 1:
+            return matches[0]
+        error = (t("autoreply.err.ambiguous_trigger") if matches
+                 else t("autoreply.err.trigger_not_found", trigger=selector[:100]))
+        await interaction.response.send_message(error, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        return None
+
+    def _validate_import_rule(self, entry) -> dict:
+        if not isinstance(entry, dict):
+            raise ValueError("rule")
+        for key in ("trigger", "response"):
+            items = entry.get(key)
+            if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
+                raise ValueError(key)
+        if entry.get("mode") not in AUTOREPLY_MODES:
+            raise ValueError("mode")
+        if entry.get("channel_mode", "all") not in AUTOREPLY_CHANNEL_MODES:
+            raise ValueError("channel_mode")
+        if not isinstance(entry.get("reply", False), bool):
+            raise ValueError("reply")
+        chance = entry.get("random_chance", 100)
+        if type(chance) is not int or not 1 <= chance <= 100:
+            raise ValueError("random_chance")
+        channels = entry.get("channels", [])
+        if not isinstance(channels, list) or not all(
+            isinstance(c, (int, str)) and str(c).isdecimal() and 0 < int(c) < 2**64
+            for c in channels
+        ):
+            raise ValueError("channels")
+        self._validate_message_type_triggers(entry["trigger"])
+        if entry["mode"] == "regex":
+            for pattern in entry["trigger"]:
+                if not self._parse_message_type_trigger(pattern)[0]:
+                    re.compile(pattern)
+        for template in entry["response"]:
+            self._validate_template_syntax(template)
+        # Preserve literal commas in exported templates and support older exports.
+        return {
+            "trigger": entry["trigger"], "response": entry["response"], "mode": entry["mode"],
+            "reply": entry.get("reply", False), "channel_mode": entry.get("channel_mode", "all"),
+            "channels": [int(c) for c in channels], "random_chance": chance,
+        }
+
     def _split_autoreply_items(self, raw_value: str) -> list[str]:
         if raw_value is None:
             return []
@@ -1051,6 +1126,24 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         set_server_config(guild_id, "autoreplies", autoreplies)
         return len(autoreplies), autoreply_limit
 
+    async def _save_rule_edit(self, interaction, rules: list, original: dict, edited: dict, title: str):
+        if not edited.get("trigger") or not edited.get("response"):
+            error = t("autoreply.err.need_trigger") if not edited.get("trigger") else t("autoreply.err.need_response")
+            await interaction.response.send_message(error, ephemeral=True)
+            return
+        edited.setdefault("reply", False)
+        edited.setdefault("channel_mode", "all")
+        edited.setdefault("channels", [])
+        edited.setdefault("random_chance", 100)
+        updated = [edited if rule is original else rule for rule in rules]
+        if not set_server_config(interaction.guild.id, "autoreplies", updated):
+            await interaction.response.send_message(t("autoreply.err.save_failed"), ephemeral=True)
+            return
+        embed = self._build_autoreply_rule_embed(title, edited, interaction.guild)
+        await interaction.response.send_message(embed=embed)
+        log(f"AutoReply edited: `{_rule_text(original)[:10]}`.", module_name="AutoReply", level=logging.INFO,
+            user=interaction.user, guild=interaction.guild)
+
     def _build_autoreply_rule_embed(
         self,
         title: str,
@@ -1061,8 +1154,8 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
     ) -> discord.Embed:
         trigger_text = ", ".join(rule["trigger"])
         response_text = ", ".join(rule["response"])
-        trigger_preview = trigger_text if len(trigger_text) <= 1024 else trigger_text[:1021] + "..."
-        response_preview = response_text if len(response_text) <= 1024 else response_text[:1021] + "..."
+        trigger_preview = trigger_text if len(trigger_text) <= 1022 else trigger_text[:1019] + "..."
+        response_preview = response_text if len(response_text) <= 1022 else response_text[:1019] + "..."
 
         if rule["channels"]:
             channel_mentions = []
@@ -1072,6 +1165,8 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
                 else:
                     channel_mentions.append(str(channel_id))
             channel_text = ", ".join(channel_mentions)
+            if len(channel_text) > 1024:
+                channel_text = channel_text[:1021] + "..."
         else:
             channel_text = t("common.state.none")
 
@@ -1641,6 +1736,8 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         if lowered == "false":
             return False
         try:
+            if re.fullmatch(r"[+-]?\d+", raw_value):
+                return int(raw_value)
             return float(raw_value)
         except ValueError:
             return raw_value
@@ -1654,7 +1751,9 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         if operator == "!=":
             return left_value != right_value
 
-        if type(left_value) is not type(right_value):
+        if type(left_value) is not type(right_value) and not (
+            type(left_value) in (int, float) and type(right_value) in (int, float)
+        ):
             left_value = str(left).strip()
             right_value = str(right).strip()
 
@@ -2100,7 +2199,14 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
             return "", None, None, self._build_allowed_mentions(), {"initial_edits": [], "followups": []}
 
         initial_stage = response_stages[0] if response_stages else {"template": "", "edits": []}
-        final_response, sticker, embed, allowed_mentions = await self._render_response_segment(initial_stage["template"], message)
+        final_response, sticker, embed, allowed_mentions = await self._render_response_segment(
+            initial_stage["template"], message, planning_context,
+        )
+        # Delayed actions (including the ItemSystem consumer) render at send time.
+        # Freeze this reply's roll, leaving delayed timestamps and state variables live.
+        for stage in response_stages:
+            for action in [stage, *stage["edits"]]:
+                action["template"] = action["template"].replace("{random}", planning_context["random"])
         delayed_actions = {
             "initial_edits": initial_stage["edits"],
             "followups": response_stages[1:],
@@ -2207,16 +2313,19 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
     async def remove_autoreply(self, interaction: discord.Interaction, trigger: str):
         guild_id = interaction.guild.id
         autoreplies = get_server_config(guild_id, "autoreplies", [])
-        for ar in autoreplies:
-            det = ", ".join(ar["trigger"])
-            if det == trigger:
-                autoreplies.remove(ar)
-                set_server_config(guild_id, "autoreplies", autoreplies)
-                await interaction.response.send_message(t("autoreply.msg.removed", trigger=trigger))
-                log(f"AutoReply removed: `{trigger[:10]}{'...' if len(trigger) > 10 else ''}`.", module_name="AutoReply", level=logging.INFO, user=interaction.user, guild=interaction.guild)
-                return
-        await interaction.response.send_message(t("autoreply.err.trigger_not_found", trigger=trigger))
-    
+        selected = await self._select_rule(interaction, autoreplies, trigger)
+        if selected is None:
+            return
+        remaining = [rule for rule in autoreplies if rule is not selected]
+        if not set_server_config(guild_id, "autoreplies", remaining):
+            await interaction.response.send_message(t("autoreply.err.save_failed"), ephemeral=True)
+            return
+        text = _rule_text(selected)
+        preview = text if len(text) <= 100 else text[:97] + "..."
+        await interaction.response.send_message(t("autoreply.msg.removed", trigger=preview),
+                                                allowed_mentions=discord.AllowedMentions.none())
+        log(f"AutoReply removed: `{preview[:10]}`.", module_name="AutoReply", level=logging.INFO, user=interaction.user, guild=interaction.guild)
+
     @app_commands.command(name=app_commands.locale_str("list", i18n_key="cmd.autoreply.autoreply.list.name"), description=app_commands.locale_str("List all auto-replies", i18n_key="cmd.autoreply.autoreply.list.desc"))
     @app_commands.default_permissions(manage_guild=True)
     async def list_autoreplies(self, interaction: discord.Interaction):
@@ -2323,48 +2432,33 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
             if random_chance < 1 or random_chance > 100:
                 await interaction.response.send_message(t("autoreply.err.random_chance_between"), ephemeral=True)
                 return
-        for ar in autoreplies:
-            det = ", ".join(ar["trigger"])
-            det = det if len(det) <= 100 else det[:97] + "..."
-            if det == trigger:
-                if new_mode:
-                    ar["mode"] = new_mode
-                if new_trigger:
-                    parsed_triggers = [t.strip() for t in new_trigger.split(",") if t.strip()]
-                    try:
-                        self._validate_message_type_triggers(parsed_triggers)
-                    except ValueError as e:
-                        await interaction.response.send_message(str(e), ephemeral=True)
-                        return
-                    ar["trigger"] = parsed_triggers
-                if new_response:
-                    ar["response"] = [r.strip() for r in new_response.split(",") if r.strip()]
-                if reply is not None:
-                    ar["reply"] = reply
-                if channel_mode:
-                    ar["channel_mode"] = channel_mode
-                if channels:
-                    ar["channels"] = [int(c.strip()) for c in channels.split(",") if c.strip().isdigit()]
-                if random_chance is not None:
-                    ar["random_chance"] = random_chance
-                set_server_config(guild_id, "autoreplies", autoreplies)
-                trigger_str = ", ".join(ar["trigger"])
-                trigger_str = trigger_str if len(trigger_str) <= 100 else trigger_str[:97] + "..."
-                response_str = ", ".join(ar["response"])
-                response_str = response_str if len(response_str) <= 100 else response_str[:97] + "..."
-                embed = discord.Embed(title=t("autoreply.msg.edit_success"), color=0x00ff00)
-                embed.add_field(name=t("autoreply.field.mode"), value=ar["mode"])
-                embed.add_field(name=t("autoreply.field.trigger_string"), value=f"`{trigger_str}`")
-                embed.add_field(name=t("autoreply.field.response"), value=f"`{response_str}`")
-                embed.add_field(name=t("autoreply.field.reply_original"), value=t("common.state.yes") if ar["reply"] else t("common.state.no"))
-                embed.add_field(name=t("autoreply.field.channel_mode"), value=ar["channel_mode"])
-                embed.add_field(name=t("autoreply.field.specified_channels"), value=f"`{', '.join(map(str, ar['channels'])) if ar['channels'] else t('common.state.none')}`")
-                embed.add_field(name=t("autoreply.field.random_chance"), value=f"{ar['random_chance']}%")
-                await interaction.response.send_message(embed=embed)
-                log(f"AutoReply edited: `{det[:10]}{'...' if len(det) > 10 else ''}`.", module_name="AutoReply", level=logging.INFO, user=interaction.user, guild=interaction.guild)
+        ar = await self._select_rule(interaction, autoreplies, trigger)
+        if ar is None:
+            return
+        # Work on a copy so a rejected edit cannot mutate the caller's snapshot.
+        edited = copy.deepcopy(ar)
+        if new_mode:
+            edited["mode"] = new_mode
+        if new_trigger:
+            parsed_triggers = [t.strip() for t in new_trigger.split(",") if t.strip()]
+            try:
+                self._validate_message_type_triggers(parsed_triggers)
+            except ValueError as e:
+                await interaction.response.send_message(str(e), ephemeral=True)
                 return
-        await interaction.response.send_message(t("autoreply.err.trigger_not_found", trigger=trigger))
-    
+            edited["trigger"] = parsed_triggers
+        if new_response:
+            edited["response"] = [r.strip() for r in new_response.split(",") if r.strip()]
+        if reply is not None:
+            edited["reply"] = reply
+        if channel_mode:
+            edited["channel_mode"] = channel_mode
+        if channels:
+            edited["channels"] = [int(c.strip()) for c in channels.split(",") if c.strip().isdigit()]
+        if random_chance is not None:
+            edited["random_chance"] = random_chance
+        await self._save_rule_edit(interaction, autoreplies, ar, edited, t("autoreply.msg.edit_success"))
+
     @app_commands.command(name=app_commands.locale_str("quickadd", i18n_key="cmd.autoreply.autoreply.quickadd.name"), description=app_commands.locale_str("Quickly add an auto-reply, merging with existing ones", i18n_key="cmd.autoreply.autoreply.quickadd.desc"))
     @app_commands.describe(
         trigger=app_commands.locale_str("Trigger string", i18n_key="cmd.autoreply.autoreply.quickadd.param.trigger"),
@@ -2376,54 +2470,39 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
     async def quick_add_autoreply(self, interaction: discord.Interaction, trigger: str, new_trigger: str = "", new_response: str = ""):
         guild_id = interaction.guild.id
         autoreplies = get_server_config(guild_id, "autoreplies", [])
-        for ar in autoreplies:
-            det = ", ".join(ar["trigger"])
-            det = det if len(det) <= 100 else det[:97] + "..."
-            if det == trigger:
-                if new_trigger:
-                    new_triggers = [t.strip() for t in new_trigger.split(",") if t.strip()]
-                    try:
-                        self._validate_message_type_triggers(new_triggers)
-                    except ValueError as e:
-                        await interaction.response.send_message(str(e), ephemeral=True)
-                        return
-                    duplicate_triggers = self._find_duplicate_triggers_in_list(new_triggers)
-                    if duplicate_triggers:
-                        await interaction.response.send_message(
-                            self._format_autoreply_trigger_conflict_message(duplicate_triggers, existing=False),
-                            ephemeral=True
-                        )
-                        return
-                    conflicting_triggers = self._find_conflicting_autoreply_triggers(autoreplies, new_triggers, skip_rule=ar)
-                    if conflicting_triggers:
-                        await interaction.response.send_message(
-                            self._format_autoreply_trigger_conflict_message(conflicting_triggers, existing=True),
-                            ephemeral=True
-                        )
-                        return
-                    ar["trigger"].extend(new_triggers)
-                    ar["trigger"] = list(set(ar["trigger"]))  # remove duplicates
-                if new_response:
-                    new_responses = [r.strip() for r in new_response.split(",") if r.strip()]
-                    ar["response"].extend(new_responses)
-                    ar["response"] = list(set(ar["response"]))  # remove duplicates
-                set_server_config(guild_id, "autoreplies", autoreplies)
-                trigger_str = ", ".join(ar["trigger"])
-                trigger_str = trigger_str if len(trigger_str) <= 100 else trigger_str[:97] + "..."
-                response_str = ", ".join(ar["response"])
-                response_str = response_str if len(response_str) <= 100 else response_str[:97] + "..."
-                embed = discord.Embed(title=t("autoreply.msg.quickadd_success"), color=0x00ff00)
-                embed.add_field(name=t("autoreply.field.mode"), value=ar["mode"])
-                embed.add_field(name=t("autoreply.field.trigger_string"), value=f"`{trigger_str}`")
-                embed.add_field(name=t("autoreply.field.response"), value=f"`{response_str}`")
-                embed.add_field(name=t("autoreply.field.reply_original"), value=t("common.state.yes") if ar["reply"] else t("common.state.no"))
-                embed.add_field(name=t("autoreply.field.channel_mode"), value=ar["channel_mode"])
-                embed.add_field(name=t("autoreply.field.specified_channels"), value=f"`{', '.join(map(str, ar['channels'])) if ar['channels'] else t('common.state.none')}`")
-                embed.add_field(name=t("autoreply.field.random_chance"), value=f"{ar['random_chance']}%")
-                await interaction.response.send_message(embed=embed)
-                log(f"AutoReply quick-added: `{det}`.", module_name="AutoReply", level=logging.INFO, user=interaction.user, guild=interaction.guild)
+        ar = await self._select_rule(interaction, autoreplies, trigger)
+        if ar is None:
+            return
+        # Work on a copy so a rejected edit cannot mutate the caller's snapshot.
+        edited = copy.deepcopy(ar)
+        if new_trigger:
+            new_triggers = [t.strip() for t in new_trigger.split(",") if t.strip()]
+            try:
+                self._validate_message_type_triggers(new_triggers)
+            except ValueError as e:
+                await interaction.response.send_message(str(e), ephemeral=True)
                 return
-        await interaction.response.send_message(t("autoreply.err.trigger_not_found", trigger=trigger))
+            duplicate_triggers = self._find_duplicate_triggers_in_list(new_triggers)
+            if duplicate_triggers:
+                await interaction.response.send_message(
+                    self._format_autoreply_trigger_conflict_message(duplicate_triggers, existing=False),
+                    ephemeral=True
+                )
+                return
+            conflicting_triggers = self._find_conflicting_autoreply_triggers(autoreplies, new_triggers, skip_rule=ar)
+            if conflicting_triggers:
+                await interaction.response.send_message(
+                    self._format_autoreply_trigger_conflict_message(conflicting_triggers, existing=True),
+                    ephemeral=True
+                )
+                return
+            edited["trigger"].extend(new_triggers)
+            edited["trigger"] = list(dict.fromkeys(edited["trigger"]))  # remove duplicates
+        if new_response:
+            new_responses = [r.strip() for r in new_response.split(",") if r.strip()]
+            edited["response"].extend(new_responses)
+            edited["response"] = list(dict.fromkeys(edited["response"]))  # remove duplicates
+        await self._save_rule_edit(interaction, autoreplies, ar, edited, t("autoreply.msg.quickadd_success"))
 
     @app_commands.command(name=app_commands.locale_str("template", i18n_key="cmd.autoreply.autoreply.template.name"), description=app_commands.locale_str("Apply a built-in auto-reply template pack", i18n_key="cmd.autoreply.autoreply.template.desc"))
     @app_commands.describe(pack=app_commands.locale_str("The template pack to apply", i18n_key="cmd.autoreply.autoreply.template.param.pack"), merge=app_commands.locale_str("Whether to merge with existing rules", i18n_key="cmd.autoreply.autoreply.template.param.merge"))
@@ -2529,33 +2608,40 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
     async def import_autoreplies(self, interaction: discord.Interaction, file: discord.Attachment, merge: str = "False"):
         merge = (merge == "True")
         guild_id = interaction.guild.id
-        autoreplies = get_server_config(guild_id, "autoreplies", [])
-        # if not autoreplies:
-        #     await interaction.response.send_message("此伺服器尚未設定自動回覆。")
-        #     return
         await interaction.response.defer()
-        # download file content
-        async with aiohttp.ClientSession() as session:
-            async with session.get(file.url) as resp:
-                if resp.status != 200:
-                    await interaction.followup.send(t("autoreply.import.download_failed"))
-                    return
-                json_data = await resp.text()
         try:
-            new_autoreplies = json.loads(json_data)
-        except json.JSONDecodeError:
+            content = await file.read()
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError):
+            await interaction.followup.send(t("autoreply.import.download_failed"))
+            return
+        try:
+            imported = json.loads(content)
+        except (ValueError, RecursionError):
             await interaction.followup.send(t("autoreply.import.parse_failed"))
             return
-        if merge:
-            autoreplies.extend(new_autoreplies)
-        else:
-            autoreplies = new_autoreplies
+        if not isinstance(imported, list) or not imported:
+            await interaction.followup.send(t("autoreply.import.invalid_structure"))
+            return
+        # Read after downloading to include changes made while the file was in flight.
+        current = get_server_config(guild_id, "autoreplies", []) if merge else []
+        if not isinstance(current, list):
+            await interaction.followup.send(t("autoreply.import.invalid_structure"))
+            return
         autoreply_limit = self._get_autoreply_limit(guild_id)
-        if len(autoreplies) > autoreply_limit:
+        if len(current) + len(imported) > autoreply_limit:
             await interaction.followup.send(
                 t("autoreply.import.would_exceed_limit", count=autoreply_limit, support_url=config("support_server_invite")))
             return
-        set_server_config(guild_id, "autoreplies", autoreplies)
+        updated = list(current)
+        for index, entry in enumerate(imported, 1):
+            try:
+                updated.append(self._validate_import_rule(entry))
+            except (ValueError, re.error, OverflowError, RecursionError):
+                await interaction.followup.send(t("autoreply.import.invalid_rule", index=index))
+                return
+        if not set_server_config(guild_id, "autoreplies", updated):
+            await interaction.followup.send(t("autoreply.err.save_failed"))
+            return
         await interaction.followup.send(t("autoreply.import.done"))
         log("AutoReply config imported.", module_name="AutoReply", level=logging.INFO, user=interaction.user, guild=interaction.guild)
     
@@ -2761,6 +2847,8 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         content = message.content
 
         for ar in autoreplies:
+            if not isinstance(ar, dict):
+                continue  # Ignore malformed entries from older imports.
             # check channel mode
             channel_mode = ar.get("channel_mode", "all")
             # 確保 ar['channels'] 存在，避免 KeyError

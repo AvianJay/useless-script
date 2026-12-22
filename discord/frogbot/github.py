@@ -91,10 +91,11 @@ class GitHub(commands.Cog):
         )
 
         author = data.get('author') or {}
-        release_embed.set_author(
-            name=author.get('login') or 'GitHub',
-            url=author.get('html_url') or discord.Embed.Empty,
-            icon_url=author.get('avatar_url') or discord.Embed.Empty,
-        )
+        author_info = {'name': author.get('login') or 'GitHub'}
+        if author.get('html_url'):
+            author_info['url'] = author['html_url']
+        if author.get('avatar_url'):
+            author_info['icon_url'] = author['avatar_url']
+        release_embed.set_author(**author_info)
 
         await message.channel.send(embed=release_embed)

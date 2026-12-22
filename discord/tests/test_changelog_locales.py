@@ -1,6 +1,9 @@
+import asyncio
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 
 DISCORD_DIR = Path(__file__).resolve().parents[1]
@@ -9,6 +12,7 @@ if str(DISCORD_DIR) not in sys.path:
 
 from UtilCommands import (
     CHANGELOG_EMBED_CHARS,
+    ChangeLogView,
     changelog_github_url,
     parse_changelog,
     truncate_changelog_content,
@@ -26,6 +30,24 @@ def _version_key(value: str) -> tuple[int, ...]:
 
 def _versions(locale: str) -> list[str]:
     return [entry["version"] for entry in parse_changelog(locale=locale)]
+
+
+class ChangelogPaginationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_clicks_and_failed_edits_do_not_break_navigation(self):
+        view = ChangeLogView([{"version": v, "content": "test"} for v in ("2", "1")])
+        action = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock())
+        await asyncio.gather(view.next_button.callback(action), view.next_button.callback(action))
+        self.assertEqual(view.current_page, 1)
+        action.edit_original_response.assert_awaited_once()
+        action.edit_original_response.side_effect = RuntimeError("failed")
+        with self.assertRaises(RuntimeError):
+            await view.prev_button.callback(action)
+        self.assertEqual(view.current_page, 1)
+        self.assertTrue(view.next_button.disabled)
+        action.edit_original_response.side_effect = None
+        await asyncio.gather(view.prev_button.callback(action), view.prev_button.callback(action))
+        self.assertEqual(view.current_page, 0)
+        self.assertTrue(view.prev_button.disabled)
 
 
 class ChangelogLocaleSyncTests(unittest.TestCase):

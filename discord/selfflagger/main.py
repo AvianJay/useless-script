@@ -1,7 +1,7 @@
 import selfcord
 from selfcord.ext import commands
 import database
-from channel_selection import member_is_admin, select_most_visible_channel
+from channel_selection import configured_members, member_is_admin, select_most_visible_channel
 from config_manager import (
     CONFIG_VERSION,
     ConfigError,
@@ -285,6 +285,10 @@ def clean_up_last_update_users():
 async def on_presence_update(before: selfcord.Relationship, after: selfcord.Member):
     # get same guilds
     user = after if isinstance(after, selfcord.Member) else after.user
+    if user.id == bot.user.id or user.id in config("ignored_users", []):
+        return
+    if user.bot and user.public_flags.verified_bot:
+        return
     clean_up_last_update_users()
     if user.id in last_update_users:
         if (datetime.now(timezone.utc) - last_update_users[user.id]).total_seconds() < 60:
@@ -295,33 +299,17 @@ async def on_presence_update(before: selfcord.Relationship, after: selfcord.Memb
     if not mutual_guilds:
         return
     scan_guilds = config("scan_guilds", [])
-    for mutual_guild in mutual_guilds:
-        guild_info = next((g for g in scan_guilds if g.get("id") == mutual_guild.id), None)
-        if guild_info is None:
-            return
-        if user.id == bot.user.id:
-            return
-        if user.id in config("ignored_users", []):
-            return
-        if user.bot:
-            # check bot verified
-            if user.public_flags.verified_bot:
-                return
-        # if database.get_flagged_user(conn, after.id, after.guild.id):
-        #     return
+    for guild, member, guild_info in configured_members(mutual_guilds, scan_guilds, user.id):
         flagged_roles = guild_info.get("flagged_roles", [])
-        member = mutual_guild.guild.get_member(user.id)
-        if member is None:
-            return
         flagged = any(role.id in flagged_roles for role in member.roles)
         database.add_flagged_user(
             conn,
             member.id,
-            mutual_guild.id,
+            guild.id,
             flagged,
             member_is_admin(member),
         )
-        print(f"[+] Updated flagged status for user {member} (ID: {member.id}) in guild {mutual_guild.guild.name} (ID: {mutual_guild.id}): {'Flagged' if flagged else 'Not Flagged'}")
+        print(f"[+] Updated flagged status for user {member} (ID: {member.id}) in guild {guild.name} (ID: {guild.id}): {'Flagged' if flagged else 'Not Flagged'}")
 
 def command_access():
     async def predicate(ctx):

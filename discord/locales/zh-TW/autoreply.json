@@ -38,6 +38,8 @@
         "timed_out": "操作逾時，已取消清除自動回覆。"
     },
     "err": {
+        "ambiguous_trigger": "有多條規則符合這段觸發字，請從自動完成選單選擇要操作的規則。",
+        "save_failed": "自動回覆設定儲存失敗，請稍後再試。",
         "config_limit": "自動回覆設定最多只能有 {count} 筆。\n> 想要增加限制？\n> 前往支援伺服器開啟客服單取得支援！\n> {support_url}",
         "limit_reached": "自動回覆上限為 {count} 條。",
         "need_response": "至少要設定一個回覆內容。",
@@ -114,6 +116,8 @@
         "updated": "已設定忽略頻道模式為 `{mode}`，頻道列表：`{channels}`。"
     },
     "import": {
+        "invalid_structure": "無法匯入：請提供非空白的自動回覆規則陣列。原有設定未變更。",
+        "invalid_rule": "第 {index} 條規則的欄位或樣板格式不正確，未匯入任何規則。",
         "done": "已匯入自動回覆設定。",
         "download_failed": "無法下載檔案。",
         "parse_failed": "無法解析 JSON 檔案。",

@@ -1,11 +1,10 @@
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import discord
 from discord import app_commands
 from discord.ext import commands
 import aiohttp
-from database import db
 from globalenv import bot, start_bot, db, get_server_config, set_server_config, get_server_config_i18n, modules, get_command_mention, config
 from logger import log
 from mute_tracking import tracked_timeout
@@ -16,8 +15,10 @@ from ai_provider import create_ai_chat_completion, get_ai_report_model
 import i18n
 from i18n import t
 
-last_report_times = {}  # 用戶 ID -> 上次檢舉時間
-reported_messages = []
+last_report_times: dict[tuple[int, int], datetime] = {}
+reported_messages: list[int] = []
+_pending_reports: set[int] = set()
+_pending_reporters: set[tuple[int, int]] = set()
 
 if not "Moderate" in modules:
     raise ImportError("Moderate module is required for ReportToBan module")
@@ -476,135 +477,147 @@ class doModerationActions(i18n.I18nView):
         await interaction.response.send_modal(ReasonModal())
 
 
+def _report_blocker(interaction, message_id: int) -> str | None:
+    guild_id, user = interaction.guild.id, interaction.user
+    key = (guild_id, user.id)
+    denied = get_server_config(guild_id, "REPORT_BLACKLIST", [])
+    if any(role.id in denied for role in user.roles):
+        return t("reportsystem.msg.cannot_report")
+    if message_id in reported_messages:
+        return t("reportsystem.msg.already_reported")
+    if message_id in _pending_reports or key in _pending_reporters:
+        return t("reportsystem.msg.in_progress")
+    if not user.guild_permissions.administrator:
+        last = last_report_times.get(key)
+        if last is not None:
+            limit = get_server_config(guild_id, "REPORT_RATE_LIMIT", 300)
+            until = last + timedelta(seconds=limit)
+            if datetime.now(timezone.utc) < until:
+                return t("reportsystem.msg.rate_limited", time=f"<t:{int(until.timestamp())}:F>")
+    return None
+
+
+async def _send_report(channel, interaction, message, reason):
+    guild_id = interaction.guild.id
+    report_message_mention = get_server_config(guild_id, "REPORT_MESSAGE", "@Admin")
+    guild_loc = i18n.resolve_locale(guild_id=guild_id)
+    embed = discord.Embed(
+        title=t("reportsystem.embed.new_report_title", locale=guild_loc),
+        color=discord.Color.red()
+    )
+    # embed 欄位上限 1024 字元，被檢舉訊息與檢舉理由都由使用者自由輸入；
+    # 超長時整個 embed 會被 Discord 退回 HTTP 400，等於該則訊息永遠無法被檢舉。
+    reported_content = message.content or t("reportsystem.msg.no_content", locale=guild_loc)
+    embed.add_field(name=t("reportsystem.field.reported_message", locale=guild_loc), value=_truncate_field(reported_content), inline=False)
+    embed.add_field(name=t("reportsystem.field.reporter", locale=guild_loc), value=interaction.user.mention, inline=False)
+    embed.add_field(name=t("reportsystem.field.author", locale=guild_loc), value=message.author.mention, inline=False)
+    embed.add_field(name=t("reportsystem.field.reason", locale=guild_loc), value=_truncate_field(reason), inline=False)
+    embed.add_field(name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=t("reportsystem.msg.ai_loading", locale=guild_loc), inline=False)
+    embed.add_field(name=t("reportsystem.field.message_link", locale=guild_loc), value=t("reportsystem.msg.jump_link", locale=guild_loc, url=message.jump_url), inline=False)
+    if message.attachments:
+        attachment_urls = "\n".join([att.url for att in message.attachments])
+        embed.add_field(name=t("reportsystem.field.attachments", locale=guild_loc), value=_truncate_field(attachment_urls), inline=False)
+
+    with i18n.use_locale(guild_loc):
+        actions_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
+    sent_msg = await channel.send(report_message_mention, embed=embed, view=actions_view)
+    return sent_msg, embed, report_message_mention, guild_loc
+
+
+async def _submit_report(interaction, message, reason):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    # A modal may have been open while another report was being submitted.
+    problem = _report_blocker(interaction, message.id)
+    if problem:
+        await interaction.edit_original_response(content=problem)
+        return
+    guild_id = interaction.guild.id
+    channel_id = get_server_config(guild_id, "REPORT_CHANNEL_ID")
+    channel = bot.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        await interaction.edit_original_response(content=t("reportsystem.msg.channel_not_configured"))
+        return
+
+    key = (guild_id, interaction.user.id)
+    limited = not interaction.user.guild_permissions.administrator
+    _pending_reports.add(message.id)
+    if limited:
+        _pending_reporters.add(key)
+    try:
+        sent_msg, embed, report_message_mention, guild_loc = await _send_report(channel, interaction, message, reason)
+    except Exception as error:
+        log(f"Report delivery failed: {type(error).__name__}", level=logging.ERROR, module_name="ReportSystem", guild=interaction.guild)
+        await interaction.edit_original_response(content=t("reportsystem.msg.delivery_failed"))
+        return
+    finally:
+        _pending_reports.discard(message.id)
+        _pending_reporters.discard(key)
+
+    # Delivery, not optional analysis or the private acknowledgement, is the commit point.
+    if limited:
+        last_report_times[key] = datetime.now(timezone.utc)
+    reported_messages.append(message.id)
+    del reported_messages[:-100]
+    log(f"Report delivered for message {message.id}", module_name="ReportSystem", user=interaction.user, guild=interaction.guild)
+    receipt = get_server_config_i18n(guild_id, "REPORTED_MESSAGE", "panel.reportsystem.reported_message.default")
+    try:
+        await interaction.edit_original_response(content=receipt)
+    except discord.HTTPException:
+        log("Report receipt unavailable", level=logging.WARNING, module_name="ReportSystem")
+
+    try:
+        messages = []
+        async for msg in interaction.channel.history(limit=100, before=message):
+            # print("[DEBUG]", msg.created_at, msg.author, msg.content)
+            if msg.author == message.author:
+                messages.append(f"{msg.created_at.strftime('%Y-%m-%d %H:%M:%S')} - {msg.content}")
+            if len(messages) >= 10:
+                break
+        history_messages = "\n".join(messages[:10])
+        # print("[DEBUG] History Messages:", history_messages)
+        server_rules = get_server_config(guild_id, "SERVER_RULES", DEFAULT_SERVER_RULES)
+        verdict = await check_message_with_ai(message.content, history_messages=history_messages, reason=reason, server_rules=server_rules)
+
+        verdict_text = t("reportsystem.msg.verdict", locale=guild_loc, level=verdict.get('level', 0), reason=verdict.get('reason') or t("common.state.none", locale=guild_loc))
+        actions = verdict.get('suggestion_actions', [])
+        if actions:
+            verdict_text += "\n" + t("reportsystem.msg.suggested_actions", locale=guild_loc)
+            action_texts = []
+            for action in actions:
+                action_desc = f"{action.get('action', 'N/A')}"
+                if action.get('action') == 'mute':
+                    action_desc += f" ({get_time_text(action.get('duration', 0))})"
+                action_desc += f" ({action.get('target', 'N/A')})"
+                action_texts.append(action_desc)
+            verdict_text += ", ".join(action_texts)
+
+        # 更新嵌入訊息
+        embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=_truncate_field(verdict_text), inline=False)
+        with i18n.use_locale(guild_loc):
+            updated_view = doModerationActions(message.author, interaction, actions, message=message, ai_reason=verdict.get('reason', ''), reporter=interaction.user)
+        await sent_msg.edit(content=report_message_mention, embed=embed, view=updated_view)
+    except Exception as e:
+        embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=t("reportsystem.msg.ai_error", locale=guild_loc, error=type(e).__name__), inline=False)
+        with i18n.use_locale(guild_loc):
+            fallback_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
+        await sent_msg.edit(content=report_message_mention, embed=embed, view=fallback_view)
+        return
+
+
 @bot.tree.context_menu(name=app_commands.locale_str("Report Message", i18n_key="cmd.reportsystem.ctx.report_message.name"))
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def report_message(interaction: discord.Interaction, message: discord.Message):
-    global last_report_times
-    global reported_messages
-    
-    guild_id = interaction.guild.id
-    
-    # Get server-specific configuration
-    report_blacklist = get_server_config(guild_id, "REPORT_BLACKLIST", [])
-    report_rate_limit = get_server_config(guild_id, "REPORT_RATE_LIMIT", 300)
-    reported_message = get_server_config_i18n(guild_id, "REPORTED_MESSAGE", "panel.reportsystem.reported_message.default")
-    
-    # check if the user's role is in the blacklist
-    for role in interaction.user.roles:
-        if role.id in report_blacklist:
-            await interaction.response.send_message(t("reportsystem.msg.cannot_report"), ephemeral=True)
-            return
-    
-    # rate limit: check if the user has reported in the last REPORT_RATE_LIMIT seconds
-    # if the user is admin, skip rate limit
-    if not (interaction.user.guild_permissions.administrator):
-        now = datetime.utcnow()
-        last_report_time = last_report_times.get(interaction.user.id)
-        if last_report_time and (now - last_report_time).total_seconds() < report_rate_limit:
-            can_report_time = last_report_time + timedelta(seconds=report_rate_limit)
-            await interaction.response.send_message(t("reportsystem.msg.rate_limited", time=f"<t:{int(can_report_time.timestamp())}:F>"), ephemeral=True)
-            return
-        
-    if message.id in reported_messages:
-        await interaction.response.send_message(t("reportsystem.msg.already_reported"), ephemeral=True)
+    problem = _report_blocker(interaction, message.id)
+    if problem:
+        await interaction.response.send_message(problem, ephemeral=True)
         return
 
-    async def handle_report(interaction: discord.Interaction, message: discord.Message, reason: str):
-        global last_report_times
-        global reported_messages
-        # check again
-        if message.id in reported_messages:
-            await interaction.response.send_message(t("reportsystem.msg.already_reported"), ephemeral=True)
-            return
-        last_report_times[interaction.user.id] = datetime.utcnow()
-        reported_messages.append(message.id)
-        # clean old message ids (limit 100)
-        if len(reported_messages) > 100:
-            reported_messages = reported_messages[-100:]
-            # print("[!] 清理舊的檢舉訊息ID")
-            log(f"Cleaned old reported message IDs", level=logging.WARNING, module_name="ReportSystem")
-
-        log(f"{interaction.user} reported message {message.id}, reason: {reason}", module_name="ReportSystem", user=interaction.user, guild=interaction.guild)
-
-        # Get server-specific configuration
-        guild_id = interaction.guild.id
-        report_channel_id = get_server_config(guild_id, "REPORT_CHANNEL_ID")
-        report_message_mention = get_server_config(guild_id, "REPORT_MESSAGE", "@Admin")
-        
-        # 發送到檢舉紀錄頻道
-        report_channel = bot.get_channel(report_channel_id) if report_channel_id else None
-        if report_channel:
-            # 檢舉 embed 發在 guild 的檢舉頻道，以伺服器語言渲染
-            guild_loc = i18n.resolve_locale(guild_id=guild_id)
-            embed = discord.Embed(
-                title=t("reportsystem.embed.new_report_title", locale=guild_loc),
-                color=discord.Color.red()
-            )
-            # embed 欄位上限 1024 字元，被檢舉訊息與檢舉理由都由使用者自由輸入；
-            # 超長時整個 embed 會被 Discord 退回 HTTP 400，等於該則訊息永遠無法被檢舉。
-            reported_content = message.content or t("reportsystem.msg.no_content", locale=guild_loc)
-            embed.add_field(name=t("reportsystem.field.reported_message", locale=guild_loc), value=_truncate_field(reported_content), inline=False)
-            embed.add_field(name=t("reportsystem.field.reporter", locale=guild_loc), value=interaction.user.mention, inline=False)
-            embed.add_field(name=t("reportsystem.field.author", locale=guild_loc), value=message.author.mention, inline=False)
-            embed.add_field(name=t("reportsystem.field.reason", locale=guild_loc), value=_truncate_field(reason), inline=False)
-            embed.add_field(name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=t("reportsystem.msg.ai_loading", locale=guild_loc), inline=False)
-            embed.add_field(name=t("reportsystem.field.message_link", locale=guild_loc), value=t("reportsystem.msg.jump_link", locale=guild_loc, url=message.jump_url), inline=False)
-            if message.attachments:
-                attachment_urls = "\n".join([att.url for att in message.attachments])
-                embed.add_field(name=t("reportsystem.field.attachments", locale=guild_loc), value=attachment_urls, inline=False)
-
-            with i18n.use_locale(guild_loc):
-                actions_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
-            sent_msg = await report_channel.send(report_message_mention, embed=embed, view=actions_view)
-
-            # 呼叫 AI 判斷訊息是否正當
-            try:
-                messages = []
-                async for msg in interaction.channel.history(limit=100, before=message):
-                    # print("[DEBUG]", msg.created_at, msg.author, msg.content)
-                    if msg.author == message.author:
-                        messages.append(f"{msg.created_at.strftime('%Y-%m-%d %H:%M:%S')} - {msg.content}")
-                    if len(messages) >= 10:
-                        break
-                history_messages = "\n".join(messages[:10])
-                # print("[DEBUG] History Messages:", history_messages)
-                server_rules = get_server_config(guild_id, "SERVER_RULES", DEFAULT_SERVER_RULES)
-                verdict = await check_message_with_ai(message.content, history_messages=history_messages, reason=reason, server_rules=server_rules)
-
-                verdict_text = t("reportsystem.msg.verdict", locale=guild_loc, level=verdict.get('level', 0), reason=verdict.get('reason') or t("common.state.none", locale=guild_loc))
-                actions = verdict.get('suggestion_actions', [])
-                if actions:
-                    verdict_text += "\n" + t("reportsystem.msg.suggested_actions", locale=guild_loc)
-                    action_texts = []
-                    for action in actions:
-                        action_desc = f"{action.get('action', 'N/A')}"
-                        if action.get('action') == 'mute':
-                            action_desc += f" ({get_time_text(action.get('duration', 0))})"
-                        action_desc += f" ({action.get('target', 'N/A')})"
-                        action_texts.append(action_desc)
-                    verdict_text += ", ".join(action_texts)
-
-                # 更新嵌入訊息
-                embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=verdict_text, inline=False)
-                with i18n.use_locale(guild_loc):
-                    updated_view = doModerationActions(message.author, interaction, actions, message=message, ai_reason=verdict.get('reason', ''), reporter=interaction.user)
-                await sent_msg.edit(content=report_message_mention, embed=embed, view=updated_view)
-            except Exception as e:
-                embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=t("reportsystem.msg.ai_error", locale=guild_loc, error=str(e)), inline=False)
-                with i18n.use_locale(guild_loc):
-                    fallback_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
-                await sent_msg.edit(content=report_message_mention, embed=embed, view=fallback_view)
-                return
-        else:
-            await interaction.followup.send(t("reportsystem.msg.channel_not_configured"), ephemeral=True)
-            
     class ReasonModal(discord.ui.Modal, title=t("reportsystem.modal.report_title")):
         reason = discord.ui.TextInput(label=t("reportsystem.modal.report_reason"), placeholder=t("reportsystem.modal.report_reason_ph"), required=True, max_length=100)
 
         async def on_submit(self, modal_interaction: discord.Interaction):
-            await modal_interaction.response.send_message(reported_message, ephemeral=True)
-            await handle_report(modal_interaction, message, self.reason.value)
+            await _submit_report(modal_interaction, message, self.reason.value)
 
     await interaction.response.send_modal(ReasonModal())
     return

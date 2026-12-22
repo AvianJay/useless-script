@@ -267,8 +267,9 @@ class JoinNotify(commands.Cog):
         inviter = await find_bot_inviter(guild, self.bot.user.id)
 
         prompt_recipient = inviter or guild.owner
-        if prompt_recipient:
-            await self.send_update_subscription_prompt(guild, prompt_recipient)
+        if prompt_recipient is None:
+            return
+        await self.send_update_subscription_prompt(guild, prompt_recipient)
 
         if inviter:
             if not get_user_data(0, inviter.id, "join_notify", True):
@@ -289,7 +290,7 @@ class JoinNotify(commands.Cog):
                 log("Couldn't DM the inviter; they may have DMs closed or have blocked me", level=logging.WARNING, module_name="JoinNotify", user=inviter, guild=guild)
         else:
             # dm the owner of the guild if we can't find the inviter
-            owner = guild.owner
+            owner = prompt_recipient
             if not get_user_data(0, owner.id, "join_notify", True):
                 return
             try:

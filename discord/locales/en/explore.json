@@ -27,6 +27,7 @@
         "quest_already_completed": "You've already completed this quest",
         "quest_prerequisites_not_met": "The prerequisite quests aren't completed yet",
         "quest_reward_failed": "The reward couldn't be delivered, so the quest is still open. Please try again later",
+        "save_conflict": "Another session updated your save. Load the latest save before continuing.",
         "skin_already_owned": "You already own this skin",
         "skin_is_free": "This skin is free, no need to buy it",
         "skin_not_owned": "You don't own this skin yet",

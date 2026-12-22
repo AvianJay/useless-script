@@ -137,8 +137,19 @@ class GitCheckout:
         self._check_checkout(plan.branch, plan.base)
         if plan.base != plan.target:
             # Never pull a moving upstream after reviewing a specific commit.
-            self._git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", plan.target)
-            self._check_checkout(plan.branch, plan.target)
+            try:
+                self._git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", plan.target)
+                self._check_checkout(plan.branch, plan.target)
+            except UpdateError:
+                # A timed-out merge may have already moved HEAD. Never reset an
+                # unverified checkout (another process could have changed it).
+                try:
+                    self._check_checkout(plan.branch, plan.base)
+                except UpdateError:
+                    raise UpdateError(
+                        f"無法確認更新後的工作目錄，請人工檢查 Git 與 Bot（原版本 {plan.base[:8]}）。"
+                    ) from None
+                raise
 
     def rollback(self, plan):
         if plan.base != plan.target:
@@ -188,6 +199,19 @@ async def _restore(bot, checkout, attempted, old_modules):
         raise UpdateError("無法還原：" + ", ".join(failed))
 
 
+async def _finish_critical(coroutine):
+    """Keep the maintenance lock until a checkout change or recovery actually finishes."""
+    task = asyncio.create_task(coroutine)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()  # Surface failures even when the caller was also cancelled.
+    return cancelled
+
+
 async def apply_hot(bot, checkout, plan):
     if plan.cold_reason:
         raise UpdateError(plan.cold_reason)
@@ -196,9 +220,13 @@ async def apply_hot(bot, checkout, plan):
     before = _registrations(bot, plan.extensions)
     old_modules = {name: bot.extensions[name] for name in plan.extensions}
     attempted = []
-    stage = "健康檢查"
-    await asyncio.to_thread(checkout.advance, plan)
+    stage = "套用更新"
+    # A cancelled to_thread await does not stop Git. Only roll back a confirmed
+    # advance; a precondition failure must never undo another process's changes.
+    cancelled = await _finish_critical(asyncio.to_thread(checkout.advance, plan))
     try:
+        if cancelled:
+            raise asyncio.CancelledError
         for name in plan.extensions:
             stage = f"重載 {name}"
             attempted.append(name)
@@ -210,16 +238,21 @@ async def apply_hot(bot, checkout, plan):
                 or _registrations(bot, plan.extensions) != before):
             raise UpdateError("健康檢查失敗。")
     except (Exception, asyncio.CancelledError) as error:
-        try:
+        async def recover():
             await asyncio.to_thread(checkout.rollback, plan)
             await _restore(bot, checkout, attempted, old_modules)
             if _registrations(bot, plan.extensions) != before:
                 raise UpdateError("還原後指令不符。")
-        except Exception:
+
+        try:
+            cancelled = await _finish_critical(recover())
+        except (Exception, asyncio.CancelledError):
             raise UpdateError(
                 f"{stage}失敗，回滾未完成！請人工檢查 Git 與 Bot（原版本 {plan.base[:8]}）。"
             ) from None
         if isinstance(error, asyncio.CancelledError):
             raise
+        if cancelled:
+            raise asyncio.CancelledError
         raise UpdateError(f"{stage}失敗，已回滾 Git 與受影響的 Cogs。") from None
 # i18n: skip-end

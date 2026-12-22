@@ -4,6 +4,19 @@ def member_is_admin(member) -> bool:
     return bool(getattr(permissions, "administrator", False))
 
 
+def configured_members(mutual_guilds, scan_guilds, user_id):
+    """Skip only the unavailable guild, not the rest of the presence event."""
+    configured = {info["id"]: info for info in scan_guilds if info.get("id")}
+    for mutual in mutual_guilds:
+        info = configured.get(mutual.id)
+        if info is None:
+            continue
+        guild = getattr(mutual, "guild", None)
+        member = guild.get_member(user_id) if guild is not None else None
+        if member is not None:
+            yield guild, member, info
+
+
 def _can_view(channel, member) -> bool:
     try:
         return bool(channel.permissions_for(member).view_channel)

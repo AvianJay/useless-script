@@ -87,7 +87,9 @@ class Language(commands.GroupCog,
             await interaction.response.send_message(
                 t("language.msg.invalid", value=language), ephemeral=True)
             return
-        i18n.set_user_locale(interaction.user.id, language)
+        if not i18n.set_user_locale(interaction.user.id, language):
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
         # 立即以新語言回覆
         with i18n.use_locale(i18n.resolve_locale(
                 user_id=interaction.user.id, guild_id=interaction.guild_id,
@@ -127,7 +129,9 @@ class Language(commands.GroupCog,
             await interaction.response.send_message(
                 t("language.msg.invalid", value=language), ephemeral=True)
             return
-        i18n.set_guild_locale(interaction.guild_id, language)
+        if not i18n.set_guild_locale(interaction.guild_id, language):
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
         log(f"Guild locale set to {language}", module_name="Language",
             guild=interaction.guild, user=interaction.user)
         with i18n.use_locale(i18n.resolve_locale(

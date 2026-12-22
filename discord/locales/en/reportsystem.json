@@ -76,6 +76,8 @@
         "ai_note": "-# This action was suggested by AI.",
         "ai_parse_failed": "Could not parse the response",
         "already_reported": "This message has already been reported.",
+        "in_progress": "A report is being submitted. Please wait.",
+        "delivery_failed": "The report could not be delivered to moderators. Please try again.",
         "ban_failed": "❌ Ban failed. Check the bot's permissions and role position, then try again.",
         "banned": "✅ Banned {user}.",
         "blacklist_empty": "📋 The report blacklist is empty.",

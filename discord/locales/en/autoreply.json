@@ -38,6 +38,8 @@
         "timed_out": "Timed out; clearing all auto-replies was cancelled."
     },
     "err": {
+        "ambiguous_trigger": "Multiple rules match this trigger. Choose the intended rule from autocomplete.",
+        "save_failed": "Could not save the auto-reply settings. Please try again later.",
         "config_limit": {
             "one": "You can have at most {count} auto-reply.\n> Want a higher limit?\n> Open a ticket in the support server!\n> {support_url}",
             "other": "You can have at most {count} auto-replies.\n> Want a higher limit?\n> Open a ticket in the support server!\n> {support_url}"
@@ -123,6 +125,8 @@
         "updated": "Ignore channel mode set to `{mode}`, channel list: `{channels}`."
     },
     "import": {
+        "invalid_structure": "Provide a non-empty array of auto-reply rules. Your existing settings were not changed.",
+        "invalid_rule": "Rule {index} has an invalid field or template. No rules were imported.",
         "done": "The auto-reply settings have been imported.",
         "download_failed": "Couldn't download the file.",
         "parse_failed": "Couldn't parse the JSON file.",

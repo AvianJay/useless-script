@@ -76,6 +76,8 @@
         "ai_note": "-# 此處分為 AI 建議的處分。",
         "ai_parse_failed": "無法解析回應",
         "already_reported": "此訊息已被檢舉過，請勿重複檢舉。",
+        "in_progress": "檢舉正在送出中，請稍候。",
+        "delivery_failed": "檢舉未送達管理員，請稍後再試。",
         "ban_failed": "❌ 封鎖失敗，請確認機器人權限與身分組順序後再試一次。",
         "banned": "✅ 已封鎖 {user}。",
         "blacklist_empty": "📋 檢舉黑名單為空。",

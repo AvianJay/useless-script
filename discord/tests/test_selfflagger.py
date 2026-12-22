@@ -46,6 +46,20 @@ class FakeChannel:
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_unconfigured_and_uncached_guilds_do_not_hide_later_memberships(self):
+        member = SimpleNamespace(id=7)
+        guild = SimpleNamespace(id=4, get_member=lambda uid: member if uid == 7 else None)
+        mutual = [
+            SimpleNamespace(id=1),
+            SimpleNamespace(id=2, guild=None),
+            SimpleNamespace(id=3, guild=SimpleNamespace(get_member=lambda _: None)),
+            SimpleNamespace(id=4, guild=guild),
+        ]
+        settings = [{"id": n} for n in (2, 3, 4)]
+        for ordered in (mutual, reversed(mutual)):
+            self.assertEqual(list(channel_selection.configured_members(ordered, settings, 7)),
+                             [(guild, member, settings[-1])])
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "flagged.db"

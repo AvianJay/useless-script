@@ -1,7 +1,10 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
-from globalenv import bot, get_user_data, set_user_data, config, modules
+from globalenv import bot, config, modules
+from contextlib import closing
+from database import db
+import economy_integrity as ledger
 from datetime import datetime, timezone
 if "Website" not in modules:
     raise Exception("Dependency module Website is not loaded; Contribute cannot be loaded.")
@@ -20,7 +23,7 @@ from io import BytesIO
 from urllib.parse import urlencode, urlparse
 import asyncio
 import traceback
-from Economy import log_transaction, GLOBAL_CURRENCY_NAME
+from Economy import GLOBAL_CURRENCY_NAME
 from PIL import Image, ImageDraw, ImageFont
 
 import i18n
@@ -100,30 +103,28 @@ def cleanup_tokens():
         del auth_tokens[token]
 
 def grant_approval_global_reward_once(user_id: int, message_id: int, ctype: str):
-    reward_records = get_user_data(GLOBAL_GUILD_ID, user_id, "contribution_approval_rewards", {})
     record_key = str(message_id)
-    if record_key in reward_records:
-        return False, get_user_data(GLOBAL_GUILD_ID, user_id, "economy_balance", 0.0)
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        records = ledger.read_user_value(conn, GLOBAL_GUILD_ID, user_id, "contribution_approval_rewards", {})
+        if record_key in records:
+            return False, ledger.balance_in(conn, GLOBAL_GUILD_ID, user_id)
 
-    current_balance = float(get_user_data(GLOBAL_GUILD_ID, user_id, "economy_balance", 0.0) or 0.0)
-    new_balance = round(current_balance + APPROVAL_REWARD_GLOBAL, 2)
-    set_user_data(GLOBAL_GUILD_ID, user_id, "economy_balance", new_balance)
+        paid, _, new_balance = ledger.mutate_balance_in(conn, GLOBAL_GUILD_ID, user_id, APPROVAL_REWARD_GLOBAL)
+        if not paid:
+            raise ledger.EconomyIntegrityError("Contribution payout declined")
+        now = datetime.now(timezone.utc).isoformat()
+        records[record_key] = {"reward": APPROVAL_REWARD_GLOBAL, "type": ctype, "time": now}
+        ledger.write_user_value(conn, GLOBAL_GUILD_ID, user_id, "contribution_approval_rewards", records)
 
-    reward_records[record_key] = {
-        "reward": APPROVAL_REWARD_GLOBAL,
-        "type": ctype,
-        "time": datetime.now(timezone.utc).isoformat()
-    }
-    set_user_data(GLOBAL_GUILD_ID, user_id, "contribution_approval_rewards", reward_records)
-
-    log_transaction(
-        GLOBAL_GUILD_ID,
-        user_id,
-        "投稿審核獎勵",  # i18n: skip (stored tx data)
-        APPROVAL_REWARD_GLOBAL,
-        GLOBAL_CURRENCY_NAME,
-        f"投稿類型：{ctype}"  # i18n: skip (stored tx data)
-    )
+        history = ledger.read_user_value(conn, GLOBAL_GUILD_ID, user_id, "economy_history", [])
+        history.append({
+            "type": "投稿審核獎勵",  # i18n: skip (stored tx data)
+            "amount": APPROVAL_REWARD_GLOBAL, "currency": GLOBAL_CURRENCY_NAME,
+            "detail": f"投稿類型：{ctype}",  # i18n: skip (stored tx data)
+            "time": now, "balance_after": new_balance,
+        })
+        ledger.write_user_value(conn, GLOBAL_GUILD_ID, user_id, "economy_history", history[-50:])
     return True, new_balance
 
 def generate_feedgrass_preview(image_bytes: bytes, json_data: dict) -> BytesIO:
@@ -271,6 +272,7 @@ class ContributionReviewView(discord.ui.View):
         super().__init__(timeout=None)
         self.ctype = ctype
         self.audio_filename = audio_filename
+        self._review_lock = asyncio.Lock()
 
         if ctype == "feedgrass":
             edit_btn = discord.ui.Button(
@@ -302,25 +304,39 @@ class ContributionReviewView(discord.ui.View):
         for child in self.children:
             child.disabled = True
 
-    async def _reward_submitter(self, interaction: discord.Interaction, approved_key: str):
+    async def _finish_approval(self, interaction: discord.Interaction, embed: discord.Embed, approved_key: str):
         user_id_int = int(interaction.message.embeds[0].fields[0].value)
-        rewarded, new_global_balance = grant_approval_global_reward_once(
+        rewarded, new_global_balance = await asyncio.to_thread(
+            grant_approval_global_reward_once,
             user_id=user_id_int,
             message_id=interaction.message.id,
             ctype=self.ctype,
         )
-        user = await bot.fetch_user(user_id_int)
-        recipient_loc = i18n.resolve_locale(user_id=user_id_int)
-        approved_text = t(approved_key, locale=recipient_loc)
-        with i18n.use_locale(recipient_loc):
-            if rewarded:
+        # Keep the review retryable until the entire reward transaction commits.
+        embed = embed.copy()
+        embed.color = discord.Color.green()
+        embed.title += t("contribute.suffix.approved")
+        self._disable_all_buttons()
+        try:
+            await interaction.edit_original_response(embed=embed, view=self)
+        except (Exception, asyncio.CancelledError):
+            # The credit is already committed. Retrying the UI must not pay again.
+            for child in self.children:
+                child.disabled = child.custom_id != f"contribution_approve_v2_{self.ctype}"
+            raise
+        if not rewarded:
+            return
+        try:
+            user = await bot.fetch_user(user_id_int)
+            recipient_loc = i18n.resolve_locale(user_id=user_id_int)
+            with i18n.use_locale(recipient_loc):
                 await user.send(t("contribute.dm.approved_with_reward",
-                                  approved_text=approved_text,
+                                  approved_text=t(approved_key),
                                   reward=APPROVAL_REWARD_GLOBAL,
                                   currency=GLOBAL_CURRENCY_NAME,
                                   balance=f"{new_global_balance:,.2f}"))
-            else:
-                await user.send(t("contribute.dm.approved_plain", approved_text=approved_text))
+        except discord.HTTPException:
+            log("Contribution paid but notification failed", module_name="Contribute", level=logging.WARNING)
 
     async def _get_source_message(self, interaction: discord.Interaction) -> discord.Message:
         message = interaction.message
@@ -346,6 +362,11 @@ class ContributionReviewView(discord.ui.View):
 
     async def approve(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        async with self._review_lock:
+            if not all(child.disabled for child in self.children):
+                await self._approve(interaction)
+
+    async def _approve(self, interaction: discord.Interaction):
         try:
             source_message = await self._get_source_message(interaction)
 
@@ -367,11 +388,7 @@ class ContributionReviewView(discord.ui.View):
                 await json_att.save(os.path.join("dsize-feedgrass-images", json_att.filename))
                 await interaction.followup.send(t("contribute.review.msg.saved"), ephemeral=True)
 
-                embed = source_message.embeds[0]
-                embed.color = discord.Color.green()
-                embed.title += t("contribute.suffix.approved")
-                self._disable_all_buttons()
-                await interaction.edit_original_response(embed=embed, view=self)
+                await self._finish_approval(interaction, source_message.embeds[0], "contribute.dm.text.feedgrass_approved")
 
                 try:
                     from dsize import load_feedgrass_images
@@ -380,7 +397,6 @@ class ContributionReviewView(discord.ui.View):
                 except ImportError:
                     pass
 
-                await self._reward_submitter(interaction, "contribute.dm.text.feedgrass_approved")
                 return
 
             if self.ctype == "whatisthisguytalking":
@@ -394,26 +410,24 @@ class ContributionReviewView(discord.ui.View):
                         return
 
                     file_ext = get_whatisthisguytalking_extension(media_att, media_type)
-                    saved_path = os.path.join("whatisthisguytalking-images", uuid.uuid4().hex + file_ext)
+                    saved_path = os.path.join("whatisthisguytalking-images", f"{source_message.id}{file_ext}")
                     await media_att.save(saved_path)
                 else:
-                    embed_media = self._download_embed_media(source_message.embeds[0])
+                    embed_media = await asyncio.to_thread(self._download_embed_media, source_message.embeds[0])
                     if embed_media is None:
                         await interaction.followup.send(t("contribute.review.err.no_attachment_or_preview"), ephemeral=True)
                         return
 
                     media_bytes, file_ext = embed_media
-                    saved_path = os.path.join("whatisthisguytalking-images", uuid.uuid4().hex + file_ext)
+                    saved_path = os.path.join("whatisthisguytalking-images", f"{source_message.id}{file_ext}")
                     with open(saved_path, "wb") as f:
                         f.write(media_bytes)
 
                 await interaction.followup.send(t("contribute.review.msg.asset_saved"), ephemeral=True)
 
-                embed = source_message.embeds[0]
-                embed.color = discord.Color.green()
-                embed.title += t("contribute.suffix.approved")
-                self._disable_all_buttons()
-                await interaction.edit_original_response(embed=embed, view=self)
+                await self._finish_approval(
+                    interaction, source_message.embeds[0], "contribute.dm.text.whatisthisguytalking_approved",
+                )
 
                 try:
                     from MessageImage import load_whatisthisguytalking_images
@@ -422,7 +436,6 @@ class ContributionReviewView(discord.ui.View):
                 except Exception as e:
                     await interaction.followup.send(t("contribute.review.err.reload_failed", error=e), ephemeral=True)
 
-                await self._reward_submitter(interaction, "contribute.dm.text.whatisthisguytalking_approved")
                 return
 
             if self.ctype == "dynamic_voice_audio":
@@ -440,20 +453,13 @@ class ContributionReviewView(discord.ui.View):
 
                 await interaction.followup.send(t("contribute.review.msg.audio_saved_as", filename=self.audio_filename), ephemeral=True)
 
-                embed = source_message.embeds[0]
-                embed.color = discord.Color.green()
-                embed.title += t("contribute.suffix.approved")
-                self._disable_all_buttons()
-                await interaction.edit_original_response(embed=embed, view=self)
-
+                await self._finish_approval(interaction, source_message.embeds[0], "contribute.dm.text.audio_approved")
                 log(f"Audio file saved as: {self.audio_filename}", module_name="Contribute")
-                await self._reward_submitter(interaction, "contribute.dm.text.audio_approved")
                 return
 
         except Exception as e:
-            await interaction.followup.send(t("contribute.review.err.review_failed", error=e), ephemeral=True)
-            traceback.print_exc()
-            log(f"Contribution Approve Error: {e}", module_name="Contribute", level=logging.ERROR)
+            await interaction.followup.send(t("contribute.review.err.review_failed", error=type(e).__name__), ephemeral=True)
+            log(f"Contribution Approve Error: {type(e).__name__}", module_name="Contribute", level=logging.ERROR)
 
     async def edit_json(self, interaction: discord.Interaction):
         try:
@@ -477,11 +483,15 @@ class ContributionReviewView(discord.ui.View):
             traceback.print_exc()
 
     async def reject(self, interaction: discord.Interaction):
-        embed = interaction.message.embeds[0]
-        embed.color = discord.Color.red()
-        embed.title += t("contribute.suffix.rejected")
-        self._disable_all_buttons()
-        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.response.defer()
+        async with self._review_lock:
+            if any(child.disabled and child.custom_id.startswith("contribution_reject") for child in self.children):
+                return
+            embed = interaction.message.embeds[0].copy()
+            embed.color = discord.Color.red()
+            embed.title += t("contribute.suffix.rejected")
+            self._disable_all_buttons()
+            await interaction.edit_original_response(embed=embed, view=self)
 
 @app.route("/contribute-feed-grass", methods=["GET", "POST"])
 def contribute_feed_grass():

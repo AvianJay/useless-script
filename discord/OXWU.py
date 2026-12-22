@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 import aiohttp
 import asyncio
+import re
 import sys
 from io import BytesIO
 from typing import Optional
@@ -13,6 +14,7 @@ import logging
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urljoin
 import i18n
 from i18n import t
 
@@ -27,61 +29,17 @@ TAIWAN_TZ = timezone(timedelta(hours=8))
 # 用於關閉時的清理
 _oxwu_cog_instance = None
 
-# CWA 快取
-cwa_last_link: Optional[str] = None
-cwa_last_image_url: Optional[str] = None
+CWA_ORIGIN = "https://www.cwa.gov.tw"
+REPORT_HISTORY_LIMIT = 32
 
-# CWA SSL context（跳過驗證，因為氣象署證書缺少 Subject Key Identifier）
-import ssl
-_cwa_ssl_context = ssl.create_default_context()
-_cwa_ssl_context.check_hostname = False
-_cwa_ssl_context.verify_mode = ssl.CERT_NONE
 
-async def cwa_get_last_link() -> tuple[str, bool]:
-    """取得最新的 CWA 報告連結，返回 (連結, 是否與上次相同)"""
-    global cwa_last_link
-    BASE_URL = "https://www.cwa.gov.tw"
-    LIST_URL = "https://www.cwa.gov.tw/V8/C/E/MOD/EQ_ROW.html?T=" + str(int(datetime.now().timestamp()))
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(LIST_URL, ssl=_cwa_ssl_context) as resp:
-                text = await resp.text()
-                soup = BeautifulSoup(text, "html.parser")
-                latest = soup.select_one("tr.eq-row a")
-                if latest:
-                    link = BASE_URL + latest["href"]
-                    is_same = (link == cwa_last_link)
-                    cwa_last_link = link
-                    if config("debug"):
-                        print(f"[DEBUG] CWA link: {link}, is_same: {is_same}")
-                    return link, is_same
-    except Exception as e:
-        log(f"Failed to get CWA link: {e}", module_name="OXWU", level=logging.ERROR)
-    return "", False
-
-async def cwa_get_image_url(report_url: str) -> Optional[str]:
-    """取得 CWA 報告的圖片 URL，並快取結果"""
-    global cwa_last_image_url
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(report_url, ssl=_cwa_ssl_context) as resp:
-                text = await resp.text()
-                soup = BeautifulSoup(text, "html.parser")
-                meta = soup.find("meta", property="og:image")
-                if meta and meta.get("content"):
-                    cwa_last_image_url = meta["content"]
-                    return cwa_last_image_url
-    except Exception as e:
-        log(f"Failed to get CWA image URL: {e}", module_name="OXWU", level=logging.ERROR)
-    return None
-
-def cwa_get_cached_image_url() -> Optional[str]:
-    """取得快取的 CWA 圖片 URL"""
-    return cwa_last_image_url
-
-def cwa_get_cached_link() -> Optional[str]:
-    """取得快取的 CWA 報告連結"""
-    return cwa_last_link
+def _cwa_time_pattern(occurred: datetime) -> re.Pattern:
+    """Match an occurrence time to the second, not just the newest list item."""
+    return re.compile(
+        rf"(?<!\d)(?:{occurred.year}|{occurred.year - 1911})\s*[-/年]\s*"
+        rf"0?{occurred.month}\s*[-/月]\s*0?{occurred.day}(?:\s*日\s*|[T\s]+)"
+        rf"0?{occurred.hour}\s*[:時]\s*0?{occurred.minute}\s*[:分]\s*0?{occurred.second}(?!\d)"
+    )
 
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -105,6 +63,10 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
         # 儲存最後的警報/報告資訊
         self.last_warning_time: Optional[str] = None
         self.last_report_time: Optional[str] = None
+        self._reports_in_flight: set[str] = set()
+        # None means fully delivered; a set remembers successful destinations on partial failure.
+        self._report_deliveries: dict[str, set[int] | None] = {}
+        self._report_media: dict[str, tuple[str, str]] = {}
         
         # 註冊 Socket.IO 事件
         self._register_proxy_events()
@@ -117,7 +79,7 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
     async def _get_session(self) -> aiohttp.ClientSession:
         """取得共用的 aiohttp session"""
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3))
         return self._session
     
     def _run_on_loop(self, coroutine):
@@ -186,52 +148,123 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
             )
 
     async def _handle_report_changed(self, data):
-        """處理報告更新事件"""
+        """Process each occurrence once, even if a newer earthquake arrives during retries."""
         new_time = data.time if hasattr(data, "time") else data.get("time")
-        if new_time and new_time != self.last_report_time:
-            self.last_report_time = new_time
-            # print(f"[OXWU] 收到新報告: {new_time}")
-            log(f"Received new report: {new_time}", module_name="OXWU", level=logging.INFO)
+        if not new_time or new_time in self._reports_in_flight:
+            return
+        if new_time in self._report_deliveries and self._report_deliveries[new_time] is None:
+            return
 
-            # 上傳截圖
-            screenshot_url = await self._upload_screenshot_to_temp("report")
-            
-            # 取得詳細資訊
-            report = await self._fetch_report_info()
-            if report:
-                # 嘗試取得 CWA 圖片 URL（最多 6 次，間隔 10 秒）
-                cwa_image_url = await self._fetch_cwa_image_with_retry()
-                # 建立連結按鈕
-                cached_link = cwa_get_cached_link()
-                build_view = None
-                if cached_link and cwa_image_url:
-                    build_view = lambda: self._build_cwa_report_link_view(cached_link)
-                await self._send_to_all_servers(
-                    lambda: self._create_report_embed(report, screenshot_url, cwa_image_url),
+        self._reports_in_flight.add(new_time)
+        try:
+            # The event can carry the original report, while the proxy's GET
+            # endpoint always returns the latest one (possibly stale or newer).
+            raw = data if isinstance(data, dict) else getattr(data, "raw", {})
+            attached = raw.get("data") or {}
+            report = attached.get("report") if attached.get("ok") else None
+            if not report or report.get("time") != new_time:
+                for attempt in range(3):
+                    if attempt:
+                        await asyncio.sleep(2)
+                    report = await self._fetch_report_info()
+                    if report and report.get("time") == new_time:
+                        break
+                else:
+                    log(f"No matching details for report {new_time}; left retryable",
+                        module_name="OXWU", level=logging.WARNING)
+                    return
+
+            screenshot = await self._report_screenshot(new_time)
+            link, image = await self._fetch_cwa_media(new_time)
+            build_view = (lambda: self._build_cwa_report_link_view(link)) if link else None
+            delivered = self._report_deliveries.setdefault(new_time, set())
+            for attempt in range(2):
+                if attempt:
+                    await asyncio.sleep(2)
+                if await self._send_to_all_servers(
+                    lambda: self._create_report_embed(report, screenshot, image),
                     "oxwu_report_channel",
                     build_view=build_view,
-                )
-    
-    async def _fetch_cwa_image_with_retry(self, max_retries: int = 6, delay: float = 10.0) -> Optional[str]:
-        """嘗試取得 CWA 圖片 URL，直到 is_same 為 False"""
-        await asyncio.sleep(delay)
-        for attempt in range(max_retries):
-            try:
-                link, is_same = await cwa_get_last_link()
-                if not is_same and link:
-                    image_url = await cwa_get_image_url(link)
-                    if image_url:
-                        log(f"Successfully got CWA image (attempt {attempt + 1})", module_name="OXWU", level=logging.INFO)
-                        return image_url
-                if attempt < max_retries - 1:
-                    log(f"CWA report not updated yet, retrying in {delay}s ({attempt + 1}/{max_retries})", module_name="OXWU", level=logging.INFO)
-                    await asyncio.sleep(delay)
-            except Exception as e:
-                log(f"Failed to get CWA image: {e}", module_name="OXWU", level=logging.ERROR)
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(delay)
-        log("Failed to get CWA image; max retries reached", module_name="OXWU", level=logging.WARNING)
+                    delivered=delivered,
+                ):
+                    self._report_deliveries[new_time] = None
+                    self.last_report_time = max(new_time, self.last_report_time or "")
+                    break
+        except Exception as error:
+            log(f"Report processing failed ({type(error).__name__})", module_name="OXWU", level=logging.ERROR)
+        finally:
+            self._reports_in_flight.discard(new_time)
+            if len(self._report_deliveries) > REPORT_HISTORY_LIMIT:
+                oldest = next(key for key in self._report_deliveries if key not in self._reports_in_flight)
+                self._report_deliveries.pop(oldest)
+
+    async def _report_screenshot(self, report_time: str) -> Optional[str]:
+        """Never attach a proxy screenshot if its current report has changed."""
+        try:
+            screenshot = await self._upload_screenshot_to_temp("report")
+            if screenshot:
+                current = await self._fetch_report_info()
+                if current and current.get("time") == report_time:
+                    return screenshot
+        except Exception as error:
+            log(f"Report screenshot unavailable ({type(error).__name__})", module_name="OXWU", level=logging.WARNING)
         return None
+
+    async def _cwa_page(self, url: str) -> BeautifulSoup:
+        session = await self._get_session()
+        async with session.get(url) as response:
+            response.raise_for_status()
+            return BeautifulSoup(await response.text(), "html.parser")
+
+    async def _lookup_cwa_media(self, occurred: datetime) -> tuple[str, str] | None:
+        pattern = _cwa_time_pattern(occurred)
+        listing = await self._cwa_page(f"{CWA_ORIGIN}/V8/C/E/MOD/EQ_ROW.html?T={int(datetime.now().timestamp())}")
+        rows = listing.select("tr.eq-row")
+        if not rows:
+            return None
+        match = next((row for row in rows if pattern.search(row.get_text(" ", strip=True))), None)
+        anchor = (match or rows[0]).select_one("a[href]")
+        if not anchor:
+            return None
+        link = urljoin(CWA_ORIGIN, anchor["href"])
+        if not link.startswith(CWA_ORIGIN + "/"):
+            return None
+        detail = await self._cwa_page(link)
+        # Some list layouts omit seconds; in that case require a full timestamp
+        # on the detail page before accepting the latest link.
+        if match is None and not pattern.search(detail.get_text(" ", strip=True)):
+            return None
+        meta = detail.find("meta", property="og:image")
+        if not meta or not meta.get("content"):
+            return None
+        return link, urljoin(link, meta["content"])
+
+    async def _fetch_cwa_media(self, report_time: str | None, *, attempts: int = 6) -> tuple[str | None, str | None]:
+        """Publish a complete (link, image) pair only for this report; never cache misses."""
+        if not report_time:
+            return None, None
+        if report_time in self._report_media:
+            return self._report_media[report_time]
+        try:
+            occurred = datetime.strptime(report_time, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None, None
+        for attempt in range(attempts):
+            if attempt:
+                await asyncio.sleep(10)
+            if report_time in self._report_media:
+                return self._report_media[report_time]
+            try:
+                media = await self._lookup_cwa_media(occurred)
+            except Exception as error:
+                log(f"CWA media unavailable ({type(error).__name__})", module_name="OXWU", level=logging.WARNING)
+                continue
+            if media:
+                self._report_media[report_time] = media
+                if len(self._report_media) > REPORT_HISTORY_LIMIT:
+                    self._report_media.pop(next(iter(self._report_media)))
+                return media
+        return None, None
     
     async def _fetch_screenshot(self, type_: str) -> Optional[bytes]:
         """從 proxy API 取得截圖"""
@@ -550,21 +583,33 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
         view.add_item(discord.ui.Button(label=t("oxwu.value.cwa_report_btn"), emoji="🌐", url=cached_link, style=discord.ButtonStyle.link))
         return view
 
-    async def _send_to_all_servers(self, build_embed, config_key: str, build_view=None):
+    async def _send_to_all_servers(
+        self, build_embed, config_key: str, build_view=None, *, delivered: set[int] | None = None,
+    ) -> bool:
         """發送訊息到所有已設定的伺服器（含 429 避免機制）。
         build_embed/build_view 是零參數 callable，在每個伺服器的語言 scope 內重新建立，
         確保每個伺服器收到符合自己語言設定的內容。"""
         tasks = []
+        failed_count = 0
         for guild in self.bot.guilds:
-            channel_id = get_server_config(guild.id, config_key)
-            if channel_id:
+            if delivered is not None and guild.id in delivered:
+                continue
+            try:
+                channel_id = get_server_config(guild.id, config_key)
+                if not channel_id:
+                    continue
                 channel = self.bot.get_channel(int(channel_id))
+                if channel is None:
+                    failed_count += 1
+                    continue
                 text_to_add = get_server_config(guild.id, f"{config_key}_text", "")
-                if channel:
-                    tasks.append((guild.id, guild.name, channel, text_to_add))
+                tasks.append((guild.id, guild.name, channel, text_to_add))
+            except Exception as error:
+                failed_count += 1
+                log(f"Invalid notification destination for {guild.id} ({type(error).__name__})",
+                    module_name="OXWU", level=logging.WARNING)
 
         success_count = 0
-        failed_count = 0
 
         # 批次發送，每批 5 個，間隔 0.5 秒
         batch_size = 5
@@ -576,12 +621,15 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
                     view = build_view() if build_view else None
                 if await self._send_with_retry(channel, embed, guild_name, text_to_add, view=view):
                     success_count += 1
+                    if delivered is not None:
+                        delivered.add(guild_id)
                 else:
                     failed_count += 1
             # 批次間延遲
             if i + batch_size < len(tasks):
                 await asyncio.sleep(0.5)
         log(f"Message send complete: {success_count} succeeded, {failed_count} failed", module_name="OXWU", level=logging.INFO)
+        return failed_count == 0
     
     async def _send_with_retry(self, channel, embed: discord.Embed, guild_name: str, text_to_add: str = "", view: Optional[discord.ui.View] = None, max_retries: int = 3):
         """發送訊息並在遇到 429 時重試"""
@@ -625,18 +673,11 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
     
     @commands.Cog.listener()
     async def on_ready(self):
-        """Bot 準備就緒時啟動 Socket.IO 連線與 CWA 初始化"""
+        """Bot 準備就緒時啟動 Socket.IO 連線；CWA 圖片依報告時間按需取得。"""
         if not self._socket_started:
             self._socket_started = True
             self._loop = asyncio.get_running_loop()
             self._socket_task = self.bot.loop.create_task(self._connect_socketio())
-            # 啟動時取得一次 CWA 連結和圖片
-            try:
-                await cwa_get_last_link()
-                if cwa_last_link:
-                    await cwa_get_image_url(cwa_last_link)
-            except Exception as e:
-                log(f"CWA initialization failed: {e}", module_name="OXWU", level=logging.WARNING)
     
     async def cog_unload(self):
         """Cog 卸載時清理資源"""
@@ -710,12 +751,9 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
             await interaction.followup.send(t("oxwu.err.report_fetch_failed"), ephemeral=True)
             return
         
-        # 上傳截圖
-        screenshot_url = await self._upload_screenshot_to_temp("report")
-        
-        # 取得 CWA 圖片（查詢時不需重試，直接取得當前最新的）
-        cached_link = cwa_get_cached_link()
-        cwa_image_url = cwa_get_cached_image_url()
+        report_time = report.get("time")
+        cached_link, cwa_image_url = await self._fetch_cwa_media(report_time, attempts=1)
+        screenshot_url = await self._report_screenshot(report_time) if report_time and not cwa_image_url else None
         
         embed = self._create_report_embed(report, screenshot_url, cwa_image_url)
         

@@ -788,7 +788,7 @@ class DCTW(commands.GroupCog, name=app_commands.locale_str("dctw", i18n_key="cmd
         *,
         params: dict | None = None,
         api_key: str | None = None,
-    ) -> dict:
+    ) -> dict | list:
         url = f"{API_BASE}{path}"
         headers = {"Accept": "application/json"}
         if api_key:
@@ -797,8 +797,8 @@ class DCTW(commands.GroupCog, name=app_commands.locale_str("dctw", i18n_key="cmd
         session = await self._get_session()
         async with session.request(method, url, params=params, headers=headers) as resp:
             if resp.status >= 400:
-                body = await resp.text()
-                raise RuntimeError(f"HTTP {resp.status} {path}: {body[:200]}")
+                # Upstream error bodies are not safe to relay to Discord.
+                raise RuntimeError(f"HTTP {resp.status} {path}")
             if resp.status == 204:
                 return {}
             return await resp.json()
@@ -876,19 +876,13 @@ class DCTW(commands.GroupCog, name=app_commands.locale_str("dctw", i18n_key="cmd
 
         self._cache_misses += 1
 
-        items: list[dict] = []
-        truncated = False
-
-        try:
-            payload = await self._request_json("GET", conf["list_path"], api_key=api_key)
-        except Exception:
-            payload = []
-
-        if isinstance(payload, list):
-            items = payload
-            if len(items) > AGGREGATE_LIMIT:
-                items = items[:AGGREGATE_LIMIT]
-                truncated = True
+        # A successful empty list is cacheable. An outage or malformed response
+        # must reach the caller's error handler, not poison the shared list cache.
+        payload = await self._request_json("GET", conf["list_path"], api_key=api_key)
+        if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+            raise ValueError(t("common.err.generic"))
+        items = payload[:AGGREGATE_LIMIT]
+        truncated = len(payload) > AGGREGATE_LIMIT
 
         def _sort_value(item: dict):
             v = item.get(sort_key)

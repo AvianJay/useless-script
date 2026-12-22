@@ -433,6 +433,32 @@ class HttpRouteTests(ExploreBackendTestCase):
         self.assertTrue(failed.get_json()["error"])
         self.assertEqual(self.client.get(url, headers=self.headers).get_json()["map_id"], 7)
 
+    async def test_stale_tab_cannot_replace_progress_and_duplicate_retry_is_safe(self):
+        url = "/api/explore/me/save-data"
+        self.assertEqual(self.client.get(url, headers=self.headers).get_json()["revision"], 0)
+        payload = {"map_id": 11, "variables": {"13": 2}, "expected_revision": 0}
+        saved = self.client.post(url, json=payload, headers=self.headers).get_json()
+        self.assertEqual(saved["revision"], 1)
+        retried = self.client.post(url, json=payload, headers=self.headers).get_json()
+        self.assertEqual(retried, saved)
+        stale = self.client.post(url, json={**payload, "variables": {"13": 1}}, headers=self.headers)
+        self.assertEqual(stale.status_code, 409)
+        self.assertFalse(stale.get_json()["success"])
+        self.assertEqual(self.client.get(url, headers=self.headers).get_json()["variables"], {"13": 2})
+
+    async def test_only_one_concurrent_save_can_advance_a_revision(self):
+        def save(value):
+            try:
+                return Explore.set_explore_save_data(42, {"x": value, "expected_revision": 0})["x"]
+            except Explore.SaveConflict:
+                return None
+
+        results = await asyncio.gather(asyncio.to_thread(save, 1), asyncio.to_thread(save, 2))
+        self.assertEqual(results.count(None), 1)
+        _, data = Explore.get_explore_save_data(42)
+        self.assertIn(data["x"], results)
+        self.assertEqual(data["revision"], 1)
+
     async def test_skin_purchase_charges_and_grants(self):
         price = int(self.paid_skin["price"])
         self.economy.balances[42] = price + 10
@@ -2470,6 +2496,16 @@ class BridgePermissionTests(ExploreBackendTestCase):
             history = self.emitted("chat_history")
             texts[uid] = [message["text"] for message in history[0].args[1]["messages"]] if history else []
         self.assertEqual(texts, {"2": ["from discord", "from game"], "4": ["from game"], "5": ["from game"]})
+
+    async def test_joining_empty_room_clears_previous_chat_history(self):
+        server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
+        with patch.object(Explore, "get_explore_server", return_value=server), \
+                patch.object(Explore, "_refresh_socket_membership", return_value=({self.GUILD}, True)):
+            await Explore.on_join("sid-2", {"guild_id": self.GUILD, "map_id": 2})
+        history = self.emitted("chat_history")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0].args[1], {"guild_id": self.GUILD, "messages": []})
+        self.assertEqual(history[0].kwargs["to"], "sid-2")
 
     async def test_notes_are_copied_only_for_players_who_can_talk_in_the_channel(self):
         for uid in ("2", "3", "5"):

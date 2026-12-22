@@ -477,7 +477,8 @@ def get_guild_locale(guild_id: int) -> str | None:
 def set_guild_locale(guild_id: int, locale: str | None) -> bool:
     value = _normalize_setting(locale)
     ok = db.set_server_config(guild_id, GUILD_LOCALE_KEY, value or "auto")
-    _guild_locale_cache[guild_id] = value
+    if ok:
+        _guild_locale_cache[guild_id] = value
     return ok
 
 

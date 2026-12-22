@@ -1791,18 +1791,38 @@ def _sanitize_explore_save_data(payload, *, for_storage: bool) -> dict:
     return sanitized
 
 
+_save_data_lock = threading.Lock()
+
+
+class SaveConflict(Exception):
+    """A different client has already advanced this player's save."""
+
+
 def get_explore_save_data(user_id: int) -> tuple[bool, dict]:
     stored = get_user_data(0, user_id, EXPLORE_SAVE_DATA_KEY, None)
-    if stored is None:
-        return False, _empty_explore_save_data()
-    return True, _sanitize_explore_save_data(stored, for_storage=False)
+    if not isinstance(stored, dict):
+        return False, {**_empty_explore_save_data(), "revision": 0}
+    data = _sanitize_explore_save_data(stored, for_storage=False)
+    data["revision"] = _parse_optional_int(stored.get("revision")) or 0
+    return True, data
 
 
 def set_explore_save_data(user_id: int, payload) -> dict | None:
     sanitized = _sanitize_explore_save_data(payload, for_storage=True)
-    if set_user_data(0, user_id, EXPLORE_SAVE_DATA_KEY, sanitized):
-        return sanitized
-    return None
+    # Flask processes requests on multiple threads. Only the server advances the
+    # revision; older clients may still omit the precondition during rollout.
+    with _save_data_lock:
+        exists, previous = get_explore_save_data(user_id)
+        if isinstance(payload, dict) and "expected_revision" in payload:
+            if payload["expected_revision"] != previous["revision"]:
+                # A retry after a lost HTTP response may already be durable.
+                if exists and all(previous.get(k) == v for k, v in sanitized.items() if k != "updated_at"):
+                    return previous
+                raise SaveConflict
+        sanitized["revision"] = previous["revision"] + 1
+        if set_user_data(0, user_id, EXPLORE_SAVE_DATA_KEY, sanitized):
+            return sanitized
+        return None
 
 def get_space_tiles(guild_id: int) -> list[dict]:
     with db.get_connection() as conn:
@@ -3846,7 +3866,10 @@ def explore_my_save_data():
         })
 
     payload = request.get_json(silent=True) or {}
-    save_data = set_explore_save_data(user_id, payload)
+    try:
+        save_data = set_explore_save_data(user_id, payload)
+    except SaveConflict:
+        return jsonify({'success': False, 'error': t('explore.err.save_conflict')}), 409
     if save_data is None:
         return jsonify({'success': False, 'error': t('common.err.generic')}), 503
     return jsonify({
@@ -5082,8 +5105,8 @@ async def on_join(sid, data=None):
 
     # 加入房間後補發聊天歷史(只給自己)；從 Discord 來的訊息要看玩家在橋接頻道的權限
     history = _visible_chat_history(guild_id, uid)
-    if history:
-        await sio.emit("chat_history", {"guild_id": guild_id, "messages": history}, to=sid)
+    # An empty list also clears messages that are no longer visible after reconnect.
+    await sio.emit("chat_history", {"guild_id": guild_id, "messages": history}, to=sid)
 
     # 自動風琴：每次進空間都告訴他現在的狀態（大廳不算，_sync_space_music 會略過）
     await _sync_space_music(guild_id, sid=sid, force=True)

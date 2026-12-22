@@ -247,6 +247,14 @@ class WebResolutionTests(unittest.TestCase):
             self.assertFalse(i18n.set_user_locale(1, "en"))
         self.assertEqual(i18n.get_user_locale(1), "zh-TW")
 
+    def test_failed_guild_locale_write_does_not_poison_cache(self):
+        self.fake_db.set_server_config(1, i18n.GUILD_LOCALE_KEY, "en")
+        clear_i18n_caches()
+        self.assertEqual(i18n.get_guild_locale(1), "en")
+        with patch.object(self.fake_db, "set_server_config", return_value=False):
+            self.assertFalse(i18n.set_guild_locale(1, "ja"))
+        self.assertEqual(i18n.get_guild_locale(1), "en")
+
 
 class LookupTests(unittest.TestCase):
     def setUp(self):
