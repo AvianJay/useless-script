@@ -106,7 +106,11 @@ class AutoPublish(commands.GroupCog, name=app_commands.locale_str("autopublish",
             except Exception as e:
                 log(f"Failed to publish message: {e}", level=logging.ERROR, module_name="AutoPublish", guild=guild)
 
-asyncio.run(bot.add_cog(AutoPublish(bot)))
+
+async def setup(client: commands.Bot):
+    await client.add_cog(AutoPublish(client))
+
 
 if __name__ == "__main__":
+    asyncio.run(setup(bot))
     start_bot()

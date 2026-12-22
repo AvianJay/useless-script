@@ -8,6 +8,7 @@ import aiohttp
 import os
 import random
 from database import db
+from bot_updates import HOT_EXTENSIONS
 from globalenv import bot, start_bot, config
 import globalenv
 import traceback
@@ -57,7 +58,10 @@ log(f"Loading {len(modules)} module(s)...", module_name="all")
 # Import all modules to register their events and commands
 for module in modules:
     try:
-        __import__(module)
+        if module in HOT_EXTENSIONS:
+            asyncio.run(bot.load_extension(module))
+        else:
+            __import__(module)
         # print(f"[+] Module {module} loaded.")
         log(f"Module {module} loaded.", module_name="all")
     except Exception as e:

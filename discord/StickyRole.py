@@ -321,9 +321,12 @@ class StickyRole(commands.GroupCog,
             log(f"Failed to send the StickyRole log: {e}", level=logging.ERROR, module_name="StickyRole", guild=guild)
 
 
-asyncio.run(bot.add_cog(StickyRole(bot)))
+async def setup(client: commands.Bot):
+    await client.add_cog(StickyRole(client))
+
 
 if __name__ == "__main__":
     from globalenv import start_bot
+    asyncio.run(setup(bot))
     start_bot()
 

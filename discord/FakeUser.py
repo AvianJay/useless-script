@@ -1,7 +1,7 @@
 ﻿import discord
 from discord import app_commands
 from discord.ext import commands
-from globalenv import bot, get_server_config, set_server_config, get_user_data, set_user_data
+from globalenv import get_server_config, set_server_config, get_user_data, set_user_data
 from typing import Union
 from datetime import datetime, timezone
 from logger import log
@@ -248,8 +248,6 @@ class FakeUser(commands.Cog):
         log(f"{'Added' if added else 'Removed'} user {user} ({user.id}) {'to' if added else 'from'} the fake-user blacklist", module_name="FakeUser", user=interaction.user, guild=interaction.guild)
 
 
-asyncio.run(bot.add_cog(FakeUser(bot)))
-
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.default_permissions(manage_guild=True)
@@ -328,4 +326,7 @@ class FakeAdmin(commands.GroupCog, name=app_commands.locale_str("fake-admin", i1
             await interaction.response.send_message(t("fakeuser.msg.disabled"), ephemeral=True)
             log("Disabled the fake-user feature", module_name="FakeUser", user=interaction.user, guild=interaction.guild)
 
-asyncio.run(bot.add_cog(FakeAdmin(bot)))
+
+async def setup(client: commands.Bot):
+    await client.add_cog(FakeUser(client))
+    await client.add_cog(FakeAdmin(client))

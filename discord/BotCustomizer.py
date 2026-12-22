@@ -480,4 +480,6 @@ class BotCustomizer(commands.GroupCog, name=app_commands.locale_str("change", i1
             log(f"Error updating bio: {e}", module_name="BotCustomizer", user=interaction.user, guild=interaction.guild)
             traceback.print_exc()
 
-asyncio.run(bot.add_cog(BotCustomizer(bot)))
+
+async def setup(client: commands.Bot):
+    await client.add_cog(BotCustomizer(client))

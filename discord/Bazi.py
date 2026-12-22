@@ -10,13 +10,11 @@ Original https://github.com/Wolke/bazi-mingli/blob/main/scripts/bazi_calc.py
 
 from datetime import date
 from typing import Tuple, Dict, List, Optional
-import asyncio
 
 import discord
 from discord.ext import commands
 from discord import app_commands
 
-from globalenv import bot
 import i18n
 from i18n import t
 
@@ -919,5 +917,5 @@ class BaziCog(commands.Cog):
             )
 
 
-if __name__ != "__main__":
-    asyncio.run(bot.add_cog(BaziCog()))
+async def setup(client: commands.Bot):
+    await client.add_cog(BaziCog())

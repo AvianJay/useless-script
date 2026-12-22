@@ -3,6 +3,40 @@
 
 [邀請我的機器人awa](https://discord.com/oauth2/authorize?client_id=1048398804359061585)
 
+## Owner 熱／冷更新
+
+維持原本的啟動方式：在 `discord/` 下執行 `python all.py`。冷更新和 `!restart` 共用同一套流程：完成關閉前任務後執行 `restart_command`，再關閉舊 Bot。若未設定重啟指令，關閉後需手動啟動。
+
+以下以 `!` 為前綴，只有 owner 能用。**手動觸發**，不會在背景定期部署。
+
+| 指令 | 行為 |
+| --- | --- |
+| `!update check` | Fetch 上游，預覽 commit、更新方式和受影響的 extension 或需冷更新的原因，不改工作目錄。 |
+| `!update` | 自動選擇熱／冷更新。已是最新版且執行版本一致時不重啟。 |
+| `!update hot` | 僅允許熱更新；需要重啟時不套用。 |
+| `!update cold` / `!restart` | 檢查上游並強制重啟，即使沒有新 commit。 |
+| `!restart local` | 不抓取或合併 Git，直接以本機版本重啟。 |
+| `!shutdown` | 執行關閉任務後停止，不要求重啟。 |
+
+```mermaid
+flowchart TD
+    A[Fetch 並鎖定上游 commit] --> B[分析 discord/ 差異與 Python 語法]
+    B --> C{能否熱更新？}
+    C -->|可以| D[Fast-forward 並重載受影響的 extensions]
+    D --> F{連線、Cogs、指令及監聽器正常？}
+    F -->|成功| G[更新執行版本]
+    D -->|重載失敗| H[回滾 Git 與已重載的 extensions]
+    F -->|失敗| H
+    C -->|不行| E[確認新設定並 fast-forward]
+    E --> J[沿用 restart 的關閉前任務]
+    J --> I[執行 restart_command 並關閉舊 Bot]
+```
+
+- 僅從目前分支設定的可信上游部署；只有 fast-forward 且無已追蹤檔案的未提交變更時才套用。**Git 操作以整個 repo 為單位**，是否需重啟則依 `discord/` 判斷。抓取失敗、版本分歧、設定確認逾時不會先執行關閉任務。
+- `AutoPublish`、`Bazi`、`BotCustomizer`、`FakeUser`、`StickyRole` 已使用 extension。只有已載入且介面、裝飾器、初始化等不變的實作變更才可熱重載，不需重新同步斜線指令。測試、文件、單純版本號變動不需重載。其他模組、共用程式、語系、依賴與指令結構等變更保守走冷更新；依賴需另行安裝。
+- 新增可熱更新模組前，移除匯入時的註冊，改用 `async def setup(client)`，確認沒有外部持有的舊參照、背景服務或永久 View，再加入 `bot_updates.HOT_EXTENSIONS`。不要直接對舊模組呼叫 `importlib.reload()`。
+- 若回滾時 HEAD、分支或工作目錄已被更動，會停止自動回滾並提示原 commit。請人工核對並還原後再 `!restart local`。冷啟動失敗不會自動降版。
+
 ## 音樂節點
 
 使用 `lava-lyra~=2.2.4`，需要 Python ≥ 3.12、Lavalink ≥ 4.2.0 或 NodeLink ≥ 3.2.0。

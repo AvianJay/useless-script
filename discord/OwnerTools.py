@@ -1,8 +1,10 @@
 import ast
 import builtins
+from contextlib import suppress
 import io
 import json
 import subprocess
+import sys
 import traceback
 import discord
 import globalenv
@@ -16,8 +18,10 @@ import math
 import time
 import asyncio
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import UtilCommands
-import sys
+import bot_updates
+from bot_updates import GitCheckout, UpdateError
 
 
 APP_EMOJI_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "app-emojis"
@@ -139,17 +143,6 @@ def ansi_info(text: str):
     return ANSIText.color_text(text, ANSI.cyan)
 
 
-def ansi_muted(text: str):
-    return ANSIText.color_text(text, ANSI.white)
-
-
-def ansi_multiline(text: str, color: str):
-    lines = (text or "").splitlines()
-    if not lines:
-        return ANSIText.color_text("(no output)", color)
-    return "\n".join(ANSIText.color_text(line, color) for line in lines)
-
-
 def create_shutdowntask_message(data: list, tick: int):
     texts = []
     for task in data:
@@ -186,10 +179,6 @@ def format_config_value(value):
     return str(value)
 
 
-def summarize_config_value(value, limit: int = 220):
-    return truncate_codeblock_text(format_config_value(value), limit)
-
-
 def get_config_value_placeholder(default_value):
     if isinstance(default_value, bool):
         return "輸入 true / false"
@@ -219,13 +208,13 @@ def parse_config_value(raw_value: str, default_value):
         try:
             return int(raw_value)
         except ValueError as e:
-            raise ValueError(f"無法將值轉成整數：{e}") from e
+            raise ValueError("無法將值轉成整數。") from e
 
     if original_type is float:
         try:
             return float(raw_value)
         except ValueError as e:
-            raise ValueError(f"無法將值轉成數字：{e}") from e
+            raise ValueError("無法將值轉成數字。") from e
 
     if original_type is list:
         try:
@@ -254,7 +243,7 @@ def create_progress_message(header: str, tasks: list, tick: int, *extra_lines: s
     if task_text:
         sections.append(task_text)
     sections.extend(line for line in extra_lines if line)
-    return "```ansi\n" + "\n".join(sections) + "\n```"
+    return "```ansi\n" + truncate_codeblock_text("\n".join(sections), 1950) + "\n```"
 
 
 def evaluate_static_ast_node(node: ast.AST, context: dict):
@@ -281,8 +270,10 @@ def evaluate_static_ast_node(node: ast.AST, context: dict):
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
 
-def load_literal_from_module(module_path: Path, variable_name: str):
-    module_ast = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+def load_literal_from_module(module_path: Path, variable_name: str, *, source=None):
+    if source is None:
+        source = module_path.read_text(encoding="utf-8-sig")
+    module_ast = ast.parse(source, filename=str(module_path))
     context = {}
     for node in module_ast.body:
         if not isinstance(node, ast.Assign):
@@ -303,31 +294,6 @@ def load_literal_from_module(module_path: Path, variable_name: str):
     raise ValueError(f"{variable_name} not found in {module_path.name}")
 
 
-def run_git_pull():
-    try:
-        result = subprocess.run(
-            ["git", "pull", "--ff-only"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except Exception as e:
-        return False, f"git pull failed to start: {e}"
-
-    output_parts = []
-    if result.stdout.strip():
-        output_parts.append(result.stdout.strip())
-    if result.stderr.strip():
-        output_parts.append(result.stderr.strip())
-    if not output_parts:
-        output_parts.append("Already up to date.")
-
-    return result.returncode == 0, "\n".join(output_parts)
-
-
 def read_runtime_config():
     config_file = Path(globalenv.config_path)
     config_data = json.loads(config_file.read_text(encoding="utf-8"))
@@ -336,12 +302,14 @@ def read_runtime_config():
     return config_file, config_data
 
 
-def get_missing_config_entries():
+def get_missing_config_entries(source=None):
     try:
-        latest_default_config = load_literal_from_module(GLOBALENV_SOURCE_PATH, "default_config")
-        config_file, config_data = read_runtime_config()
+        latest_default_config = load_literal_from_module(GLOBALENV_SOURCE_PATH, "default_config", source=source)
+        if not isinstance(latest_default_config, dict):
+            raise ValueError("Invalid defaults")
+        _, config_data = read_runtime_config()
     except Exception as e:
-        return [], None, f"Could not inspect latest config state: {e}"
+        return [], None, type(e).__name__
 
     missing_entries = []
     for key, value in latest_default_config.items():
@@ -372,29 +340,37 @@ def apply_config_updates(new_values: dict, config_version=None):
     try:
         config_file, config_data = read_runtime_config()
     except Exception as e:
-        return [], f"Could not load config for writing: {e}"
+        return [], type(e).__name__
 
     added_keys = []
     for key, value in new_values.items():
         if key not in config_data:
             added_keys.append(key)
-        config_data[key] = value
+            config_data[key] = value
 
     if config_version is not None:
-        config_data["config_version"] = config_version
+        current = config_data.get("config_version")
+        if not isinstance(current, int) or current < config_version:
+            config_data["config_version"] = config_version
 
-    if not added_keys and not new_values and config_version is None:
+    if not added_keys and config_version is None:
         return [], None
 
+    # Never truncate the active file if serialization or writing fails.
+    temporary = None
     try:
-        config_file.write_text(
-            json.dumps(config_data, ensure_ascii=False, indent=4),
-            encoding="utf-8",
-        )
-        reload_config()
+        config_file = config_file.resolve()
+        with NamedTemporaryFile("w", encoding="utf-8", dir=config_file.parent, delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(config_data, output, ensure_ascii=False, indent=4)
+        temporary.replace(config_file)
     except Exception as e:
-        return [], f"Could not write config updates: {e}"
+        if temporary:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        return [], type(e).__name__
 
+    reload_config()
     return added_keys, None
 
 
@@ -410,6 +386,8 @@ def get_latest_full_version():
         git_commit_hash = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=REPO_ROOT,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -491,300 +469,202 @@ class RestartConfigReviewView(discord.ui.View):
         await interaction.response.send_modal(RestartConfigValueModal(self))
 
 
-def start_restart_process(command):
-    use_shell = isinstance(command, str)
-    popen_kwargs = {
-        "cwd": REPO_ROOT,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "shell": use_shell,
-        "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-    }
-    if sys.platform != "win32":
-        popen_kwargs["start_new_session"] = True
+_maintenance_lock = asyncio.Lock()
 
+
+def start_restart_process(command):
+    # Keep custom restart commands relative to the repository root.
+    cwd = REPO_ROOT
+    if command == "python all.py":
+        command = [sys.executable, "all.py"]
+        cwd = REPO_ROOT / "discord"
     try:
-        subprocess.Popen(command, **popen_kwargs)
-    except Exception as e:
-        return False, str(e)
+        subprocess.Popen(
+            command, cwd=cwd, shell=isinstance(command, str),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            start_new_session=sys.platform != "win32",
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        return False, type(exc).__name__
     return True, None
-    
+
+
+async def _progress(msg, header, *lines, tasks=(), tick=0):
+    # A deleted status message must not strand a partly shut-down bot.
+    try:
+        await msg.edit(
+            content=create_progress_message(header, tasks, tick, *lines),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (discord.HTTPException, OSError, asyncio.TimeoutError):
+        pass
+
+
+async def _review_config(ctx, msg, header, source):
+    missing, version, error = await asyncio.to_thread(get_missing_config_entries, source)
+    if error:
+        raise UpdateError("設定檢查失敗，已取消重啟。")
+
+    values = {}
+    for index, entry in enumerate(missing, 1):
+        key = entry["key"]
+        view = RestartConfigReviewView(ctx.author.id, key, entry["default"], msg)
+        await msg.edit(
+            content=create_progress_message(
+                header, [], 0,
+                ansi_warning(f"新增設定 {index}/{len(missing)}：{key} ({entry['type_name']})"),
+                ansi_info("[繼續] 套用預設值 / [修改數值] 自訂"),
+            ),
+            view=view, allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await view.wait()
+        await msg.edit(view=None)
+        if view.timed_out or view.used_default is None:
+            raise UpdateError("設定確認逾時，未套用更新，也未執行關閉任務。")
+        values[key] = view.selected_value
+    return values, version
+
+
+async def _graceful_close(msg, header, *, restart):
+    tasks = [{"name": func.__name__, "func": func, "status": "none"} for func in on_close_tasks]
+    for tick, task in enumerate(tasks):
+        func = task["func"]
+        task["status"] = "pending"
+        await _progress(msg, header, tasks=tasks, tick=tick)
+        # start_bot's finally drains any remaining hooks. Never run these twice.
+        if func not in on_close_tasks:
+            continue
+        on_close_tasks.remove(func)
+        start = time.perf_counter()
+        try:
+            await asyncio.wait_for(func(), timeout=120)
+            task["status"] = "done"
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            task["status"] = "error"
+            task["error"] = "CancelledError"
+        except Exception as exc:
+            task["status"] = "error"
+            task["error"] = type(exc).__name__
+            log(f"Pre-shutdown task {func.__name__} failed: {type(exc).__name__}",
+                level=logging.ERROR, module_name="OwnerTools")
+        task["time"] = time.perf_counter() - start
+
+    restart_command = config("restart_command") if restart else None
+    if restart_command:
+        await _progress(msg, header, ansi_info("正在執行重啟指令…"), tasks=tasks)
+        started, error = start_restart_process(restart_command)
+        if not started:
+            await _progress(msg, header, ansi_error(
+                f"無法啟動重啟指令（{error}）。關閉前任務已執行，請檢查設定後手動重啟。"
+            ), tasks=tasks)
+            return
+    elif restart:
+        await _progress(msg, header, ansi_warning("未設定 restart_command，關閉後請手動啟動。"), tasks=tasks)
+    else:
+        await _progress(msg, header, ansi_info("正在關閉連線。"), tasks=tasks)
+    await bot.close()
+
+
+async def _cold_update(ctx, msg, header, checkout, plan):
+    # Review the pinned revision *before* changing HEAD or stopping services.
+    source = None
+    if plan and plan.base != plan.target:
+        source = await asyncio.to_thread(checkout.source, plan.target, "discord/globalenv.py")
+    await _progress(msg, header, ansi_info("正在檢查設定…"))
+    values, version = await _review_config(ctx, msg, header, source)
+    if plan:
+        await asyncio.to_thread(checkout.advance, plan)
+    if values or version is not None:
+        _, error = apply_config_updates(values, config_version=version)
+        if error:
+            if plan:
+                try:
+                    await asyncio.to_thread(checkout.rollback, plan)
+                except UpdateError:
+                    raise UpdateError(f"設定儲存及回滾失敗，請人工檢查（原版本 {plan.base[:8]}）。") from None
+            raise UpdateError("設定儲存失敗，已取消重啟。")
+
+    latest = await asyncio.to_thread(get_latest_full_version)
+    header = f"{header}\n{UtilCommands.full_version} → {latest}\n正在執行關閉前任務…"
+    await _graceful_close(msg, header, restart=True)
+
+
+async def _update(ctx, msg, mode):
+    checkout = GitCheckout(REPO_ROOT)
+    if mode == "local":
+        await _cold_update(ctx, msg, "本機重啟（略過 Git 更新）", checkout, None)
+        return
+
+    plan = await asyncio.to_thread(checkout.plan, UtilCommands.git_commit_hash, set(bot.extensions))
+    commits = f"{plan.base[:8]} → {plan.target[:8]}"
+    if plan.base == plan.target and not plan.cold_reason and mode != "cold":
+        await _progress(msg, ansi_success(f"已是最新版本 {plan.base[:8]}，無需重啟。"))
+        return
+
+    if mode == "cold" or plan.cold_reason:
+        header = f"冷更新 {commits}：{plan.cold_reason or '指定重啟'}"
+        if mode in ("check", "hot"):
+            await _progress(msg, ansi_warning(header), "未套用變更。")
+            return
+        await _cold_update(ctx, msg, header, checkout, plan)
+        return
+
+    names = ", ".join(plan.extensions) or "無需重載 Cog"
+    header = f"熱更新 {commits}：{names}"
+    if mode == "check":
+        await _progress(msg, ansi_info(header), "未套用變更。")
+        return
+    await _progress(msg, header, ansi_info("正在套用更新並檢查 Bot、Cogs 與指令…"))
+    await bot_updates.apply_hot(bot, checkout, plan)
+    if plan.release:
+        UtilCommands.version = plan.release
+    UtilCommands.git_commit_hash = plan.target[:8]
+    UtilCommands.full_version = f"{UtilCommands.version} ({UtilCommands.git_commit_hash})"
+    await _progress(msg, header, ansi_success(f"健康檢查通過，已更新至 {UtilCommands.full_version}。"))
+
+
+async def _maintenance(ctx, mode):
+    if _maintenance_lock.locked() or bot.is_closed():
+        await ctx.send("已有更新或關閉作業進行中。")
+        return
+    async with _maintenance_lock:
+        if mode == "shutdown":
+            msg = await ctx.send("機器人正在關閉…")
+            await _graceful_close(msg, "正在執行關閉前任務…", restart=False)
+            return
+        msg = await ctx.send("正在檢查版本與更新方式…")
+        try:
+            await _update(ctx, msg, mode)
+        except UpdateError as error:
+            await _progress(msg, ansi_error(str(error)))
+
+
+@bot.command()
+@is_owner()
+async def update(ctx, *, mode: str = "auto"):
+    mode = mode.strip().lower()
+    if mode not in {"auto", "check", "hot", "cold"}:
+        await ctx.send("用法：update [auto|check|hot|cold]")
+        return
+    await _maintenance(ctx, mode)
+
+
+@bot.command(aliases=["res", "reboot"])
+@is_owner()
+async def restart(ctx, *, mode: str = ""):
+    if mode.strip().lower() not in {"", "local"}:
+        await ctx.send("用法：restart [local]")
+        return
+    await _maintenance(ctx, "local" if mode.strip() else "cold")
 
 
 @bot.command(aliases=["off", "exit", "q", "bye"])
 @is_owner()
 async def shutdown(ctx):
-    await ctx.send("機器人正在關閉...")
-    print("Shutting down...")
-    if on_close_tasks:
-        print("Running on_close tasks...")
-        closingtext = "正在執行關閉前任務...共 {} 項。\n".format(len(on_close_tasks))
-        msg = await ctx.send(f"```ansi\n{closingtext}\n```")
-        tasks = []
-        for task in on_close_tasks:
-            tasks.append({
-                "name": task.__name__,
-                "func": task,
-                "status": "none",
-                "time": None
-            })
-        tick = 0
-        for task in tasks:
-            task["status"] = "pending"
-            start_time = time.perf_counter()
-            corotask = asyncio.create_task(task["func"]())
-            while not corotask.done():
-                end_time = time.perf_counter()
-                task["time"] = end_time - start_time
-                await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-                tick += 1
-                await asyncio.sleep(0.25)
-            try:
-                corotask.result()
-                task["status"] = "done"
-            except Exception as e:
-                task["status"] = "error"
-                task["error"] = str(e)
-                log(f"Error running pre-shutdown task {task['name']}: {e}", level=logging.ERROR, module_name="OwnerTools")
-            end_time = time.perf_counter()
-            task["time"] = end_time - start_time
-            await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-            tick += 1
-            await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-    await bot.close()
-    
-@bot.command(aliases=["res", "reboot"])
-@is_owner()
-async def restart(ctx):
-    msg = await ctx.send("機器人正在重啟...")
-    print("Restarting...")
-    closingtext = "機器人正在重啟..."
-    tasks = []
-    tick = 0
-    if on_close_tasks:
-        print("Running on_close tasks...")
-        closingtext = "機器人正在重啟...\n正在執行關閉前任務...共 {} 項。\n".format(len(on_close_tasks))
-        await msg.edit(content=f"```ansi\n{closingtext}\n```")
-        tasks = []
-        for task in on_close_tasks:
-            tasks.append({
-                "name": task.__name__,
-                "func": task,
-                "status": "none",
-                "time": None
-            })
-        tick = 0
-        for task in tasks:
-            task["status"] = "pending"
-            start_time = time.perf_counter()
-            corotask = asyncio.create_task(task["func"]())
-            while not corotask.done():
-                end_time = time.perf_counter()
-                task["time"] = end_time - start_time
-                await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-                tick += 1
-                await asyncio.sleep(0.25)
-            try:
-                corotask.result()
-                task["status"] = "done"
-            except Exception as e:
-                task["status"] = "error"
-                task["error"] = str(e)
-                log(f"Error running pre-shutdown task {task['name']}: {e}", level=logging.ERROR, module_name="OwnerTools")
-            end_time = time.perf_counter()
-            task["time"] = end_time - start_time
-            await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-            tick += 1
-            await msg.edit(content=f"```ansi\n{closingtext}\n{create_shutdowntask_message(tasks, tick)}\n```")
-    await msg.edit(content=create_progress_message(closingtext, tasks, tick, ansi_info("> git pull")))
-    git_pull_ok, git_pull_output = run_git_pull()
-    git_pull_summary = truncate_codeblock_text(git_pull_output)
-
-    await msg.edit(
-        content=create_progress_message(
-            closingtext,
-            tasks,
-            tick,
-            ansi_info("> git pull"),
-            ansi_multiline(git_pull_summary, ANSI.white),
-            ansi_info("> Checking new config keys..."),
-        )
-    )
-    missing_config_entries, pending_config_version, config_sync_error = get_missing_config_entries()
-
-    config_summary_lines = []
-    applied_config_values = {}
-    if config_sync_error:
-        config_summary_lines.append(ansi_error(f"> Config check failed: {truncate_codeblock_text(config_sync_error, 300)}"))
-    elif missing_config_entries:
-        config_summary_lines.append(ansi_warning(f"> Found {len(missing_config_entries)} missing config key(s)."))
-        if pending_config_version is not None:
-            config_summary_lines.append(ansi_info(f"> Config version will be updated to {pending_config_version}."))
-
-        for index, entry in enumerate(missing_config_entries, start=1):
-            key = entry["key"]
-            default_value = entry["default"]
-            config_summary_lines.append(
-                ansi_warning(
-                    f"> Waiting for config {index}/{len(missing_config_entries)}: {key} ({entry['type_name']})"
-                )
-            )
-            config_summary_lines.append(ansi_muted(f"  default = {summarize_config_value(default_value)}"))
-            config_summary_lines.append(ansi_info("  choose: [繼續] 套用預設值 / [修改數值] 開啟 modal"))
-            await msg.edit(
-                content=create_progress_message(
-                    closingtext,
-                    tasks,
-                    tick,
-                    ansi_info("> git pull"),
-                    ansi_multiline(git_pull_summary, ANSI.white),
-                    ansi_info("> Checking new config keys..."),
-                    *config_summary_lines,
-                )
-            )
-
-            review_view = RestartConfigReviewView(ctx.author.id, key, default_value, msg)
-            await msg.edit(view=review_view)
-            await review_view.wait()
-            await msg.edit(view=None)
-
-            if review_view.timed_out or review_view.used_default is None:
-                await msg.edit(
-                    content=create_progress_message(
-                        closingtext,
-                        tasks,
-                        tick,
-                        ansi_info("> git pull"),
-                        ansi_multiline(git_pull_summary, ANSI.white),
-                        ansi_info("> Checking new config keys..."),
-                        *config_summary_lines,
-                        ansi_error("> Config review timed out. Restart cancelled."),
-                    ),
-                    view=None,
-                )
-                return
-
-            applied_config_values[key] = review_view.selected_value
-            action_label = "default" if review_view.used_default else "custom"
-            config_summary_lines.append(
-                ansi_success(f"  applied {key} ({action_label}) = {summarize_config_value(review_view.selected_value)}")
-            )
-
-        added_config_keys, config_apply_error = apply_config_updates(
-            applied_config_values,
-            config_version=pending_config_version,
-        )
-        if config_apply_error:
-            config_summary_lines.append(ansi_error(f"> Failed to save config updates: {truncate_codeblock_text(config_apply_error, 300)}"))
-            await msg.edit(
-                content=create_progress_message(
-                    closingtext,
-                    tasks,
-                    tick,
-                    ansi_info("> git pull"),
-                    ansi_multiline(git_pull_summary, ANSI.white),
-                    ansi_info("> Checking new config keys..."),
-                    *config_summary_lines,
-                    ansi_error("> Restart cancelled because config updates were not saved."),
-                ),
-                view=None,
-            )
-            return
-        else:
-            config_summary_lines.append(ansi_success(f"> Saved {len(added_config_keys)} new config key(s)."))
-    else:
-        if pending_config_version is not None:
-            _, config_apply_error = apply_config_updates({}, config_version=pending_config_version)
-            if config_apply_error:
-                config_summary_lines.append(ansi_error(f"> Failed to update config version: {truncate_codeblock_text(config_apply_error, 300)}"))
-                await msg.edit(
-                    content=create_progress_message(
-                        closingtext,
-                        tasks,
-                        tick,
-                        ansi_info("> git pull"),
-                        ansi_multiline(git_pull_summary, ANSI.white),
-                        ansi_info("> Checking new config keys..."),
-                        *config_summary_lines,
-                        ansi_error("> Restart cancelled because config version sync failed."),
-                    ),
-                    view=None,
-                )
-                return
-            else:
-                config_summary_lines.append(ansi_success(f"> Updated config version to {pending_config_version}."))
-        else:
-            config_summary_lines.append(ansi_success("> No missing config keys found."))
-
-    latest_full_version = get_latest_full_version()
-    if not git_pull_ok:
-        config_summary_lines.append(ansi_warning("> git pull did not complete successfully; continuing with the current checkout."))
-
-    await msg.edit(
-        content=create_progress_message(
-            closingtext,
-            tasks,
-            tick,
-            ansi_info("> git pull"),
-            ansi_multiline(git_pull_summary, ANSI.white),
-            ansi_info("> Checking new config keys..."),
-            *config_summary_lines,
-            ansi_info(f"Version: {UtilCommands.full_version} -> {latest_full_version}"),
-            ansi_info("> Restarting bot..."),
-        )
-    )
-
-    restart_command = config("restart_command")
-    if restart_command:
-        await msg.edit(
-            content=create_progress_message(
-                closingtext,
-                tasks,
-                tick,
-                ansi_info("> git pull"),
-                ansi_multiline(git_pull_summary, ANSI.white),
-                ansi_info("> Checking new config keys..."),
-                *config_summary_lines,
-                ansi_info(f"Version: {UtilCommands.full_version} -> {latest_full_version}"),
-                ansi_info("> Restarting bot..."),
-                ansi_info("> Running restart command..."),
-            )
-        )
-        started, error = start_restart_process(restart_command)
-        if not started:
-            await msg.edit(
-                content=create_progress_message(
-                    closingtext,
-                    tasks,
-                    tick,
-                    ansi_info("> git pull"),
-                    ansi_multiline(git_pull_summary, ANSI.white),
-                    ansi_info("> Checking new config keys..."),
-                    *config_summary_lines,
-                    ansi_info(f"Version: {UtilCommands.full_version} -> {latest_full_version}"),
-                    ansi_info("> Restarting bot..."),
-                    ansi_info("> Running restart command..."),
-                    ansi_error(f"Error: {truncate_codeblock_text(error, 300)}"),
-                )
-            )
-            return
-        sys.exit(0)
-    await msg.edit(
-        content=create_progress_message(
-            closingtext,
-            tasks,
-            tick,
-            ansi_info("> git pull"),
-            ansi_multiline(git_pull_summary, ANSI.white),
-            ansi_info("> Checking new config keys..."),
-            *config_summary_lines,
-            ansi_info(f"Version: {UtilCommands.full_version} -> {latest_full_version}"),
-            ansi_info("> Restarting bot..."),
-            ansi_warning("> No restart command configured. Please restart the bot manually."),
-        )
-    )
-    sys.exit(0)  # exit with code 0 to indicate successful restart
+    await _maintenance(ctx, "shutdown")
 
 
 @bot.command(aliases=["user", "u"])
