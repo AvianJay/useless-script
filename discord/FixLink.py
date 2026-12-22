@@ -1911,6 +1911,7 @@ class FixLink(commands.GroupCog, name=app_commands.locale_str("fixlink", i18n_ke
             channel_permissions.view_channel
             and can_send
             and channel_permissions.manage_messages
+            and channel_permissions.read_message_history
             and (not message.attachments or channel_permissions.attach_files)
             and parent_permissions.manage_webhooks
         )
@@ -2005,10 +2006,20 @@ class FixLink(commands.GroupCog, name=app_commands.locale_str("fixlink", i18n_ke
                     file.close()
         raise last_error or RuntimeError("Webhook send failed")
 
+    @staticmethod
+    def _source_version(message: discord.Message) -> tuple:
+        return (
+            message.content,
+            getattr(message, "edited_at", None),
+            tuple(a.id for a in getattr(message, "attachments", ())),
+        )
+
     async def replace_with_webhook(self, message: discord.Message, matches: list[LinkMatch]) -> bool:
+        """Return True when handled, including edits that invalidate the old matches."""
         if not self._can_webhook_replace(message):
             return False
-        content = message.content
+        version = self._source_version(message)
+        content = version[0]
         for match in reversed(matches):
             content = content[: match.start] + match.primary_url + content[match.end :]
         if not content or len(content) > 2000:
@@ -2038,7 +2049,7 @@ class FixLink(commands.GroupCog, name=app_commands.locale_str("fixlink", i18n_ke
                 clone = await clone.edit(view=delete_view)
             else:
                 clone = await clone.edit(
-                    content=message.content,
+                    content=version[0],
                     view=delete_view,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -2054,6 +2065,23 @@ class FixLink(commands.GroupCog, name=app_commands.locale_str("fixlink", i18n_ke
                 guild=message.guild,
             )
             return False
+        # Preview generation may take several seconds. The cached message is not
+        # authoritative, so read it again immediately before deleting anything.
+        try:
+            latest = await message.channel.fetch_message(message.id)
+            unchanged = self._source_version(latest) == version
+        except discord.HTTPException:
+            unchanged = False
+        if not unchanged:
+            try:
+                await clone.delete()
+            except discord.HTTPException as error:
+                log(
+                    f"Could not discard stale clone for message {message.id}: {type(error).__name__}",
+                    level=logging.WARNING, module_name="FixLink", guild=message.guild,
+                )
+            # Do not send a fallback reply with links from the obsolete message.
+            return True
         try:
             await message.delete()
             return True
@@ -2076,8 +2104,9 @@ class FixLink(commands.GroupCog, name=app_commands.locale_str("fixlink", i18n_ke
         config = self.get_config(message.guild.id)
         if not config["enabled"]:
             return
-        matches = await self.match_message(message.content, config)
-        if not matches:
+        version = self._source_version(message)
+        matches = await self.match_message(version[0], config)
+        if not matches or self._source_version(message) != version:
             return
         should_use_webhook = config["webhook_mode"] and (
             not config["webhook_only_with_tracker"]

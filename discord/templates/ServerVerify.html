@@ -3,6 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
+    {% if pending %}<meta http-equiv="refresh" content="2">{% endif %}
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ t('web.verify.page_title', name=bot.user.name) }}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -45,6 +46,11 @@
     <div class="container" style="max-width: 800px; margin-top: 2rem;">
         {% if error %}
         <h1 style="margin-bottom: 1.5rem; text-align: center;">{{ error }}</h1>
+        {% if retry %}
+        <p style="text-align: center;">
+            <a href="{{ url_for('server_verify', auth_token=request.args.get('auth_token'), retry=1) }}">{{ t('serverwebverify.web.msg.retry') }}</a>
+        </p>
+        {% endif %}
         {% else %}
         <h1 id="pptitle" style="margin-bottom: 1.5rem; text-align: center;">{{ t('web.verify.title', guild=guild_name) }}</h1>
         <div style="background-color: var(--bg-secondary); padding: 2rem; border-radius: 8px;">

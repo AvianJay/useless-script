@@ -67,6 +67,7 @@
         "owner_still_here": "❌ オーナーの {owner} がまだチャンネルにいます。`/music session transfer` で譲渡してもらってください",
         "panel_expired": "⌛ このプレイヤーパネルは古くなっています。最新のパネルか `/music now-playing` を使ってください",
         "pause_failed": "❌ 一時停止に失敗しました: {error}",
+        "jump_failed": "❌ 指定した曲を再生できませんでした。曲はスキップされていません。",
         "previous_failed": "❌ 前の曲を再生できませんでした",
         "queue_empty": "❌ キューは空です",
         "queue_full": "❌ キューがいっぱいです（上限 {limit} 曲）",

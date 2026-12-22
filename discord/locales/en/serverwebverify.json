@@ -162,9 +162,12 @@
             "no_user_info": "Couldn't get your Discord account info. Please make sure you've authorized the app to access your account info.",
             "not_a_member": "You're not a member of this server. Please join the server first before verifying.",
             "not_configured": "This server hasn't set up web verification. Please contact a server admin.",
+            "release_failed": "You passed verification, but we couldn't confirm that server restrictions were lifted. Try again or contact a server admin if you still can't get in.",
             "verify_failed": "Verification failed. Error codes: {codes}"
         },
         "msg": {
+            "release_pending": "You passed verification. We're checking your server access. This page will refresh automatically.",
+            "retry": "Verify again",
             "verify_success": "Verification successful! You can now return to the server."
         }
     },

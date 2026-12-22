@@ -66,6 +66,7 @@
         "owner_still_here": "❌ 擁有者 {owner} 還在頻道裡，請他用 `/music session transfer` 轉交",
         "panel_expired": "⌛ 這個播放面板已失效，請使用最新的面板或 `/music now-playing`",
         "pause_failed": "❌ 暫停出錯: {error}",
+        "jump_failed": "❌ 無法跳至指定歌曲，未跳過隊列中的歌曲。",
         "previous_failed": "❌ 無法播放上一首歌",
         "queue_empty": "❌ 播放隊列為空",
         "queue_full": "❌ 隊列已滿（上限 {limit} 首）",

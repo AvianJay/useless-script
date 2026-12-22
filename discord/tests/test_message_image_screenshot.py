@@ -5,13 +5,50 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
 import MessageImage
+
+
+class BrowserMonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_launch_failure_reconnect_and_shutdown(self):
+        ready = asyncio.Event()
+        disconnected = SimpleNamespace(is_connected=MagicMock(side_effect=[True, False]), close=AsyncMock())
+        active = SimpleNamespace(is_connected=lambda: True, close=AsyncMock())
+        launch = AsyncMock(side_effect=[RuntimeError("fixture"), disconnected, active])
+        manager = MagicMock()
+        manager.__aenter__.return_value = SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+
+        async def wait(_delay):
+            if MessageImage.browser is active:
+                ready.set()
+                await asyncio.Event().wait()
+
+        with (
+            patch.object(MessageImage, "async_playwright", return_value=manager),
+            patch.object(MessageImage, "log") as log,
+            patch.object(MessageImage.asyncio, "sleep", side_effect=wait),
+        ):
+            try:
+                await MessageImage.setup_browser()
+                first_task = MessageImage._browser_task
+                await MessageImage.setup_browser()
+                self.assertIs(first_task, MessageImage._browser_task)
+                await asyncio.wait_for(ready.wait(), timeout=2)
+                self.assertIs(MessageImage.browser, active)
+                self.assertEqual(launch.await_count, 3)
+                self.assertIn("unavailable", log.call_args_list[0].args[0])
+            finally:
+                await MessageImage._shutdown_browser()
+            self.assertEqual(manager.__aexit__.await_count, 3)
+            disconnected.close.assert_awaited_once()
+            active.close.assert_awaited_once()
+            self.assertIsNone(MessageImage.browser)
+            self.assertTrue(first_task.done())
 
 
 class ScreenshotMessageCollectionTests(unittest.IsolatedAsyncioTestCase):

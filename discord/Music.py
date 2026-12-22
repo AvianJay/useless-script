@@ -4074,9 +4074,26 @@ class Music(commands.GroupCog,
             index = self._resolve_queue_index(session, position=position, track=track)
             if index is None or session.closing:
                 return self._position_error(session, track)
-            skipped = session.queue.pop_front(index)
-            chosen = session.queue.get()
+            prefix = session.queue.peek(index + 1)
+            chosen = prefix[-1]
             current = getattr(player, "current", None)
+            failures = session.consecutive_failures
+            if not await self._play_track(guild, player, session, chosen):
+                # A failed manual jump is not a failure of the automatic queue.
+                session.consecutive_failures = failures
+                self._schedule_panel(guild.id)
+                return _fail("failed", t("music.err.jump_failed"))
+
+            # Queue edits intentionally don't acquire the playback lock. If a
+            # user reordered/cleared it during play(), don't drop unrelated tracks.
+            if len(session.queue) > index and all(a is b for a, b in zip(prefix, session.queue)):
+                skipped = session.queue.pop_front(index)
+                session.queue.get()
+            else:
+                skipped = []
+                chosen_index = session.queue.index_of(chosen)
+                if chosen_index >= 0:
+                    session.queue.remove_at(chosen_index)
             if current is not None:
                 self._push_history(session, current)
             if session.loop_mode == LoopMode.QUEUE:
@@ -4084,8 +4101,6 @@ class Music(commands.GroupCog,
                     session.queue.add(current)
                 session.queue.extend(skipped)
             session.consecutive_failures = 0
-            if not await self._play_track(guild, player, session, chosen):
-                await self._play_next(guild, player, session)
         self._schedule_panel(guild.id)
         return Reply(content=t("music.msg.jumped", title=_track_title(chosen), count=len(skipped)), refresh=True)
 

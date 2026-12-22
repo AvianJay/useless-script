@@ -194,9 +194,10 @@ def normalize_state(raw: Any) -> dict[str, dict[str, Any]]:
         if not str(raw_channel_id).isdigit() or not isinstance(raw_state, dict):
             continue
         state: dict[str, Any] = {}
-        message_id = raw_state.get("message_id")
-        if message_id is not None and str(message_id).isdigit():
-            state["message_id"] = int(message_id)
+        for key in ("message_id", "previous_message_id"):
+            message_id = raw_state.get(key)
+            if message_id is not None and str(message_id).isdigit():
+                state[key] = int(message_id)
         try:
             state["last_sent_at"] = float(raw_state.get("last_sent_at", 0) or 0)
         except (TypeError, ValueError):
@@ -505,12 +506,12 @@ class StickyMessage(commands.GroupCog,
             raise ValueError(t("stickymessage.err.missing_perms"))
 
         async with self._api_lock:
-            state = self.get_state(guild_id)
-            channel_state = state.get(str(channel_id), {})
-            await self._delete_previous(channel, channel_state.get("message_id"))
-            channel_state.pop("message_id", None)
-            state[str(channel_id)] = channel_state
-            self.save_state(guild_id, state)
+            key = str(channel_id)
+            current = self.get_state(guild_id).get(key, {})
+            # Finish an interrupted cleanup before creating another duplicate.
+            # The currently tracked message stays visible throughout the send.
+            if current.get("previous_message_id"):
+                await self._delete_previous(channel, current["previous_message_id"])
 
             allowed_mentions = (
                 ALL_MENTIONS
@@ -519,12 +520,29 @@ class StickyMessage(commands.GroupCog,
             )
             sent = await self._send_with_retry(channel, entry["content"], allowed_mentions)
             state = self.get_state(guild_id)
-            state[str(channel_id)] = {
+            old_id = state.get(key, {}).get("message_id")
+            replacement = {
                 "message_id": sent.id,
                 "last_sent_at": time.time(),
                 "content_digest": content_digest(entry["content"]),
             }
-            self.save_state(guild_id, state)
+            if old_id:
+                replacement["previous_message_id"] = old_id
+            if not self.save_state(guild_id, {**state, key: replacement}):
+                # The old ID is still authoritative, so roll back just the new post.
+                await self._delete_previous(channel, sent.id)
+                raise ValueError(t("stickymessage.err.save_failed"))
+            if old_id:
+                try:
+                    await self._delete_previous(channel, old_id)
+                except discord.HTTPException:
+                    log(f"Sticky cleanup pending for channel {channel_id}",
+                        level=logging.WARNING, module_name="StickyMessage")
+                else:
+                    state = self.get_state(guild_id)
+                    if state.get(key, {}).get("previous_message_id") == old_id:
+                        state[key].pop("previous_message_id")
+                        self.save_state(guild_id, state)
             return sent
 
     async def remove_published_message(self, guild_id: int, channel_id: int) -> None:
@@ -534,24 +552,25 @@ class StickyMessage(commands.GroupCog,
                 await task
             except asyncio.CancelledError:
                 pass
-        guild = self.bot.get_guild(guild_id)
-        state = self.get_state(guild_id)
-        channel_state = state.pop(str(channel_id), None)
-        self.save_state(guild_id, state)
-        if guild is None or not channel_state:
-            return
-        channel = guild.get_channel(channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            return
-        try:
-            async with self._api_lock:
-                await self._delete_previous(channel, channel_state.get("message_id"))
-        except (discord.Forbidden, discord.HTTPException) as error:
-            log(
-                f"Failed to remove the previous sticky message ({channel_id}): {error}",
-                level=logging.WARNING,
-                module_name="StickyMessage",
-            )
+        async with self._api_lock:
+            guild = self.bot.get_guild(guild_id)
+            channel_state = self.get_state(guild_id).get(str(channel_id))
+            if guild is None or not channel_state:
+                return
+            channel = guild.get_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                return
+            try:
+                for key in ("previous_message_id", "message_id"):
+                    if channel_state.get(key):
+                        await self._delete_previous(channel, channel_state[key])
+            except discord.HTTPException as error:
+                log(f"Failed to remove sticky message ({channel_id}): {error}",
+                    level=logging.WARNING, module_name="StickyMessage")
+                return
+            state = self.get_state(guild_id)
+            state.pop(str(channel_id), None)
+            self.save_state(guild_id, state)
 
     async def apply_config(
         self,
@@ -658,11 +677,13 @@ class StickyMessage(commands.GroupCog,
             return
         state = self.get_state(payload.guild_id)
         channel_state = state.get(str(payload.channel_id))
-        if not channel_state or channel_state.get("message_id") != payload.message_id:
+        if not channel_state:
             return
-        channel_state.pop("message_id", None)
-        state[str(payload.channel_id)] = channel_state
-        self.save_state(payload.guild_id, state)
+        for key in ("message_id", "previous_message_id"):
+            if channel_state.get(key) == payload.message_id:
+                channel_state.pop(key)
+                self.save_state(payload.guild_id, state)
+                break
 
     async def _respond_error(self, interaction: discord.Interaction, error: Exception) -> None:
         message = str(error) or t("stickymessage.err.generic")

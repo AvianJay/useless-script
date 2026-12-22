@@ -29,6 +29,7 @@ import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from economy_integrity import read_user_value, write_user_value
 from casino_service import CasinoError, default_casino_service, init_casino_tables
 import atexit
 import explore_metrics
@@ -1285,6 +1286,16 @@ def get_user_level(user_id: int) -> int:
     return xp_to_level(get_user_xp(user_id))
 
 
+def _add_xp_in(conn, user_id: int, amount: int) -> tuple[int, int, bool]:
+    """The caller owns a write transaction, shared with the quest payout if applicable."""
+    old_xp = max(0, int(read_user_value(conn, 0, user_id, EXPLORE_XP_KEY, 0) or 0))
+    new_xp = old_xp + amount
+    if amount:
+        write_user_value(conn, 0, user_id, EXPLORE_XP_KEY, new_xp)
+    level = xp_to_level(new_xp)
+    return new_xp, level, level > xp_to_level(old_xp)
+
+
 def add_user_xp(user_id: int, amount: int, *, source: str | None = None, cooldown: float = 0.0) -> tuple[int, int, bool]:
     """
     Add XP with an optional per-source cooldown.
@@ -1296,21 +1307,29 @@ def add_user_xp(user_id: int, amount: int, *, source: str | None = None, cooldow
         xp = get_user_xp(user_id)
         return xp, xp_to_level(xp), False
 
+    reserved_at = None
     if source and cooldown > 0:
-        now = time.time()
         with _xp_lock:
+            now = time.time()
             per_user = _xp_cooldowns.setdefault(uid, {})
-            if now - per_user.get(source, 0.0) < cooldown:
-                xp = get_user_xp(user_id)
-                return xp, xp_to_level(xp), False
-            per_user[source] = now
+            if now - per_user.get(source, 0.0) >= cooldown:
+                per_user[source] = reserved_at = now
+        if reserved_at is None:
+            xp = get_user_xp(user_id)
+            return xp, xp_to_level(xp), False
 
-    old_xp = get_user_xp(user_id)
-    new_xp = old_xp + amount
-    set_user_data(0, user_id, EXPLORE_XP_KEY, new_xp)
-    old_level = xp_to_level(old_xp)
-    new_level = xp_to_level(new_xp)
-    return new_xp, new_level, new_level > old_level
+    try:
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return _add_xp_in(conn, user_id, amount)
+    except Exception as exc:
+        if reserved_at is not None:
+            with _xp_lock:
+                if per_user.get(source) == reserved_at:
+                    per_user.pop(source, None)
+        log(f"Explore XP write failed: {type(exc).__name__}", level=logging.WARNING, module_name="Explore")
+        xp = get_user_xp(user_id)
+        return xp, xp_to_level(xp), False
 
 
 async def _broadcast_level_up(guild_id: str, user_id: str, level: int) -> None:
@@ -1552,11 +1571,14 @@ def _quest_description(quest: dict, *, locale: str | None = None) -> str:
     return t(quest["description"], locale=locale)
 
 
-def get_user_completed_quests(user_id: int) -> set[str]:
-    raw = get_user_data(0, user_id, EXPLORE_QUESTS_KEY, [])
+def _known_quests(raw) -> set[str]:
     if not isinstance(raw, list):
         return set()
     return {str(q) for q in raw if str(q) in QUEST_CATALOG}
+
+
+def get_user_completed_quests(user_id: int) -> set[str]:
+    return _known_quests(get_user_data(0, user_id, EXPLORE_QUESTS_KEY, []))
 
 
 def _quest_prerequisites_met(quest_id: str, completed: set[str]) -> bool:
@@ -1583,42 +1605,31 @@ def complete_user_quest(user_id: int, quest_id: str) -> tuple[bool, str | dict]:
     reward_coins = int(quest.get("reward_coins") or 0)
     reward_xp = int(quest.get("reward_xp") or 0)
 
-    # Pay first (atomically), then persist completion. A failed payout leaves the quest
-    # claimable instead of silently losing the reward; the lock stops a double claim.
-    with _reward_lock:
-        completed = get_user_completed_quests(user_id)
-        if quest_id in completed:
-            return False, t("explore.err.quest_already_completed")
-        if not _quest_prerequisites_met(quest_id, completed):
-            return False, t("explore.err.quest_prerequisites_not_met")
+    # One transaction for completion, coins and XP. No compensating payment if
+    # one write fails, and concurrent chat/emote increments see the committed XP.
+    coins_awarded = 0
+    try:
+        with _reward_lock, closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            completed = _known_quests(read_user_value(conn, 0, user_id, EXPLORE_QUESTS_KEY, []))
+            if quest_id in completed:
+                return False, t("explore.err.quest_already_completed")
+            if not _quest_prerequisites_met(quest_id, completed):
+                return False, t("explore.err.quest_prerequisites_not_met")
 
-        coins_awarded = 0
-        if reward_coins > 0 and _economy_available:
-            try:
+            if reward_coins > 0 and _economy_available:
                 paid, _before, _after = _economy_mod.mutate_balance_atomic(
-                    _economy_mod.GLOBAL_GUILD_ID, user_id, reward_coins,
+                    _economy_mod.GLOBAL_GUILD_ID, user_id, reward_coins, connection=conn,
                 )
-            except Exception as e:
-                log(f"Quest coin reward failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
-                paid = False
-            if not paid:
-                return False, t("explore.err.quest_reward_failed")
-            coins_awarded = reward_coins
-
-        completed.add(quest_id)
-        try:
-            persisted = set_user_data(0, user_id, EXPLORE_QUESTS_KEY, sorted(completed)) is not False
-        except Exception as e:
-            log(f"Quest completion write failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
-            persisted = False
-        if not persisted:
-            # Take the payout back so the quest can be claimed exactly once later.
-            if coins_awarded:
-                try:
-                    _economy_mod.mutate_balance_atomic(_economy_mod.GLOBAL_GUILD_ID, user_id, -coins_awarded)
-                except Exception as e:
-                    log(f"Quest reward rollback failed for user {user_id}: {e}", level=logging.ERROR, module_name="Explore")
-            return False, t("explore.err.quest_reward_failed")
+                if not paid:
+                    raise RuntimeError("Quest payout declined")
+                coins_awarded = reward_coins
+            completed.add(quest_id)
+            write_user_value(conn, 0, user_id, EXPLORE_QUESTS_KEY, sorted(completed))
+            xp, level, leveled_up = _add_xp_in(conn, user_id, reward_xp)
+    except Exception as exc:
+        log(f"Quest reward transaction failed: {type(exc).__name__}", level=logging.WARNING, module_name="Explore")
+        return False, t("explore.err.quest_reward_failed")
 
     if coins_awarded:
         try:
@@ -1629,13 +1640,6 @@ def complete_user_quest(user_id: int, quest_id: str) -> tuple[bool, str | dict]:
             )
         except Exception as e:
             log(f"Quest transaction log failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
-
-    try:
-        xp, level, leveled_up = add_user_xp(user_id, reward_xp)
-    except Exception as e:
-        log(f"Quest XP reward failed for user {user_id}: {e}", level=logging.WARNING, module_name="Explore")
-        xp = get_user_xp(user_id)
-        level, leveled_up = xp_to_level(xp), False
 
     return True, {
         "quest_id": str(quest_id),
@@ -1695,11 +1699,17 @@ def _parse_optional_int(value) -> int | None:
 
 
 def _remove_user_from_space(guild_id: str | None, user_id: str | None) -> bool:
+    """Drop player state only after the last session in this room has detached."""
     if not guild_id or not user_id:
         return False
 
     removed = False
-    with _presence_lock:
+    with _session_lock, _presence_lock:
+        # A reconnect can overlap the previous socket, and the same user can
+        # have another tab in this room. socket_sessions is authoritative.
+        if any(sess.get("guild_id") == guild_id and str(sess.get("user_id")) == user_id
+               for sess in socket_sessions.values()):
+            return False
         presence = space_presence.get(guild_id)
         if presence and user_id in presence:
             presence.remove(user_id)
@@ -1788,10 +1798,11 @@ def get_explore_save_data(user_id: int) -> tuple[bool, dict]:
     return True, _sanitize_explore_save_data(stored, for_storage=False)
 
 
-def set_explore_save_data(user_id: int, payload) -> dict:
+def set_explore_save_data(user_id: int, payload) -> dict | None:
     sanitized = _sanitize_explore_save_data(payload, for_storage=True)
-    set_user_data(0, user_id, EXPLORE_SAVE_DATA_KEY, sanitized)
-    return sanitized
+    if set_user_data(0, user_id, EXPLORE_SAVE_DATA_KEY, sanitized):
+        return sanitized
+    return None
 
 def get_space_tiles(guild_id: int) -> list[dict]:
     with db.get_connection() as conn:
@@ -3836,6 +3847,8 @@ def explore_my_save_data():
 
     payload = request.get_json(silent=True) or {}
     save_data = set_explore_save_data(user_id, payload)
+    if save_data is None:
+        return jsonify({'success': False, 'error': t('common.err.generic')}), 503
     return jsonify({
         'success': True,
         **save_data,
@@ -5000,18 +5013,25 @@ async def on_join(sid, data=None):
 
     if previous_guild_id and previous_guild_id != guild_id:
         await sio.leave_room(sid, previous_guild_id)
+        with _session_lock:
+            if socket_sessions.get(sid) is not sess or sess.get("guild_id") != previous_guild_id:
+                return
+            sess["guild_id"] = None
         if _remove_user_from_space(previous_guild_id, uid):
             await sio.emit("user_left", {"guild_id": previous_guild_id, "user_id": uid}, room=previous_guild_id, skip_sid=sid)
             await _touch_visit_later(previous_guild_id, uid)
 
     with _session_lock:
-        if sid in socket_sessions:
-            socket_sessions[sid]["guild_id"] = guild_id
-            _metrics_switch_map(socket_sessions[sid], map_id)
+        if socket_sessions.get(sid) is not sess or sess.get("guild_id") not in (None, guild_id):
+            return
+        sess["guild_id"] = guild_id
+        _metrics_switch_map(sess, map_id)
 
     await sio.enter_room(sid, guild_id)
 
-    with _presence_lock:
+    with _session_lock, _presence_lock:
+        if socket_sessions.get(sid) is not sess or sess.get("guild_id") != guild_id:
+            return  # disconnected or left while enter_room was in flight
         space_presence.setdefault(guild_id, set()).add(uid)
         players = space_players.setdefault(guild_id, {})
         previous_state = players.get(uid, {})
@@ -5099,10 +5119,11 @@ async def on_leave(sid, data=None):
     uid = sess.get("user_id")
 
     await sio.leave_room(sid, guild_id)
-    removed = _remove_user_from_space(guild_id, str(uid))
     with _session_lock:
-        if sid in socket_sessions and str(socket_sessions[sid].get("guild_id") or "") == guild_id:
-            socket_sessions[sid]["guild_id"] = None
+        if socket_sessions.get(sid) is not sess or sess.get("guild_id") != guild_id:
+            return
+        sess["guild_id"] = None
+    removed = _remove_user_from_space(guild_id, str(uid))
 
     await sio.emit("left", {"guild_id": guild_id, "user_id": uid}, to=sid)
     if removed:
@@ -5641,7 +5662,7 @@ async def on_emote(sid, data=None):
         per_user["emote_rate"] = now
 
     _mark_space_active(guild_id, uid, now)
-    add_user_xp(int(uid), EMOTE_XP_AMOUNT, source="emote", cooldown=EMOTE_XP_COOLDOWN_SECONDS)
+    await asyncio.to_thread(add_user_xp, int(uid), EMOTE_XP_AMOUNT, source="emote", cooldown=EMOTE_XP_COOLDOWN_SECONDS)
 
     await sio.emit(
         "user_emote",
@@ -5878,7 +5899,9 @@ async def on_chat_send(sid, data=None):
     _mark_space_active(guild_id, uid, now)
     filtered_text, was_filtered = filter_chat_text(text, guild_id)
 
-    _xp, level, leveled_up = add_user_xp(int(uid), CHAT_XP_AMOUNT, source="chat", cooldown=CHAT_XP_COOLDOWN_SECONDS)
+    _xp, level, leveled_up = await asyncio.to_thread(
+        add_user_xp, int(uid), CHAT_XP_AMOUNT, source="chat", cooldown=CHAT_XP_COOLDOWN_SECONDS,
+    )
 
     message = _make_chat_message(guild_id, uid, username, filtered_text, source="game", level=level)
     message["filtered"] = was_filtered

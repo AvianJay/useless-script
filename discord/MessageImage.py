@@ -11,7 +11,7 @@ import discord
 import aiohttp
 from discord.ext import commands
 from discord import app_commands
-from globalenv import bot, start_bot, on_ready_tasks, modules, get_command_mention, config, get_server_config, set_server_config
+from globalenv import bot, start_bot, on_ready_tasks, on_close_tasks, modules, get_command_mention, config, get_server_config, set_server_config
 from playwright.async_api import async_playwright
 import asyncio
 import chat_exporter
@@ -1810,23 +1810,48 @@ class EnhancedWhatIsThisGuyTalkingView(UpvoteView):
 
 
 browser = None
+_browser_task: asyncio.Task | None = None
+
+
+async def _browser_monitor():
+    global browser
+    while True:
+        try:
+            async with async_playwright() as playwright:
+                active = await playwright.chromium.launch()
+                try:
+                    if not active.is_connected():
+                        raise RuntimeError("Browser disconnected during launch")
+                    browser = active
+                    log("Playwright browser started", module_name="MessageImage")
+                    while active.is_connected():
+                        await asyncio.sleep(60)
+                    log("Playwright browser disconnected", module_name="MessageImage", level=logging.WARNING)
+                finally:
+                    browser = None
+                    await active.close()
+        except Exception as error:
+            log(f"Browser unavailable ({type(error).__name__}); retrying in 60s",
+                module_name="MessageImage", level=logging.ERROR)
+            await asyncio.sleep(60)
+
 
 async def setup_browser():
-    global browser
-    playwright = await async_playwright().start()
-    try:
-        browser = await playwright.chromium.launch()
-    except Exception as e:
-        log(f"Failed to launch browser: {e}", module_name="MessageImage", level=logging.ERROR)
-    log("Playwright browser started", module_name="MessageImage")
-    while True:
-        await asyncio.sleep(60)
-        if not browser.is_connected():
-            log("Playwright browser disconnected, restarting...", module_name="MessageImage", level=logging.WARNING)
-            browser = await playwright.chromium.launch()
-            log("Playwright browser restarted", module_name="MessageImage")
+    global _browser_task
+    if _browser_task is None or _browser_task.done():
+        _browser_task = asyncio.create_task(_browser_monitor(), name="messageimage-browser")
+
+
+async def _shutdown_browser():
+    global _browser_task
+    if _browser_task is not None:
+        _browser_task.cancel()
+        await asyncio.gather(_browser_task, return_exceptions=True)
+        _browser_task = None
+
 
 on_ready_tasks.append(setup_browser)
+on_close_tasks.add(_shutdown_browser)
 
 async def load_whatisthisguytalking_images():
     global whatisthisguytalking_media, whatisthisguytalking_images

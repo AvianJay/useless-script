@@ -28,6 +28,7 @@ finally:
 
 import database
 import discord
+import economy_integrity
 import explore_metrics
 from PIL import Image as PILImage
 
@@ -44,9 +45,14 @@ class FakeEconomy:
         self.fail = False
         self.transactions = []
 
-    def mutate_balance_atomic(self, guild_id, user_id, delta):
+    def mutate_balance_atomic(self, guild_id, user_id, delta, *, connection=None):
         if self.fail:
             raise RuntimeError("database is locked")
+        if connection is not None:
+            # Exercise the shared SQLite transaction, including rollback of the payout.
+            return economy_integrity.mutate_balance_atomic(
+                database.db.db_path, guild_id, user_id, delta, connection=connection,
+            )
         before = self.balances.get(user_id, 0.0)
         after = before + delta
         if after < 0:
@@ -269,6 +275,52 @@ class JoinTests(ExploreBackendTestCase):
         self.assertEqual(Explore.space_players, {})
         self.assertEqual(self.emitted("joined"), [])
 
+    async def test_disconnect_during_room_entry_cannot_restore_a_ghost_player(self):
+        sid = self.add_session(room=None)
+
+        async def disconnect_before_entry_finishes(sid, room):
+            await Explore.disconnect(sid)
+
+        Explore.sio.enter_room.side_effect = disconnect_before_entry_finishes
+        await Explore.on_join(sid, {"guild_id": "world"})
+        self.assertFalse(Explore.space_presence)
+        self.assertFalse(Explore.space_players)
+        self.assertFalse(self.emitted("joined"))
+
+    async def test_only_last_socket_departure_removes_player(self):
+        for departure in ("disconnect", "leave", "switch", "evict"):
+            with self.subTest(departure=departure):
+                old = self.add_session("old", "42", room=None)
+                current = self.add_session("current", "42", room=None)
+                with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                        patch.object(Explore, "_refresh_socket_membership", return_value=({"111"}, True)), \
+                        patch.object(Explore, "_get_chat_bridge_channel", return_value=None):
+                    for sid in (old, current):
+                        await Explore.on_join(sid, {"guild_id": "111", "map_id": 2})
+                player = Explore.space_players["111"]["42"]
+                self.emit.reset_mock()
+                if departure == "disconnect":
+                    await Explore.disconnect(old)
+                elif departure == "leave":
+                    await Explore.on_leave(old)
+                elif departure == "switch":
+                    await Explore.on_join(old, {"guild_id": "world"})
+                else:
+                    await Explore._evict_from_space(old, "111", {"message": "Forbidden"})
+                self.assertFalse(self.emitted("user_left"))
+                self.assertEqual(Explore.space_presence["111"], {"42"})
+                await Explore.on_move(current, {"map_id": 2, "x": 4, "y": 5})
+                self.assertIs(Explore.space_players["111"]["42"], player)
+                self.assertTrue(player["member"])
+                self.assertEqual(player["x"], 4)
+                await Explore.disconnect(current)
+                self.assertNotIn("111", Explore.space_presence)
+                self.assertNotIn("111", Explore.space_players)
+                self.assertEqual(len(self.emitted("user_left")), 1)
+                if departure == "switch":
+                    self.assertEqual(Explore.space_presence["world"], {"42"})
+                await Explore.disconnect(old)
+
     async def test_non_member_cannot_join_private_space(self):
         sid = self.add_session(room=None)
         server = dict(self.SERVER, is_public=False)
@@ -286,6 +338,9 @@ class QuestRewardTests(ExploreBackendTestCase):
     def reward(self):
         return int(Explore.QUEST_CATALOG[self.QUEST]["reward_coins"])
 
+    def balance(self):
+        return database.db.get_user_data(42, 0, "economy_balance", 0)
+
     async def test_failed_payout_leaves_the_quest_claimable(self):
         self.economy.fail = True
         ok, _error = Explore.complete_user_quest(42, self.QUEST)
@@ -296,30 +351,60 @@ class QuestRewardTests(ExploreBackendTestCase):
         ok, result = Explore.complete_user_quest(42, self.QUEST)
         self.assertTrue(ok)
         self.assertEqual(result["coins"], self.reward())
-        self.assertEqual(self.economy.balances[42], self.reward())
+        self.assertEqual(self.balance(), self.reward())
         self.assertIn(self.QUEST, Explore.get_user_completed_quests(42))
 
     async def test_quest_pays_exactly_once(self):
         self.assertTrue(Explore.complete_user_quest(42, self.QUEST)[0])
         ok, _error = Explore.complete_user_quest(42, self.QUEST)
         self.assertFalse(ok)
-        self.assertEqual(self.economy.balances[42], self.reward())
+        self.assertEqual(self.balance(), self.reward())
         self.assertEqual(len(self.economy.transactions), 1)
 
-    async def test_unpersisted_completion_rolls_the_payout_back(self):
-        real_set_user_data = Explore.set_user_data
+    def block_write(self, key):
+        with closing(database.db.get_connection()) as conn, conn:
+            conn.executescript(f"""
+                DROP TRIGGER IF EXISTS fail_write;
+                CREATE TRIGGER fail_write BEFORE INSERT ON user_data
+                WHEN NEW.data_key = '{key}' BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+            """)
 
-        def failing_set(guild_id, user_id, key, value):
-            if key == Explore.EXPLORE_QUESTS_KEY:
-                return False
-            return real_set_user_data(guild_id, user_id, key, value)
+    async def test_unpersisted_completion_or_xp_rolls_the_payout_back(self):
+        for key in (Explore.EXPLORE_QUESTS_KEY, Explore.EXPLORE_XP_KEY):
+            with self.subTest(key=key):
+                self.block_write(key)
+                ok, _error = Explore.complete_user_quest(42, self.QUEST)
+                self.assertFalse(ok)
+                self.assertEqual(self.balance(), 0)
+                self.assertEqual(Explore.get_user_xp(42), 0)
+                self.assertNotIn(self.QUEST, Explore.get_user_completed_quests(42))
+                self.assertEqual(self.economy.transactions, [])
+        with closing(database.db.get_connection()) as conn, conn:
+            conn.execute("DROP TRIGGER fail_write")
+        self.assertTrue(Explore.complete_user_quest(42, self.QUEST)[0])
+        self.assertFalse(Explore.complete_user_quest(42, self.QUEST)[0])
+        self.assertEqual(self.balance(), self.reward())
+        self.assertEqual(Explore.get_user_xp(42), Explore.QUEST_CATALOG[self.QUEST]["reward_xp"])
 
-        with patch.object(Explore, "set_user_data", failing_set):
-            ok, _error = Explore.complete_user_quest(42, self.QUEST)
+    async def test_failed_chat_xp_does_not_consume_cooldown_or_announce_level(self):
+        self.block_write(Explore.EXPLORE_XP_KEY)
+        with patch.object(Explore, "_xp_cooldowns", {}):
+            self.assertEqual(Explore.add_user_xp(42, 25, source="chat", cooldown=60), (0, 1, False))
+            with closing(database.db.get_connection()) as conn, conn:
+                conn.execute("DROP TRIGGER fail_write")
+            self.assertEqual(Explore.add_user_xp(42, 25, source="chat", cooldown=60), (25, 2, True))
+            self.assertEqual(Explore.add_user_xp(42, 25, source="chat", cooldown=60), (25, 2, False))
 
-        self.assertFalse(ok)
-        self.assertEqual(self.economy.balances.get(42, 0.0), 0.0)
-        self.assertNotIn(self.QUEST, Explore.get_user_completed_quests(42))
+    async def test_simultaneous_quest_claims_and_chat_preserve_xp(self):
+        Explore.add_user_xp(42, 10)
+        first, second, *_ = await asyncio.gather(
+            asyncio.to_thread(Explore.complete_user_quest, 42, self.QUEST),
+            asyncio.to_thread(Explore.complete_user_quest, 42, self.QUEST),
+            *(asyncio.to_thread(Explore.add_user_xp, 42, 2) for _ in range(5)),
+        )
+        self.assertCountEqual([first[0], second[0]], [True, False])
+        self.assertEqual(self.balance(), self.reward())
+        self.assertEqual(Explore.get_user_xp(42), 20 + Explore.QUEST_CATALOG[self.QUEST]["reward_xp"])
 
     async def test_quest_completes_without_coins_when_economy_is_absent(self):
         with patch.object(Explore, "_economy_available", False):
@@ -336,6 +421,17 @@ class HttpRouteTests(ExploreBackendTestCase):
         token = Explore._issue_explore_auth_token(42, "tester", set())
         self.headers = {"Authorization": f"Bearer {token}"}
         self.paid_skin = next(skin for skin in Explore.SKIN_CATALOG if int(skin.get("price") or 0) > 0)
+
+    async def test_save_write_failure_is_not_reported_as_success(self):
+        url = "/api/explore/me/save-data"
+        saved = self.client.post(url, json={"map_id": 7, "x": 4, "y": 3}, headers=self.headers)
+        self.assertTrue(saved.get_json()["success"])
+        with patch.object(Explore, "set_user_data", return_value=False):
+            failed = self.client.post(url, json={"map_id": 11, "x": 5, "y": 9}, headers=self.headers)
+        self.assertEqual(failed.status_code, 503)
+        self.assertFalse(failed.get_json()["success"])
+        self.assertTrue(failed.get_json()["error"])
+        self.assertEqual(self.client.get(url, headers=self.headers).get_json()["map_id"], 7)
 
     async def test_skin_purchase_charges_and_grants(self):
         price = int(self.paid_skin["price"])

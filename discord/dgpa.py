@@ -133,12 +133,15 @@ class nds(
 ):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._nds_task: asyncio.Task | None = None
+        # Last successfully delivered snapshot per (guild, channel), shared when identical.
+        self._delivered: dict[tuple[int, int], frozenset[tuple[str, str]]] = {}
 
     @app_commands.command(name=app_commands.locale_str("view", i18n_key="cmd.dgpa.nds.view.name"), description=app_commands.locale_str("Get the latest natural-disaster work/school suspension status", i18n_key="cmd.dgpa.nds.view.desc"))
     async def nds_command(self, interaction: discord.Interaction):
         await interaction.response.defer()  # 延遲回應
         try:
-            result = fetch_and_parse_nds()
+            result = await asyncio.to_thread(fetch_and_parse_nds)
         except Exception as e:
             await interaction.followup.send(t("dgpa.err.fetch_failed", error=str(e)))
             return
@@ -179,61 +182,71 @@ class nds(
             await interaction.response.send_message(t("dgpa.msg.follow_disabled"))
             log(f"Server disabled following natural-disaster suspension notices.", module_name="nds", user=interaction.user, guild=interaction.guild)
     
+    async def _notify_channel(self, guild_id: int, channel_id: int, fields, fetched_at: datetime) -> bool:
+        guild = self.bot.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if not isinstance(channel, discord.TextChannel) or not channel.permissions_for(guild.me).send_messages:
+            return False
+        async with i18n.guild_scope(guild_id):
+            embed = discord.Embed(title=t("dgpa.embed.update_title"), color=discord.Color.blue(), timestamp=fetched_at)
+            embed.set_footer(text=t("dgpa.field.last_updated_time"))
+            for city, status in fields:
+                embed.add_field(name=city, value=status or t("common.state.none"), inline=False)
+        await channel.send(embed=embed)
+        return True
+
+    async def _poll_once(self) -> None:
+        subscriptions = get_all_server_config_key("nds_follow_channel_id") or {}
+        targets = {(guild_id, channel_id) for guild_id, channel_id in subscriptions.items() if channel_id}
+        for key in self._delivered.keys() - targets:
+            del self._delivered[key]
+        if not targets:
+            return
+
+        data = await asyncio.to_thread(fetch_and_parse_nds)
+        fields = [(r["city"], r["status"]) for r in data["data"]
+                  if "尚未列入警戒區" not in r["status"]]  # i18n: skip (matches scraped government site text)
+        snapshot = frozenset(fields)
+        fetched_at = datetime.fromisoformat(data["fetched_at"])
+        for guild_id, channel_id in targets:
+            key = (guild_id, channel_id)
+            # First observation is the baseline. Retry failed destinations against the
+            # latest data, never replaying outdated alerts after an outage.
+            previous = self._delivered.setdefault(key, snapshot)
+            changed = [field for field in fields if field not in previous]
+            if not changed:
+                self._delivered[key] = snapshot
+                continue
+            try:
+                if get_server_config(guild_id, "nds_follow_channel_id") != channel_id:
+                    self._delivered.pop(key, None)
+                    continue
+                if await self._notify_channel(guild_id, channel_id, changed, fetched_at):
+                    self._delivered[key] = snapshot
+            except Exception as error:
+                log(f"NDS delivery failed for {guild_id}/{channel_id}: {type(error).__name__}",
+                    level=logging.WARNING, module_name="nds")
+
     async def _nds_monitor_loop(self):
         await self.bot.wait_until_ready()
         while not self.bot.is_closed():
-            servers_with_follow = get_all_server_config_key("nds_follow_channel_id")
-            if not servers_with_follow:
-                await asyncio.sleep(60)
-                continue  # 沒有伺服器需要追蹤
             try:
-                data = fetch_and_parse_nds()
-                # log("Fetched info successfully, checking for updates.", module_name="nds")
-                if data["update_time"] != (self._last_data.get("update_time") if self._last_data else None):
-                    new_fields = []
-                    for record in data["data"]:
-                        # 相同的不重複發送
-                        if (self._last_data and
-                            any(r["city"] == record["city"] and r["status"] == record["status"] for r in self._last_data.get("data", []))):
-                            continue
-                        city = record["city"]
-                        status = record["status"]
-                        if "尚未列入警戒區" in status:  # i18n: skip (matches scraped government site text)
-                            continue  # 忽略尚未列入警戒區的更新
-                        new_fields.append((city, status))
-                    # check field count
-                    if new_fields:
-                        log("Update detected, sending notifications...", module_name="nds")
-                        fetched_at = datetime.fromisoformat(data["fetched_at"])
-                        for guild_id, channel_id in servers_with_follow.items():
-                            channel_id = get_server_config(guild_id, "nds_follow_channel_id")
-                            if channel_id:
-                                guild = self.bot.get_guild(guild_id)
-                                if guild:
-                                    channel = guild.get_channel(channel_id)
-                                    if channel and isinstance(channel, discord.TextChannel):
-                                        if channel.permissions_for(guild.me).send_messages:
-                                            async with i18n.guild_scope(guild_id):
-                                                embed = discord.Embed(title=t("dgpa.embed.update_title"))
-                                                embed.color = discord.Color.blue()
-                                                embed.timestamp = fetched_at
-                                                embed.set_footer(text=t("dgpa.field.last_updated_time"))
-                                                for city, status in new_fields:
-                                                    embed.add_field(name=city, value=status or t("common.state.none"), inline=False)
-                                            await channel.send(embed=embed)
-                    self._last_data = data
-            except Exception as e:
-                print(f"nds monitor loop error: {e}")
-                log(f"nds monitor loop error: {e}", level=logging.ERROR, module_name="nds")
-            finally:
-                await asyncio.sleep(180)  # 每 3 分鐘檢查一次
-    
+                await self._poll_once()
+            except Exception as error:
+                log(f"NDS poll failed: {type(error).__name__}", level=logging.ERROR, module_name="nds")
+            await asyncio.sleep(180 if self._delivered else 60)
+
     @commands.Cog.listener()
     async def on_ready(self):
-        data = fetch_and_parse_nds()
-        self._last_data = data
-        self._nds_task = self.bot.loop.create_task(self._nds_monitor_loop())
-        log("nds module started.", module_name="nds")
+        if self._nds_task is None or self._nds_task.done():
+            self._nds_task = asyncio.create_task(self._nds_monitor_loop(), name="nds-monitor")
+            log("nds module started.", module_name="nds")
+
+    async def cog_unload(self):
+        if self._nds_task is not None:
+            self._nds_task.cancel()
+            await asyncio.gather(self._nds_task, return_exceptions=True)
+            self._nds_task = None
 
 asyncio.run(bot.add_cog(nds(bot)))
 

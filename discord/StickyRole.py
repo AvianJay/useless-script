@@ -210,6 +210,9 @@ class StickyRole(commands.GroupCog,
 
         role_ids = self._filter_roles(member)
         if not role_ids:
+            # An empty snapshot supersedes any old, partially restored one.
+            if get_user_data(guild_id, member.id, "stickyrole_roles", []):
+                set_user_data(guild_id, member.id, "stickyrole_roles", None)
             return
 
         set_user_data(guild_id, member.id, "stickyrole_roles", role_ids)
@@ -236,15 +239,14 @@ class StickyRole(commands.GroupCog,
 
         restored = []
         failed = []
+        retryable = []
+        # The allow list may have changed while the member was away.
+        allowed = get_server_config(guild_id, "stickyrole_allowed_roles", [])
         for rid in saved:
+            if allowed and rid not in allowed:
+                continue
             role = member.guild.get_role(rid)
-            if role is None:
-                failed.append(rid)
-                continue
-            if role >= member.guild.me.top_role:
-                failed.append(rid)
-                continue
-            if role.managed:
+            if role is None or role.is_default() or role.managed or role >= member.guild.me.top_role:
                 failed.append(rid)
                 continue
             try:
@@ -256,6 +258,8 @@ class StickyRole(commands.GroupCog,
                 log(f"Couldn't restore role {role.name} for {member} (insufficient permissions)", level=logging.WARNING, module_name="StickyRole", guild=member.guild, user=member)
             except discord.HTTPException as e:
                 failed.append(rid)
+                if e.status == 429 or e.status >= 500:
+                    retryable.append(rid)
                 log(f"Error restoring role {role.name} for {member}: {e}", level=logging.ERROR, module_name="StickyRole", guild=member.guild, user=member)
 
         if restored:
@@ -263,8 +267,8 @@ class StickyRole(commands.GroupCog,
         if failed:
             log(f"Failed to restore {len(failed)} role(s) for {member}", level=logging.WARNING, module_name="StickyRole", guild=member.guild, user=member)
 
-        # 清除已使用的紀錄
-        set_user_data(guild_id, member.id, "stickyrole_roles", None)
+        # 已恢復及不再允許的角色不可再次授予；暫時失敗的紀錄保留供管理員查看。
+        set_user_data(guild_id, member.id, "stickyrole_roles", retryable or None)
 
         # 發送日誌
         await self._send_log(member.guild, member, restored, failed=failed, action="restore")

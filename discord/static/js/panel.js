@@ -2056,13 +2056,14 @@ function buildWebverifyConfigEditor(mod, s, value, channels, roles) {
     container.className = 'webverify-config-editor';
 
     function save() {
+        const minAge = Number.parseInt(config.min_age, 10);
         const out = {
             enabled: !!config.enabled,
             captcha_type: config.captcha_type || 'turnstile',
             unverified_role_id: config.unverified_role_id || null,
             autorole_enabled: !!config.autorole_enabled,
             autorole_trigger: (config.autorole_trigger || 'always').toString().trim(),
-            min_age: Math.max(0, parseInt(config.min_age, 10) || 7),
+            min_age: Number.isNaN(minAge) ? 7 : Math.max(0, minAge),
             notify: { ...config.notify },
             webverify_country_alert: { ...config.webverify_country_alert },
             relation_blacklist: {

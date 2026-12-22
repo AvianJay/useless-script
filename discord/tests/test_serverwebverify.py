@@ -1,8 +1,12 @@
 import asyncio
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -294,6 +298,27 @@ class WebVerifyRelationExecutionTests(IsolatedWebVerifyDatabase, unittest.Isolat
         relation_execute.assert_awaited_once()
         member.send.assert_awaited_once()
 
+    async def test_role_failure_never_sends_success_but_does_not_disable_relation_actions(self):
+        role = SimpleNamespace(id=12)
+        member = SimpleNamespace(
+            id=1, get_role=lambda _: role, send=AsyncMock(),
+            remove_roles=AsyncMock(side_effect=RuntimeError("role unavailable")),
+        )
+        guild = SimpleNamespace(id=10, name="Guild")
+        relation_id = "12345678-1234-5678-1234-567812345678"
+        config = {
+            "unverified_role_id": role.id,
+            "relation_blacklist": {"enabled": True, "relation_ids": [relation_id], "action": "kick test", "channel_id": 2},
+        }
+        with patch.object(webverify, "log"), patch.object(webverify, "execute_relation_blacklist") as execute:
+            released = await webverify.complete_successful_verification(guild, member, config, "198.51.100.1", relation_id)
+            self.assertIs(released, False)
+            execute.assert_awaited_once()
+            member.send.assert_not_awaited()
+            member.remove_roles.side_effect = None
+            self.assertTrue(await webverify.complete_successful_verification(guild, member, config, "198.51.100.1", relation_id))
+            member.send.assert_awaited_once()
+
     async def test_geolocation_wait_does_not_delay_relation_actions(self):
         member = SimpleNamespace(id=1, mention="<@1>", get_role=lambda _role_id: None, send=AsyncMock())
         guild = SimpleNamespace(id=10, name="Guild")
@@ -328,6 +353,144 @@ class WebVerifyRelationExecutionTests(IsolatedWebVerifyDatabase, unittest.Isolat
         )
         self.assertFalse(await view.interaction_check(interaction))
         interaction.response.send_message.assert_awaited_once()
+
+
+class WebVerifyActivationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.guild = SimpleNamespace(id=10)
+        self.member = SimpleNamespace(id=1, guild=self.guild, bot=False, add_roles=AsyncMock(), send=AsyncMock())
+        self.config = {"enabled": True, "autorole_enabled": False, "unverified_role_id": 12}
+        self.settings = {"webverify_config": self.config}
+        self.enterContext(patch.object(webverify, "get_server_config", side_effect=lambda g, k: self.settings.get(k)))
+        self.enterContext(patch.object(webverify, "log"))
+        self.wait = self.enterContext(patch.object(webverify.asyncio, "sleep", new_callable=AsyncMock))
+
+    async def test_disable_overrides_autorole_force_and_notifications(self):
+        self.settings["force_verify_until"] = time.time() + 60
+        self.config.update(enabled=False, autorole_enabled=True)
+        await webverify.ServerWebVerify._on_member_join_impl(None, self.member)
+        self.member.add_roles.assert_not_awaited()
+        self.member.roles = [SimpleNamespace(id=12)]
+        before = SimpleNamespace(guild=self.guild, roles=[])
+        await webverify.ServerWebVerify._on_member_update_impl(None, before, self.member)
+        self.member.send.assert_not_awaited()
+        self.wait.assert_not_awaited()
+
+    async def test_force_overrides_normal_gate_only_until_deadline_and_skips_bots(self):
+        self.settings["force_verify_until"] = time.time() - 60
+        await webverify.ServerWebVerify._on_member_join_impl(None, self.member)
+        self.settings["force_verify_until"] = time.time() + 60
+        self.member.bot = True
+        await webverify.ServerWebVerify._on_member_join_impl(None, self.member)
+        self.member.add_roles.assert_not_awaited()
+        self.member.bot = False
+        await webverify.ServerWebVerify._on_member_join_impl(None, self.member)
+        self.member.add_roles.assert_awaited_once()
+        self.assertEqual(self.member.add_roles.await_args.args[0].id, 12)
+
+    async def test_disable_while_waiting_cancels_role_assignment(self):
+        self.config["autorole_enabled"] = True
+        self.wait.side_effect = lambda _: self.config.update(enabled=False)
+        await webverify.ServerWebVerify._on_member_join_impl(None, self.member)
+        self.wait.assert_awaited_once()
+        self.member.add_roles.assert_not_awaited()
+
+    async def test_disabled_server_cannot_start_forced_verification(self):
+        self.config["enabled"] = False
+        interaction = SimpleNamespace(guild=self.guild, response=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(webverify, "set_server_config") as write:
+            await webverify.ServerWebVerify.start_force_verify.callback(None, interaction, "1h")
+            write.assert_not_called()
+            interaction.response.send_message.assert_awaited_once()
+
+
+class WebVerifyStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.ticket = {"guild_id": 10, "user_id": 1, "timestamp": time.time()}
+        self.enterContext(patch.object(webverify, "auth_tokens", {"fixture": self.ticket}))
+        guild = SimpleNamespace(id=10, name="Guild", get_member=lambda _: SimpleNamespace(id=1))
+        bot = SimpleNamespace(user=SimpleNamespace(name="TestBot", avatar=None), get_guild=lambda _: guild)
+        self.enterContext(patch.object(webverify, "bot", bot))
+        self.enterContext(patch.object(webverify, "config", return_value=""))
+        self.enterContext(patch.object(webverify, "get_server_config", return_value={
+            "enabled": True, "unverified_role_id": 12, "captcha_type": "none",
+        }))
+        self.enterContext(patch.object(webverify, "migrate_webverify_config", side_effect=lambda g, c: c))
+        self.history = self.enterContext(patch.object(webverify, "add_webverify_history", return_value="relation"))
+        self.future = Future()
+
+        def schedule(coroutine, **kwargs):
+            coroutine.close()
+            return self.future
+
+        self.schedule = self.enterContext(patch.object(webverify, "schedule_bot_coroutine", side_effect=schedule))
+        self.client = webverify.app.test_client()
+        self.form = {"method": "none", "auth_token": "fixture", "fingerprint": "0" * 32}
+        self.status_url = "/server-verify?auth_token=fixture&lang=en"
+
+    def test_post_does_not_wait_or_claim_success_and_refresh_is_idempotent(self):
+        response = self.client.post("/server-verify", data=self.form)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/server-verify?auth_token=fixture")
+        response = self.client.get(self.status_url)
+        self.assertEqual(response.status_code, 202)
+        self.assertIn('http-equiv="refresh"', response.text)
+        self.assertNotIn("Verification successful!", response.text)
+        self.client.post("/server-verify", data=self.form)
+        self.future.set_result(True)
+        response = self.client.get(self.status_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Verification successful!", response.text)
+        self.assertNotIn('http-equiv="refresh"', response.text)
+        self.client.post("/server-verify", data=self.form)
+        self.schedule.assert_called_once()
+        self.history.assert_called_once()
+
+    def test_failure_requires_fresh_challenge_and_allows_retry(self):
+        self.client.post("/server-verify", data=self.form)
+        self.future.set_result(False)
+        response = self.client.get(self.status_url)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Verify again", response.text)
+        self.assertNotIn("Verification successful!", response.text)
+        self.assertIn('id="verify-form"', self.client.get(self.status_url + "&retry=1").text)
+        self.future = Future()
+        self.client.post("/server-verify", data=self.form)
+        self.assertEqual(self.schedule.call_count, 2)
+        self.future.set_result(True)
+        self.assertIn("Verification successful!", self.client.get(self.status_url).text)
+
+    def test_schedule_failure_cancellation_and_exception_are_retryable(self):
+        cancelled, failed = Future(), Future()
+        cancelled.cancel()
+        failed.set_exception(RuntimeError("fixture"))
+        for completion in (None, cancelled, failed):
+            with self.subTest(completion=completion):
+                self.ticket["completion"] = completion
+                response = self.client.get(self.status_url)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("Verify again", response.text)
+                self.assertNotIn("Verification successful!", response.text)
+
+
+class WebVerifyPanelTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node required for panel serialization")
+    def test_zero_age_survives_editor_save(self):
+        source = (DISCORD_DIR / "static" / "js" / "panel.js").read_text(encoding="utf-8")
+        editor = source[source.index("function buildWebverifyConfigEditor("):]
+        save = editor[editor.index("function save()"):editor.index("function addRow(")]
+        script = """
+            const mod = {}, s = {}, config = {relation_blacklist: {}};
+            const debounceSave = (_, key, out) => console.log(out.min_age);
+        """ + save + """
+            for (const age of [0, '0', '14', '-2', '']) {
+                config.min_age = age;
+                save();
+            }
+        """
+        result = subprocess.run([shutil.which("node"), "-"], input=script, text=True,
+                                capture_output=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), ["0", "0", "14", "0", "7"])
 
 
 class WebVerifyCommandSchemaTests(unittest.TestCase):

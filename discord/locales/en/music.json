@@ -70,6 +70,7 @@
         "owner_still_here": "❌ The owner {owner} is still here — ask them to use `/music session transfer`",
         "panel_expired": "⌛ This player panel is outdated — use the latest one or `/music now-playing`",
         "pause_failed": "❌ Failed to pause: {error}",
+        "jump_failed": "❌ Couldn't play the selected track. No tracks were skipped.",
         "previous_failed": "❌ Couldn't play the previous track",
         "queue_empty": "❌ The queue is empty",
         "queue_full": "❌ The queue is full (limit {limit})",

@@ -19,6 +19,7 @@ import json
 import sys
 import hashlib
 import ipaddress
+from threading import Lock
 from typing import Union
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -763,13 +764,15 @@ async def complete_successful_verification(
     guild_config: dict,
     ip_address: str,
     relation_id: str,
-):
+) -> bool:
     async with i18n.guild_scope(guild.id):
         role_id = guild_config.get("unverified_role_id")
+        released = True
         if role_id and member.get_role(role_id):
             try:
                 await member.remove_roles(discord.Object(id=role_id), reason=t("serverwebverify.audit.passed_web_verify"))
             except Exception as error:
+                released = False
                 log(f"Failed to remove the unverified role: {error}", module_name="ServerWebVerify", level=logging.ERROR, guild=guild, user=member)
 
         relation_settings = normalize_relation_blacklist_config(guild_config.get("relation_blacklist"))
@@ -796,18 +799,41 @@ async def complete_successful_verification(
         # cannot delay or suppress relation-blacklist enforcement.
         await asyncio.gather(run_country_alert(), run_relation_blacklist())
 
+        if not released:
+            return False
         try:
             await member.send(t("serverwebverify.dm.verified_success", guild=guild.name))
         except Exception as error:
             log(f"Failed to DM user {member} about their successful verification: {error}", module_name="ServerWebVerify", level=logging.ERROR, user=member, guild=guild)
+        return True
 
 auth_tokens = {}
+_verification_lock = Lock()
 
 def cleanup_tokens():
     current_time = time.time()
-    expired_tokens = [token for token, data in auth_tokens.items() if current_time - data['timestamp'] > 600] # 10 minutes
-    for token in expired_tokens:
-        del auth_tokens[token]
+    with _verification_lock:
+        expired_tokens = [token for token, data in auth_tokens.items() if current_time - data['timestamp'] > 600]
+        for token in expired_tokens:
+            del auth_tokens[token]
+
+
+def _release_result(future) -> bool | None:
+    """Observe the Discord task without blocking a web worker or the bot loop."""
+    if future is None:
+        return False
+    if not future.done():
+        return None
+    if future.cancelled() or future.exception() is not None:
+        return False
+    return future.result() is True
+
+
+def _verification_page(message: str, status: int = 200, *, retry=False):
+    return render_template(
+        "ServerVerify.html", bot=bot, error=message, pending=status == 202, retry=retry,
+        gtag=config("website_gtag", ""),
+    ), status, {"Cache-Control": "no-store"}
 
 @app.route('/server-verify', methods=['GET', 'POST'])
 def server_verify():
@@ -816,11 +842,23 @@ def server_verify():
         if 'auth_token' not in request.args:
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.missing_auth_token"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
         auth_token = request.args.get('auth_token')
-        if auth_token not in auth_tokens:
+        ticket = auth_tokens.get(auth_token)
+        if ticket is None:
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.invalid_auth_token"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
-        user_id = auth_tokens[auth_token]['user_id']
-        guild_id = auth_tokens[auth_token]['guild_id']
+        guild_id = ticket['guild_id']
         guild_config = get_server_config(guild_id, "webverify_config")
+        if not guild_config or not guild_config.get("enabled"):
+            return _verification_page(t("serverwebverify.web.err.disabled"))
+        if "completion" in ticket:
+            released = _release_result(ticket["completion"])
+            if released is None:
+                return _verification_page(t("serverwebverify.web.msg.release_pending"), 202)
+            if released:
+                return _verification_page(t("serverwebverify.web.msg.verify_success"))
+            if request.args.get("retry") != "1":
+                return _verification_page(t("serverwebverify.web.err.release_failed"), 503, retry=True)
+        if not bot.get_guild(guild_id):
+            return _verification_page(t("serverwebverify.web.err.guild_not_found"))
         return render_template('ServerVerify.html', bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), captcha_type=guild_config.get('captcha_type'), guild_name=bot.get_guild(guild_id).name, gtag=config("website_gtag", ""))
     elif request.method == 'GET' and 'error' in request.args:
         error_message = request.args.get('error')
@@ -854,17 +892,23 @@ def server_verify():
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.already_verified"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
         
         auth_token = secrets.token_urlsafe(32)
-        auth_tokens[auth_token] = {'user_id': user_id, 'guild_id': guild.id, 'timestamp': time.time()}
+        with _verification_lock:
+            auth_tokens[auth_token] = {'user_id': user_id, 'guild_id': guild.id, 'timestamp': time.time()}
         return redirect(f"/server-verify?auth_token={auth_token}")
     elif request.method == 'POST':
         token = request.form.get('token')
         method = request.form.get('method')  # 'turnstile' or 'recaptcha'
         auth_token = request.form.get('auth_token')
-        if not auth_token or auth_token not in auth_tokens:
+        ticket = auth_tokens.get(auth_token)
+        if not auth_token or ticket is None:
             return t("serverwebverify.web.err.invalid_auth_token_api"), 400
+        status_url = "/server-verify?" + urlencode({"auth_token": auth_token})
+        if _release_result(ticket.get("completion")) is not False:
+            # A repeated POST must not consume a second CAPTCHA or add history.
+            return redirect(status_url, code=303)
         fingerprint = request.form.get('fingerprint')
-        user_id = auth_tokens[auth_token]['user_id']
-        guild_id = auth_tokens[auth_token]['guild_id']
+        user_id = ticket['user_id']
+        guild_id = ticket['guild_id']
         guild_config = get_server_config(guild_id, "webverify_config", {})
         if not guild_config:
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.not_configured"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
@@ -882,6 +926,8 @@ def server_verify():
         if member is None:
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.not_a_member"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", "")), 400
 
+        if not guild_config.get("unverified_role_id"):
+            return _verification_page(t("serverwebverify.web.err.not_configured"))
         if method != guild_config.get('captcha_type'):
             return render_template('ServerVerify.html', error=t("serverwebverify.web.err.method_mismatch"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
         
@@ -899,14 +945,17 @@ def server_verify():
 
         if result.get('success'):
             relation_id = add_webverify_history(user_id, guild_id, remoteip, fingerprint)
-            log("User passed web verification", module_name="ServerWebVerify", user=member, guild=guild)
-            schedule_bot_coroutine(
-                complete_successful_verification(guild, member, guild_config, remoteip, relation_id),
-                description="successful web verification follow-up",
-                guild=guild,
-                user=member,
-            )
-            return render_template('ServerVerify.html', error=t("serverwebverify.web.msg.verify_success"), bot=bot, site_key_turnstile=config("webverify_turnstile_key"), site_key_recaptcha=config("webverify_recaptcha_key"), gtag=config("website_gtag", ""))
+            # Reuse the existing short-lived ticket. Only failed attempts may
+            # schedule another release; refreshing the status page never does.
+            with _verification_lock:
+                if _release_result(ticket.get("completion")) is False:
+                    ticket["completion"] = schedule_bot_coroutine(
+                        complete_successful_verification(guild, member, guild_config, remoteip, relation_id),
+                        description="successful web verification follow-up",
+                        guild=guild,
+                        user=member,
+                    )
+            return redirect(status_url, code=303)
         else:
             error_codes = result.get('error-codes', [])
             log(f"User failed web verification, error codes: {error_codes}", module_name="ServerWebVerify", user=member, guild=guild)
@@ -918,6 +967,8 @@ async def force_verify_user(guild: discord.Guild, user: Union[discord.Member, di
     guild_config = get_server_config(guild.id, "webverify_config")
     if not guild_config:
         return False, t("serverwebverify.err.not_configured")
+    if not guild_config.get("enabled"):
+        return False, t("serverwebverify.msg.disabled")
     unverified_role_id = guild_config.get('unverified_role_id')
     if not unverified_role_id:
         return False, t("serverwebverify.err.no_unverified_role")
@@ -1704,10 +1755,21 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     @app_commands.default_permissions(administrator=True)
     @app_commands.checks.has_permissions(administrator=True)
     async def start_force_verify(self, interaction: discord.Interaction, duration: str):
+        guild_config = get_server_config(interaction.guild.id, "webverify_config")
+        if not guild_config or not guild_config.get("enabled"):
+            await interaction.response.send_message(t("serverwebverify.msg.disabled"), ephemeral=True)
+            return
+        if not guild_config.get("unverified_role_id"):
+            await interaction.response.send_message(t("serverwebverify.err.no_unverified_role"), ephemeral=True)
+            return
         try:
             seconds = timestr_to_seconds(duration)
+            if seconds <= 0:
+                raise ValueError
             until_timestamp = datetime.now(timezone.utc).timestamp() + seconds
-            set_server_config(interaction.guild.id, "force_verify_until", until_timestamp)
+            if set_server_config(interaction.guild.id, "force_verify_until", until_timestamp) is False:
+                await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+                return
             await interaction.response.send_message(t("serverwebverify.msg.force_verify_started", duration=get_time_text(seconds)))
         except ValueError:
             await interaction.response.send_message(t("serverwebverify.err.invalid_duration_format"))
@@ -1719,23 +1781,20 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
 
     async def _on_member_join_impl(self, member: discord.Member):
         guild_config = get_server_config(member.guild.id, "webverify_config")
-        if not guild_config:
-            return
-        if not guild_config.get('autorole_enabled', False):
+        if member.bot or not guild_config or not guild_config.get("enabled"):
             return
         unverified_role_id = guild_config.get('unverified_role_id')
         if not unverified_role_id:
             return
-        cfg_trigger = guild_config.get('autorole_trigger', 'always')
-        assign_role = False
-        triggers = cfg_trigger.split('+')
-        if member.bot:
+        until_timestamp = get_server_config(member.guild.id, "force_verify_until")
+        assign_role = bool(until_timestamp and time.time() < until_timestamp)
+        if not assign_role and not guild_config.get("autorole_enabled"):
             return
+        cfg_trigger = guild_config.get('autorole_trigger', 'always')
+        triggers = cfg_trigger.split('+')
 
         for trigger in triggers:
-            until_timestamp = get_server_config(member.guild.id, "force_verify_until")
-            if until_timestamp and datetime.now(timezone.utc).timestamp() < until_timestamp:
-                assign_role = True
+            if assign_role:
                 break
             if trigger == 'always':
                 assign_role = True
@@ -1767,8 +1826,10 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
 
         if assign_role:
             await asyncio.sleep(.5) # wait for discord to update member's roles if they have any join roles, to avoid conflicts
+            current = get_server_config(member.guild.id, "webverify_config")
+            if not current or not current.get("enabled") or current.get("unverified_role_id") != unverified_role_id:
+                return
             await member.add_roles(discord.Object(id=unverified_role_id), reason=t("serverwebverify.audit.autorole_assign"))
-            notify_type = guild_config.get('notify', {}).get('type', 'dm')
             log(f"Automatically assigned the unverified role to new member {member}", module_name="ServerWebVerify", guild=member.guild, user=member)
             # if notify_type in ['dm', 'both']:
             #     notify_title = guild_config.get('notify', {}).get('title')
@@ -1793,7 +1854,7 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
     async def _on_member_update_impl(self, before: discord.Member, after: discord.Member):
         if before.roles != after.roles:
             guild_config = get_server_config(before.guild.id, "webverify_config")
-            if not guild_config:
+            if not guild_config or not guild_config.get("enabled"):
                 return
             unverified_role_id = guild_config.get('unverified_role_id')
             if not unverified_role_id:

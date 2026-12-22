@@ -1000,6 +1000,38 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
             primary_url=FZ_DIRECT_URL,
         )
 
+    async def test_edited_or_unverifiable_source_discards_clone_without_stale_reply(self):
+        for latest in (
+            SimpleNamespace(content="corrected text"),
+            SimpleNamespace(content=DIRECT_URL, edited_at="edited"),
+            SimpleNamespace(content=DIRECT_URL, attachments=[SimpleNamespace(id=42)]),
+            http_exception(),
+        ):
+            with self.subTest(latest=latest):
+                message = SimpleNamespace(
+                    content=DIRECT_URL, id=1, guild=SimpleNamespace(id=2), webhook_id=None,
+                    author=SimpleNamespace(id=123, bot=False), delete=AsyncMock(),
+                    channel=SimpleNamespace(fetch_message=AsyncMock(side_effect=[latest])),
+                )
+                clone = SimpleNamespace(id=10, delete=AsyncMock())
+                clone.edit = AsyncMock(return_value=clone)
+                hook = SimpleNamespace(fetch_message=AsyncMock(return_value=SimpleNamespace(embeds=[object()])))
+                settings = {"enabled": True, "webhook_mode": True, "webhook_only_with_tracker": False}
+                with (
+                    patch.object(self.cog, "get_config", return_value=settings),
+                    patch.object(self.cog, "match_message", return_value=[self.match]),
+                    patch.object(self.cog, "_can_webhook_replace", return_value=True),
+                    patch.object(self.cog, "_send_webhook_clone", return_value=(hook, clone)),
+                    patch.object(self.cog, "send_normal_reply") as fallback,
+                    patch.object(FixLink, "EMBED_PREVIEW_TIMEOUT_SECONDS", 0),
+                    patch.object(FixLink, "get_trash_button_emoji", new=AsyncMock(return_value="x")),
+                ):
+                    await self.cog.on_message(message)
+                message.channel.fetch_message.assert_awaited_once_with(1)
+                message.delete.assert_not_awaited()
+                clone.delete.assert_awaited_once()
+                fallback.assert_not_awaited()
+
     async def test_webhook_send_happens_before_original_delete(self):
         events = []
         webhook = SimpleNamespace()
@@ -1028,7 +1060,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
             delete=AsyncMock(side_effect=delete_original),
             id=1,
             guild=SimpleNamespace(id=2),
-            channel=SimpleNamespace(),
+            channel=SimpleNamespace(fetch_message=AsyncMock(return_value=SimpleNamespace(content=DIRECT_URL))),
             author=SimpleNamespace(id=123),
         )
         with (
@@ -1057,7 +1089,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
             delete=AsyncMock(),
             id=1,
             guild=SimpleNamespace(id=2),
-            channel=SimpleNamespace(),
+            channel=SimpleNamespace(fetch_message=AsyncMock(return_value=SimpleNamespace(content=DIRECT_URL))),
             author=SimpleNamespace(id=123),
         )
         with (
@@ -1096,7 +1128,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
             delete=AsyncMock(side_effect=http_exception()),
             id=1,
             guild=SimpleNamespace(id=2),
-            channel=SimpleNamespace(),
+            channel=SimpleNamespace(fetch_message=AsyncMock(return_value=SimpleNamespace(content=DIRECT_URL))),
             author=SimpleNamespace(id=123),
         )
         with (
@@ -1109,7 +1141,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(replaced)
         self.assertEqual(events, ["send", "rollback"])
 
-    async def test_webhook_embed_update_skips_the_timeout_and_the_fetch(self):
+    async def test_webhook_embed_update_skips_preview_fetch_but_checks_original(self):
         webhook = SimpleNamespace(fetch_message=AsyncMock())
         clone = SimpleNamespace(id=10, delete=AsyncMock())
         clone.edit = AsyncMock(return_value=clone)
@@ -1118,7 +1150,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
             delete=AsyncMock(),
             id=1,
             guild=SimpleNamespace(id=2),
-            channel=SimpleNamespace(),
+            channel=SimpleNamespace(fetch_message=AsyncMock(return_value=SimpleNamespace(content=DIRECT_URL))),
             author=SimpleNamespace(id=123),
         )
 
@@ -1137,6 +1169,7 @@ class WebhookTransactionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(replaced)
         webhook.fetch_message.assert_not_awaited()
+        message.channel.fetch_message.assert_awaited_once_with(1)
         self.assertNotIn("content", clone.edit.await_args.kwargs)
         clone.delete.assert_not_awaited()
         message.delete.assert_awaited_once_with()

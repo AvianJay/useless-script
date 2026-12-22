@@ -644,6 +644,46 @@ class LyraLikePlayer(FakePlayer):
 
 
 class ReviewRegressionTests(MusicSessionTestCase):
+    async def test_failed_jump_preserves_current_queue_votes_and_history(self):
+        current, old = make_track("playing"), make_track("old")
+        player = LyraLikePlayer(self.voice, self.guild, current=current)
+        self.guild.voice_client = player
+        player.fail_play = True
+        tracks = [make_track(name) for name in ("skip", "broken", "later")]
+        self.session.queue.extend(tracks)
+        self.session.history.append(old)
+        self.session.skip_votes.add(7)
+        self.session.consecutive_failures = 1
+        for mode in (music.LoopMode.OFF, music.LoopMode.QUEUE):
+            with self.subTest(mode=mode):
+                self.session.loop_mode = mode
+                reply = await self.cog.op_jump(self.guild, self.owner, position=2)
+                self.assertFalse(reply.ok)
+                self.assertEqual(reply.content, music.t("music.err.jump_failed"))
+                self.assertIs(player.current, current)
+                self.assertEqual(list(self.session.queue), tracks)
+                self.assertEqual(list(self.session.history), [old])
+                self.assertEqual(self.session.skip_votes, {7})
+                self.assertEqual(self.session.consecutive_failures, 1)
+                player.play.assert_awaited_once_with(tracks[1])
+                player.play.reset_mock()
+
+    async def test_jump_preserves_concurrent_queue_edits(self):
+        current, b, c, d = (make_track(name) for name in "abcd")
+        self.player.current = current
+        self.session.queue.extend([b, c, d])
+
+        async def play(track):
+            await self.cog.op_move(self.guild, self.owner, position=3, target=1)
+            self.player.current = track
+
+        self.player.play.side_effect = play
+        reply = await self.cog.op_jump(self.guild, self.owner, track=c)
+        self.assertTrue(reply.ok)
+        self.assertIs(self.player.current, c)
+        self.assertEqual(list(self.session.queue), [d, b])
+        self.assertEqual(list(self.session.history), [current])
+
     async def test_previous_with_queue_loop_does_not_duplicate_tracks(self):
         a, c = make_track("a"), make_track("c")
         self.session.loop_mode = music.LoopMode.QUEUE

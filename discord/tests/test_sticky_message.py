@@ -98,6 +98,54 @@ class StickyMessageRuntimeTests(unittest.IsolatedAsyncioTestCase):
         cog._next_api_request_at = 0.0
         return cog
 
+    def setup_replacement(self):
+        cog = self.make_cog()
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.type = discord.ChannelType.text
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages=True)
+        cog.bot.get_guild.return_value = SimpleNamespace(me=object(), get_channel=lambda _: channel)
+        cog.get_config = MagicMock(return_value={
+            "entries": [{"channel_id": 10, "content": "updated", "allow_mentions": False}],
+        })
+        state = {"10": {"message_id": 42}}
+        cog.get_state = MagicMock(side_effect=lambda _: sticky.normalize_state(state))
+        cog.save_state = MagicMock(side_effect=lambda _, data: state.update(sticky.normalize_state(data)) or True)
+        cog._send_with_retry = AsyncMock(return_value=SimpleNamespace(id=43))
+        cog._delete_previous = AsyncMock()
+        self.enterContext(patch.object(sticky, "get_stickymessage_limit", return_value=5))
+        self.enterContext(patch.object(sticky, "log"))
+        return cog, channel, state
+
+    async def test_send_failure_keeps_existing_sticky(self):
+        cog, _, state = self.setup_replacement()
+        cog._send_with_retry.side_effect = RuntimeError("send failed")
+        with self.assertRaises(RuntimeError):
+            await cog.publish_entry(1, 10, notify_mentions=False)
+        self.assertEqual(state["10"]["message_id"], 42)
+        cog._delete_previous.assert_not_awaited()
+        cog.save_state.assert_not_called()
+
+    async def test_failed_state_write_rolls_back_new_message_only(self):
+        cog, channel, state = self.setup_replacement()
+        cog.save_state = MagicMock(return_value=False)
+        with self.assertRaises(ValueError):
+            await cog.publish_entry(1, 10, notify_mentions=False)
+        self.assertEqual(state["10"]["message_id"], 42)
+        cog._delete_previous.assert_awaited_once_with(channel, 43)
+
+    async def test_failed_cleanup_is_retried_before_next_replacement(self):
+        cog, _, state = self.setup_replacement()
+        error = discord.HTTPException(SimpleNamespace(status=500, reason="busy"), "fixture")
+        cog._delete_previous.side_effect = [error, None, None]
+        await cog.publish_entry(1, 10, notify_mentions=False)
+        self.assertEqual(state["10"]["message_id"], 43)
+        self.assertEqual(state["10"]["previous_message_id"], 42)
+        cog._send_with_retry.return_value = SimpleNamespace(id=44)
+        await cog.publish_entry(1, 10, notify_mentions=False)
+        self.assertEqual([call.args[1] for call in cog._delete_previous.await_args_list], [42, 42, 43])
+        self.assertEqual(state["10"]["message_id"], 44)
+        self.assertNotIn("previous_message_id", state["10"])
+
     async def test_on_message_only_schedules_human_guild_messages(self):
         cog = self.make_cog()
         cog._active_channel_ids = MagicMock(return_value={10})
