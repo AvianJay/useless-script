@@ -66,6 +66,8 @@ class Statistics(commands.GroupCog, name=app_commands.locale_str("stats", i18n_k
     
     @commands.Cog.listener()
     async def on_command(self, ctx):
+        # Count attempts here; on_command_error records a breakdown of
+        # failures, not additional uses. See command_totals.py.
         with semaphore:
             command_name = ctx.command.qualified_name if ctx.command else "unknown"
             stats = get_global_config("command_usage_stats", {})

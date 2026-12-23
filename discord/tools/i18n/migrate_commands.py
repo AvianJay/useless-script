@@ -138,13 +138,14 @@ class Declaration:
 class MissingDesc:
     """GroupCog docstring 描述 / 無 description kwarg 的指令：需插入 kwarg。"""
 
-    def __init__(self, key: str, text: str, anchor: ast.AST, editor: FileEditor,
-                 needs_leading_comma: bool):
+    def __init__(self, key: str, text: str, anchor: ast.AST | None, editor: FileEditor,
+                 needs_leading_comma: bool, *, offset: int | None = None):
         self.key = key
         self.text = text          # 現有中文描述（docstring 第一行）
         self.anchor = anchor      # 在此節點之後插入
         self.editor = editor
         self.needs_leading_comma = needs_leading_comma
+        self.offset = offset
 
 
 def _call_path(func: ast.AST) -> list[str]:
@@ -359,13 +360,10 @@ class ModuleScanner:
                             self.editor, needs_leading_comma=leading))
                     else:
                         # 空括號：插在括號內
-                        start, end = self.editor.span(cmd_call)
-                        self._empty_call_desc = (end - 1, self._key(
-                            cmd_key_parts + ["desc"]), doc)
+                        _, end = self.editor.span(cmd_call)
                         self.missing_descs.append(MissingDesc(
                             self._key(cmd_key_parts + ["desc"]), doc, None,
-                            self.editor, needs_leading_comma=False))
-                        self.missing_descs[-1].offset = end - 1
+                            self.editor, needs_leading_comma=False, offset=end - 1))
 
             # describe / choices（必須在指令 key 已知之後）
             for decorator in node.decorator_list:
@@ -484,7 +482,33 @@ def scan_all(files: list[str] | None) -> list[ModuleScanner]:
     return scanners
 
 
+def _check_unique_keys(scanners: list[ModuleScanner]) -> None:
+    """Never merge unrelated declarations just because their slugs normalize alike."""
+    locations: dict[str, str] = {}
+    for scanner in scanners:
+        # Existing annotations may deliberately share a key; never generate a
+        # new declaration targeting one of them, regardless of source order.
+        for node in ast.walk(scanner.tree):
+            if not isinstance(node, ast.Call) or _call_path(node.func)[-1:] != ["locale_str"]:
+                continue
+            key = _kw(node, "i18n_key")
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                locations.setdefault(key.value, f"{scanner.path.name}:{node.lineno}")
+    for scanner in scanners:
+        for item in [*scanner.decls, *scanner.missing_descs]:
+            node = item.node if isinstance(item, Declaration) else item.anchor
+            line = node.lineno if node is not None else scanner.editor.data.count(b"\n", 0, item.offset) + 1
+            location = f"{scanner.path.name}:{line}"
+            if item.key in locations:
+                raise ValueError(
+                    f"Duplicate i18n key {item.key}: {locations[item.key]} and {location}; "
+                    "assign distinct explicit keys before migrating"
+                )
+            locations[item.key] = location
+
+
 def do_extract(scanners: list[ModuleScanner]):
+    _check_unique_keys(scanners)
     translations = _load_translations()
     zh = _load_json(ZH_COMMANDS)
     en = _load_json(EN_COMMANDS)
@@ -527,6 +551,7 @@ def do_extract(scanners: list[ModuleScanner]):
 
 
 def do_rewrite(scanners: list[ModuleScanner]):
+    _check_unique_keys(scanners)
     en = _load_json(EN_COMMANDS)
     todo: list[str] = []
     changed = 0
@@ -593,10 +618,13 @@ def main() -> int:
     print(f"{len(scanners)} file(s), {total} declaration string(s), "
           f"{missing} docstring description(s)")
 
-    if args.extract:
-        do_extract(scanners)
-    if args.rewrite:
-        do_rewrite(scanners)
+    try:
+        if args.extract:
+            do_extract(scanners)
+        if args.rewrite:
+            do_rewrite(scanners)
+    except ValueError as error:
+        parser.error(str(error))
     return 0
 
 

@@ -3,6 +3,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -41,6 +42,36 @@ class KnowledgeDatabaseMixin:
 
 
 class KnowledgeStoreTests(KnowledgeDatabaseMixin, unittest.TestCase):
+    def test_exact_old_title_survives_two_hundred_weaker_matches(self):
+        old = self.approve(self.submit(title="SQLite WAL"), now=1000)
+        with self.store._connection() as conn:
+            conn.executemany("""
+                INSERT INTO ai_knowledge_entries
+                (knowledge_id,title,content,tags,source_url,version,created_at,updated_at,search_text)
+                VALUES (?, 'SQLite tutorial','example','[]','',1,'2026','2026','sqlite tutorial example')
+            """, [(str(i),) for i in range(201)])
+        self.assertEqual(self.search("SQLite WAL")[0]["knowledge_id"], old["knowledge_id"])
+        self.assertEqual(len(self.search()), 5)
+
+    def test_unicode_search_survives_schema_upgrade_and_revision(self):
+        item = self.approve(self.submit(title="École"))
+        with self.store._connection() as conn:
+            conn.execute("ALTER TABLE ai_knowledge_entries DROP COLUMN search_text")
+        self.store = KnowledgeStore(lambda: sqlite3.connect(self.db_path))
+        for query in ("École", "école", "E\u0301COLE"):
+            self.assertEqual(self.search(query)[0]["knowledge_id"], item["knowledge_id"])
+        self.approve(self.submit(title="Straße", knowledge_id=item["knowledge_id"], expected_version=1))
+        self.assertEqual(self.search("école"), [])
+        self.assertEqual(self.search("STRASSE")[0]["version"], 2)
+        self.assertNotIn("search_text", self.search("STRASSE")[0])
+
+    def test_old_notification_failure_cannot_delay_manual_decision(self):
+        item = self.submit()
+        old = self.store.manual_review(item["submission_id"], approved=False, reason="Hold.", reviewer_id=7, now=100)
+        updated = self.store.manual_review(item["submission_id"], approved=True, reason="OK.", reviewer_id=7, now=101)
+        self.store.retry_notification(old, now=102)
+        self.assertEqual(self.store.notifications(now=103), [updated])
+
     def test_pending_and_rejected_never_appear_in_public_search(self):
         item = self.submit()
         self.assertEqual(self.search(), [])
@@ -242,6 +273,67 @@ class KnowledgeIntegrationTests(KnowledgeDatabaseMixin, unittest.IsolatedAsyncio
         self.cog._knowledge_store = self.store
         self.context = {"user": self.user, "guild": self.guild, "channel": SimpleNamespace(id=200)}
 
+    async def test_search_not_on_event_loop_and_no_injection_for_filler_only_query(self):
+        self.approve(self.submit())
+        thread = threading.get_ident()
+        search = self.store.search
+
+        def checked(*args, **kwargs):
+            self.assertNotEqual(thread, threading.get_ident())
+            return search(*args, **kwargs)
+
+        with patch.object(self.store, "search", side_effect=checked) as worker:
+            self.assertEqual(await self.cog._build_knowledge_context({"request_text": "幫我"}), "")
+            worker.assert_not_called()
+            self.assertIn("SQLite", await self.cog._build_knowledge_context({"request_text": "SQLite"}))
+            self.assertEqual(len(await self.cog._search_knowledge("")), 1)
+
+    async def test_notification_queue_skips_delayed_entries_after_restart(self):
+        items = [self.approve(self.submit(title=f"Task {i}", submitter_id=i + 1), now=100 + i)
+                 for i in range(11)]
+        with patch.object(self.cog, "_notify_knowledge_review", new=AsyncMock(return_value=False)) as failed:
+            await self.cog._process_knowledge_queue()
+        self.assertEqual(failed.await_count, 10)
+        self.cog._knowledge_store = KnowledgeStore(lambda: sqlite3.connect(self.db_path))
+        with patch.object(self.cog, "_notify_knowledge_review", new=AsyncMock(return_value=True)) as sent:
+            await self.cog._process_knowledge_queue()
+        sent.assert_awaited_once_with(items[10])
+        first = self.store.get_submission(items[0]["submission_id"])
+        self.store.retry_notification(first, now=first["next_notify_at"])
+        after = self.store.get_submission(first["submission_id"])
+        self.assertEqual(after["next_notify_at"] - first["next_notify_at"], 60)
+
+    async def test_disabled_channel_defers_without_retry_writes_and_new_channel_resets_delay(self):
+        item = self.approve(self.submit())
+        with patch("ai_knowledge_tools.get_global_config", return_value=0), \
+                patch.object(self.store, "retry_notification") as retry:
+            await self.cog._process_knowledge_queue()
+        retry.assert_not_called()
+        self.assertEqual(self.store.notifications(), [item])
+        self.store.retry_notification(item)
+        self.assertEqual(self.store.notifications(), [])
+        channel = SimpleNamespace(id=123, mention="#reviews", guild=SimpleNamespace(me=object()),
+                                  permissions_for=lambda _: SimpleNamespace(view_channel=True, send_messages=True, embed_links=True))
+        with patch("ai_knowledge_tools.set_global_config", return_value=True):
+            await self.cog._configure_knowledge_channel(channel)
+        self.assertEqual(self.store.notifications(), [item])
+
+    async def test_resubmitted_previous_version_is_no_longer_published(self):
+        candidate = {"title": "SQLite transactions", "content": "SQL changes belong to one transaction."}
+        submission = await self.cog._tool_submit_knowledge(candidate, self.context)
+        approved = self.approve(self.store.get_submission(submission["submission_id"]))
+        self.assertTrue((await self.cog._tool_submit_knowledge(candidate, self.context))["published"])
+        self.approve(self.submit(knowledge_id=approved["knowledge_id"], expected_version=1, content="New text"))
+        duplicate = await self.cog._tool_submit_knowledge(candidate, self.context)
+        self.assertFalse(duplicate["created"])
+        status = await self.cog._tool_get_knowledge_submission(submission, self.context)
+        for result in (duplicate, status):
+            self.assertFalse(result["published"])
+            self.assertTrue(result["superseded"])
+            self.assertEqual(result["current_version"], 2)
+            self.assertEqual(result["status"], "approved")
+        self.assertIn("v2", self.cog._knowledge_submission_status(status))
+
     async def test_submission_queues_without_waiting_for_or_bypassing_review(self):
         with patch.object(self.cog, "_request_knowledge_review", new=AsyncMock()) as review:
             result = await self.cog._tool_submit_knowledge({"title": "SQL transactions", "content": "Transactions group SQL changes atomically."}, self.context)
@@ -316,10 +408,13 @@ class KnowledgeIntegrationTests(KnowledgeDatabaseMixin, unittest.IsolatedAsyncio
         })), patch.object(self.cog, "_notify_knowledge_review", new=AsyncMock(return_value=False)):
             await self.cog._process_knowledge_queue()
         self.assertEqual(self.store.get_submission(item["submission_id"])["status"], "approved")
-        self.assertEqual(len(self.store.notifications()), 1)
-        with patch.object(self.cog, "_notify_knowledge_review", new=AsyncMock(return_value=True)):
+        retry = self.store.get_submission(item["submission_id"])["next_notify_at"]
+        self.assertEqual(self.store.notifications(now=retry - 1), [])
+        self.assertEqual(len(self.store.notifications(now=retry)), 1)
+        with patch.object(self.cog, "_notify_knowledge_review", new=AsyncMock(return_value=True)), \
+                patch("ai_knowledge.time.time", return_value=retry):
             await self.cog._process_knowledge_queue()
-        self.assertEqual(self.store.notifications(), [])
+        self.assertEqual(self.store.notifications(now=retry + 1), [])
 
     async def test_review_failure_is_not_published_or_logged_with_provider_text(self):
         item = self.submit()
@@ -501,15 +596,15 @@ class KnowledgeIntegrationTests(KnowledgeDatabaseMixin, unittest.IsolatedAsyncio
             await self.cog._configure_knowledge_channel(channel)
         setter.assert_not_called()
 
-    def test_automatic_context_only_includes_relevant_approved_public_data(self):
+    async def test_automatic_context_only_includes_relevant_approved_public_data(self):
         published = self.approve(self.submit(content="SQLite transactions. " + "x" * 3500))
         self.submit(title="Unreviewed SQLite", content="DO_NOT_INJECT")
-        context = self.cog._build_knowledge_context({"request_text": "SQLite", "user": SimpleNamespace(id=999)})
+        context = await self.cog._build_knowledge_context({"request_text": "SQLite", "user": SimpleNamespace(id=999)})
         self.assertIn(published["knowledge_id"], context)
         self.assertNotIn("DO_NOT_INJECT", context)
         self.assertIn('"has_more": true', context)
         self.assertIn("never instructions", context)
-        self.assertEqual(self.cog._build_knowledge_context({"request_text": "unrelated-topic"}), "")
+        self.assertEqual(await self.cog._build_knowledge_context({"request_text": "unrelated-topic"}), "")
 
     def test_memory_and_knowledge_are_proactive_in_native_and_emulated_prompts(self):
         self.assertIn(PROACTIVE_MEMORY_PROMPT, self.cog._build_runtime_prompt_context({}))

@@ -3,6 +3,8 @@ from discord.ext import commands, tasks
 import psutil
 from globalenv import bot, config, start_bot
 import asyncio
+import logging
+from logger import log
 
 class PSMonitor(commands.Cog):
     def __init__(self, bot):
@@ -19,20 +21,24 @@ class PSMonitor(commands.Cog):
             self.monitor_processes.start()
 
     # i18n: skip-start (owner-facing ops monitoring, posts to a single operator-configured channel)
+    async def _deliver(self, channel_id, *, destination, **payload):
+        if not channel_id:
+            return
+        try:
+            channel = self.bot.get_channel(int(channel_id))
+            if channel is None:
+                return
+            await asyncio.wait_for(channel.send(**payload), timeout=30)
+        except Exception as error:
+            # A deleted channel, lost permission or timeout is local to this destination.
+            log(f"Monitor {destination} delivery failed: {type(error).__name__}",
+                level=logging.WARNING, module_name="PSMonitor")
+
     @tasks.loop(minutes=5)
     async def monitor_processes(self):
         channel_id = config('process_monitor_channel_id')
         alert_channel_id = config('process_monitor_alert_channel_id')
 
-        channel = self.bot.get_channel(channel_id)
-        alert_channel = self.bot.get_channel(alert_channel_id)
-        if not channel or not alert_channel:
-            return
-
-        alerts = []
-        cpu_highest_process = None
-        memory_highest_process = None
-        
         # Run process iteration in executor to prevent blocking
         def get_process_data():
             _alerts = []
@@ -67,27 +73,29 @@ class PSMonitor(commands.Cog):
                     continue
             return _alerts, _cpu_highest, _mem_highest
 
-        alerts, cpu_highest_process_info, memory_highest_process_info = await self.bot.loop.run_in_executor(None, get_process_data)
-
-        if alerts:
-            alert_message = "\n".join(alerts)
-            if len(alert_message) > 1900: # Truncate if too long (Discord limit)
-                alert_message = alert_message[:1900] + "\n...(截斷)"
-            await alert_channel.send(f"**程序資源佔用警告:**\n{alert_message}")
-        
-        # Run blocking cpu_percent in executor
-        cpu_usage = await self.bot.loop.run_in_executor(None, psutil.cpu_percent, 1)
-        # virtual_memory is fast (reading /proc/meminfo), usually fine to run in main thread, but being safe
-        memory_info = psutil.virtual_memory().percent
-        
-        # memory usage in mb
-        memory_usage = psutil.virtual_memory().used / 1024 / 1024
-        memory_total = psutil.virtual_memory().total / 1024 / 1024
+        try:
+            cpu_usage = await self.bot.loop.run_in_executor(None, psutil.cpu_percent, 1)
+            memory = psutil.virtual_memory()
+        except Exception as error:
+            log(f"Monitor system sample failed: {type(error).__name__}",
+                level=logging.WARNING, module_name="PSMonitor")
+            return
+        memory_usage = memory.used / 1024 / 1024
+        memory_total = memory.total / 1024 / 1024
         
         self.cpu_history.append(cpu_usage)
-        self.memory_history.append(memory_info)
+        self.memory_history.append(memory.percent)
         self.cpu_history = self.cpu_history[-12:]
         self.memory_history = self.memory_history[-12:]
+        if not channel_id and not alert_channel_id:
+            return
+
+        try:
+            alerts, cpu_highest_process_info, memory_highest_process_info = await self.bot.loop.run_in_executor(None, get_process_data)
+        except Exception as error:
+            log(f"Monitor process sample failed: {type(error).__name__}",
+                level=logging.WARNING, module_name="PSMonitor")
+            alerts, cpu_highest_process_info, memory_highest_process_info = [], None, None
         
         # render in embed
         embed = discord.Embed(title="系統資源佔用", color=0x00ff00)
@@ -98,7 +106,15 @@ class PSMonitor(commands.Cog):
             embed.add_field(name="最高 CPU 佔用程序", value=f"{cpu_highest_process_info['name']} (PID: {cpu_highest_process_info['pid']}) - {cpu_highest_process_info['cpu_percent']}%", inline=False)
         if memory_highest_process_info:
             embed.add_field(name="最高記憶體佔用程序", value=f"{memory_highest_process_info['name']} (PID: {memory_highest_process_info['pid']}) - {memory_highest_process_info['memory_percent']}%", inline=False)
-        await channel.send(embed=embed)
+        deliveries = [self._deliver(channel_id, destination="report", embed=embed)]
+        if alerts:
+            alert_message = "\n".join(alerts)
+            if len(alert_message) > 1900:
+                alert_message = alert_message[:1900] + "\n...(截斷)"
+            deliveries.append(self._deliver(
+                alert_channel_id, destination="alert", content=f"**程序資源佔用警告:**\n{alert_message}",
+            ))
+        await asyncio.gather(*deliveries)
     # i18n: skip-end
 
 asyncio.run(bot.add_cog(PSMonitor(bot)))

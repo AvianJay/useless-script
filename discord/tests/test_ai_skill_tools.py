@@ -261,6 +261,48 @@ class AISkillToolTests(unittest.IsolatedAsyncioTestCase):
         rejected = await self.cog._execute_ai_tool('send_resource', {'resource_id': fake.resource_id}, self.context)
         self.assertFalse(rejected['ok'])
 
+    async def test_only_first_attachment_is_queued_and_its_extension_survives(self):
+        resources = skill_session(self.context).resources
+        first = resources.add('a,b', filename='報表.csv')
+        second = resources.add('{}', filename='日誌.json')
+        sent = await self.cog._execute_ai_tool('send_resource', {'resource_id': first.resource_id}, self.context)
+        self.assertTrue(sent['data']['queued'])
+        self.assertTrue(sent['data']['filename'].endswith('.csv'))
+        for name, args in [('send_resource', {'resource_id': second.resource_id}),
+                           ('send_as_file', {'content': 'another file'})]:
+            rejected = await self.cog._execute_ai_tool(name, args, self.context)
+            self.assertFalse(rejected['ok'])
+            self.assertFalse(rejected['queued'])
+        self.assertEqual(self.cog._pop_pending_file_response(self.context)['content'], first.text)
+        empty = {}
+        sent = await self.cog._execute_ai_tool('send_as_file', {'filename': '日誌.json', 'content': '{}'}, empty)
+        self.assertTrue(sent['ok'])
+        self.assertTrue(empty['pending_file_response']['filename'].endswith('.json'))
+
+    async def test_escaped_resource_pages_round_trip_and_emulated_batches_stay_parseable(self):
+        text = '"a","b"\n' * 2500
+        resource = skill_session(self.context).resources.add(text, filename='fixture.csv')
+        pieces, offset = [], 0
+        while offset is not None:
+            args = {'resource_id': resource.resource_id, 'offset': offset, 'limit': 16000}
+            result = await self.cog._execute_ai_tool('read_resource', args, self.context)
+            self.assertLessEqual(len(json.dumps(result, ensure_ascii=False)), 20000)
+            page = result['data']
+            self.assertTrue(page['text'])
+            pieces.append(page['text'])
+            if not offset:
+                self.assertLess(page['next_offset'], 16000)
+                entries = [{'id': str(i), 'name': 'read_resource', 'result': result, 'arguments': args}
+                           for i in range(5)]
+                encoded = self.cog._tool_payload_text({'tool_results': entries})
+                self.assertLessEqual(len(encoded), 64000)
+                decoded = json.loads(encoded.split('\n', 1)[1])
+                for item in decoded['tool_results']:
+                    data = item['result']['data']
+                    self.assertEqual(data['text'], text[:data['next_offset']])
+            offset = page['next_offset']
+        self.assertEqual(''.join(pieces), text)
+
     async def test_general_tools_share_the_budget_with_non_browser_bridge_calls(self):
         skill_session(self.context).loaded.add('data-analysis')
         with patch.object(self.cog, 'MAX_SKILL_TOOL_CALLS', 1):

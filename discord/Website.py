@@ -11,20 +11,21 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 from hypercorn.config import Config
 from hypercorn.asyncio import serve
 from globalenv import bot, modules, config, on_ready_tasks, get_global_config, on_close_tasks
 from logger import log
 from PIL import Image, ImageDraw
 import aiohttp
-import requests
 from discord.ext import commands
+from command_totals import command_attempt_count
 from doc_markdown import load_docs_site
 from web_preview import build_link_preview
 
 # Shutdown event for graceful shutdown
-_shutdown_event: asyncio.Event = None
+_shutdown_event: asyncio.Event | None = None
+_server_task: asyncio.Task | None = None
 
 fully_ready = False  # To track if the bot is fully ready (after on_ready tasks)
 
@@ -171,14 +172,44 @@ def set_web_language():
                 f"儲存網站語言偏好時發生錯誤 (user_id={user_id}, locale={locale}): {error}",
                 module_name="Website",
             )
-    return redirect(target)
+    # A shared URL may carry an old language override. Keep all other query
+    # components byte-for-byte (including repeated keys) and keep the fragment.
+    parsed = urlsplit(target)
+    query = "&".join(
+        pair for pair in parsed.query.split("&")
+        if unquote_plus(pair.partition("=")[0]) != "lang"
+    )
+    return redirect(parsed._replace(query=query).geturl())
+
+
+_STATUS_TTL = 15
+_status_lock = Lock()
+_status_cache = None
+
+
+def _status_counts():
+    """Share the expensive part of a status snapshot across HTTP workers."""
+    global _status_cache
+    with _status_lock:
+        previous = _status_cache
+        if previous and previous[0] is bot and time.monotonic() < previous[1]:
+            return previous[2]
+        try:
+            user_count = len({member.id for member in bot.get_all_members()})
+        except RuntimeError:
+            # The Discord event loop can change the member cache mid-iteration.
+            user_count = previous[2][0] if previous and previous[0] is bot else None
+        counts = user_count, command_attempt_count(get_global_config)
+        _status_cache = (bot, time.monotonic() + _STATUS_TTL, counts)
+        return counts
+
 
 @app.route('/api/status')
 def api_status():
     try:
         bot_latency = round(bot.latency * 1000)  # Convert to milliseconds
-    except OverflowError:
-        bot_latency = "N/A"
+    except (TypeError, ValueError, OverflowError):
+        bot_latency = None
     if bot.is_ready():
         if fully_ready:
             status_text = "online"
@@ -186,16 +217,18 @@ def api_status():
             status_text = "starting"
     else:
         status_text = "offline"
+    user = bot.user
+    user_count, attempts = _status_counts()
     status = {
         "status": status_text,
-        "name": bot.user.name,
-        "avatar_url": str(bot.user.avatar.url) if bot.user.avatar else None,
-        "id": str(bot.user.id),
+        "name": user.name if user else None,
+        "avatar_url": str(user.avatar.url) if user and user.avatar else None,
+        "id": str(user.id) if user else None,
         "uptime": UtilCommands.get_uptime_seconds() if UtilCommands else None,
         "server_count": len(bot.guilds),
-        "user_count": len(set(bot.get_all_members())),
-        "user_install_count": bot.application.approximate_user_install_count if bot.application else None,
-        "command_stats": sum(get_global_config("command_usage_stats", {}).values()) + sum(get_global_config("app_command_usage_stats", {}).values()) + sum(get_global_config("command_error_stats", {}).values()) + sum(get_global_config("app_command_error_stats", {}).values()),
+        "user_count": user_count,
+        "user_install_count": getattr(bot.application, "approximate_user_install_count", None),
+        "command_stats": attempts,
         "latency_ms": bot_latency,
         "version": UtilCommands.full_version if UtilCommands else "N/A"
     }
@@ -238,7 +271,6 @@ def privacy_policy():
 @app.route('/terms-of-service')
 def terms_of_service():
     return render_template('TermsofService.html', bot=bot, gtag=config("website_gtag", ""), link_preview=_get_link_preview("terms"))
-AVATAR_ICO = None
 AVATAR_PNG = None
 _avatar_png_url = None
 _avatar_png_retry_at = 0.0
@@ -314,26 +346,40 @@ def og_image():
     data, max_age = _get_og_image()
     return send_file(BytesIO(data), mimetype='image/png', max_age=max_age)
 
+@lru_cache(maxsize=2)
+def _favicon_bytes(png: bytes) -> bytes:
+    output = BytesIO()
+    with Image.open(BytesIO(png)) as image:
+        image.save(output, format="ICO", sizes=[(32, 32)])
+    return output.getvalue()
+
+
 @app.route('/favicon.ico')
 def favicon():
-    global AVATAR_ICO
-    if AVATAR_ICO is None:
-        avatar_url = str(bot.user.avatar.url) if bot.user.avatar else None
-        if avatar_url:
-            avatar_path = os.path.join('static', 'avatar_temp.ico')
-            try:
-                avatar_image = Image.open(requests.get(avatar_url, stream=True).raw)
-                avatar_image.save(avatar_path, format='ICO', sizes=[(32, 32)])
-                AVATAR_ICO = avatar_path
-            except Exception as e:
-                log(f"無法下載或轉換機器人頭像為 favicon: {e}", module_name="Website")
-                AVATAR_ICO = os.path.join('static', 'favicon.ico')
-        else:
-            AVATAR_ICO = os.path.join('static', 'favicon.ico')
-    return send_from_directory('static', os.path.basename(AVATAR_ICO))
+    # Share the bounded download, avatar-change detection and retry cooldown.
+    png, max_age = _get_og_image()
+    if png is _fallback_og_image() and (Path(app.static_folder) / "favicon.ico").is_file():
+        return send_from_directory("static", "favicon.ico", max_age=max_age)
+    return send_file(BytesIO(_favicon_bytes(png)), mimetype="image/x-icon", max_age=max_age)
+
+
+async def _serve_webserver(web_app, settings, shutdown):
+    global _server_task, _shutdown_event
+    try:
+        await serve(web_app, settings, shutdown_trigger=shutdown.wait)
+    except Exception as error:
+        log(f"Website server stopped: {type(error).__name__}", level=logging.ERROR, module_name="Website")
+    finally:
+        if _shutdown_event is shutdown:
+            _server_task = None
+            _shutdown_event = None
+
 
 async def start_webserver():
-    global _shutdown_event
+    global _server_task, _shutdown_event
+    # No await between checking and registering: reconnects share one listener.
+    if _server_task is not None and not _server_task.done():
+        return
     host = config("webserver_host")
     port = config("webserver_port")
     ssl = config("webserver_ssl")
@@ -359,18 +405,23 @@ async def start_webserver():
     except Exception as e:
         log(f"Explore.asgi_app 未啟用，改用 Flask WSGI：{e}", module_name="Website")
 
-    # Create shutdown event for graceful shutdown
+    # serve() may still fail to bind. Do not announce a successful startup here.
     _shutdown_event = asyncio.Event()
-    asyncio.create_task(serve(web_app, hypercorn_config, shutdown_trigger=_shutdown_event.wait))
-    log(f"網站伺服器已啟動 (Hypercorn) - http{'s' if ssl else ''}://{host}:{port}", module_name="Website")
+    _server_task = asyncio.create_task(_serve_webserver(web_app, hypercorn_config, _shutdown_event))
+    log("正在啟動網站伺服器 (Hypercorn)...", module_name="Website")
 
 
 async def stop_webserver():
     """Stop the webserver gracefully"""
-    global _shutdown_event
-    if _shutdown_event is not None:
-        log("正在關閉網站伺服器...", module_name="Website")
-        _shutdown_event.set()
+    task = _server_task
+    if task is None:
+        return
+    log("正在關閉網站伺服器...", module_name="Website")
+    _shutdown_event.set()
+    try:
+        await asyncio.wait_for(task, timeout=15)
+    except TimeoutError:
+        log("Website shutdown timed out", level=logging.WARNING, module_name="Website")
 
 
 # Register close handler
@@ -383,7 +434,6 @@ class Website(commands.Cog):
     
     @commands.Cog.listener()
     async def on_ready(self):
-        log("正在啟動網站伺服器...", module_name="Website")
         await start_webserver()
 
 asyncio.run(bot.add_cog(Website(bot)))

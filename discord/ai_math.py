@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 
 DISPLAY_MATH_PATTERN = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$", re.DOTALL)
 INLINE_MATH_PATTERN = re.compile(
-    r"(?<!\\)(?<!\$)\$(?!\$)([^\n$]+?)(?<!\\)\$(?!\$)"
+    r"(?<!\\)(?<!\$)\$(?![\s$])([^\n$]+?)(?<![\\\s])\$(?!\$)"
 )
 CODE_PATTERN = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
 ALIGN_ENV_PATTERN = re.compile(r"\\(?:begin|end)\{(?:aligned|align\*?|gathered|split)\}")
@@ -50,20 +50,29 @@ def _starts_currency_amount(text: str, dollar_index: int) -> bool:
     return bool(re.match(r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)", following))
 
 
-def _is_currency_price_pair(text: str, match: re.Match) -> bool:
-    return _starts_currency_amount(text, match.start()) and _starts_currency_amount(
-        text,
-        match.end() - 1,
-    )
+def _is_currency_prefix(text: str, match: re.Match) -> bool:
+    if not _starts_currency_amount(text, match.start()):
+        return False
+    if _starts_currency_amount(text, match.end() - 1):
+        return True
+    # A price and the following formula need not be separated by spaces
+    # (especially in CJK text). Don't consume the next opening delimiter.
+    following = INLINE_MATH_PATTERN.match(text, match.end() - 1)
+    return bool(following and looks_like_inline_math(following.group(1))
+                and re.search(r"[，。；：、！？;]|,(?!\d)|[/／][^\W\d_]{2,}", match.group(1)))
 
 
 def iter_math_matches(text: str):
     matches = [(match, False) for match in DISPLAY_MATH_PATTERN.finditer(text)]
-    matches.extend(
-        (match, True)
-        for match in INLINE_MATH_PATTERN.finditer(text)
-        if not _is_currency_price_pair(text, match)
-    )
+    cursor = 0
+    while match := INLINE_MATH_PATTERN.search(text, cursor):
+        if _is_currency_prefix(text, match) or not looks_like_inline_math(match.group(1)):
+            # The apparent closing delimiter may actually start the next
+            # expression (e.g. a bare price immediately followed by math).
+            cursor = match.end() - 1
+            continue
+        matches.append((match, True))
+        cursor = match.end()
     return sorted(matches, key=lambda item: item[0].start())
 
 

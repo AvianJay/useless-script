@@ -3,6 +3,7 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 import json
+import logging
 import re
 
 try:
@@ -15,6 +16,7 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _LIST_RE = re.compile(r"^-\s+(.*)$")
 _BLOCKQUOTE_RE = re.compile(r"^>\s?(.*)$")
 _CODE_FENCE_RE = re.compile(r"^```([A-Za-z0-9_-]+)?\s*$")
+_SEARCH_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _HTML_HEADING_RE = re.compile(r"<h(?P<level>[1-6])>(?P<inner>.*?)</h(?P=level)>", re.DOTALL)
 _ICON_TOKEN_RE = re.compile(r"\[icon:([a-z0-9_-]+)\]")
 
@@ -403,6 +405,19 @@ def _docs_signature(locale_dir: Path, fallback_dir: Path | None) -> tuple:
     return tuple(signature)
 
 
+def read_docs_manifest(path: Path) -> dict:
+    """Use the same decoding and shape checks for the site and the locale linter."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+        raise ValueError("expected a groups array")
+    for group in data["groups"]:
+        if not isinstance(group, dict) or not isinstance(group.get("items"), list):
+            raise ValueError("expected a group with an items array")
+        if not all(isinstance(item, dict) for item in group["items"]):
+            raise ValueError("expected section objects")
+    return data
+
+
 def load_docs_site(directory: str | Path, locale: str | None = None) -> tuple[list[dict], list[dict]]:
     """載入文件站台。
 
@@ -431,8 +446,14 @@ def load_docs_site(directory: str | Path, locale: str | None = None) -> tuple[li
     fallback_sections_dir = (fallback_dir / "sections") if fallback_dir else None
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception:
+        manifest = read_docs_manifest(manifest_path)
+    except (OSError, ValueError) as error:
+        logging.getLogger(__name__).warning("Could not load docs manifest %s: %s", manifest_path, error)
+        if cached is not None:
+            return cached[1]
+        if not is_fallback_locale:
+            groups, sections = load_docs_site(docs_dir)
+            return groups, [dict(section, translated=False) for section in sections]
         return [], []
 
     groups: list[dict] = []
@@ -504,9 +525,11 @@ def _strip_markdown_inline(text: str) -> str:
 def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dict]:
     entries: list[dict] = []
     document_title = ""
+    file_title = Path(source).stem
     intro_lines: list[str] = []
     current_heading = ""
     current_lines: list[str] = []
+    fence = ""
 
     def flush_section() -> None:
         nonlocal current_heading, current_lines
@@ -515,7 +538,8 @@ def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dic
             return
         section_text = _strip_markdown_inline("\n".join(current_lines))
         if section_text:
-            title = f"{document_title} / {current_heading}" if document_title else current_heading
+            parent = document_title or file_title
+            title = f"{parent} / {current_heading}" if parent else current_heading
             entries.append(
                 {
                     "category": "docs",
@@ -528,6 +552,16 @@ def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dic
 
     for raw_line in str(markdown_text or "").splitlines():
         line = raw_line.rstrip()
+        marker = _SEARCH_FENCE_RE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            else:
+                (current_lines if current_heading else intro_lines).append(line)
+            continue
+        if marker:
+            fence = marker[1]
+            continue
         heading_match = _HEADING_RE.match(line)
         if heading_match:
             flush_section()
@@ -535,6 +569,7 @@ def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dic
             heading_text, _tags = _split_heading_tags(_strip_markdown_inline(heading_match.group(2)))
             if level == 1 and not document_title:
                 document_title = heading_text
+                current_heading = ""
                 continue
             current_heading = heading_text
             continue
@@ -547,12 +582,12 @@ def extract_markdown_search_entries(markdown_text: str, source: str) -> list[dic
     flush_section()
 
     intro_text = _strip_markdown_inline("\n".join(intro_lines))
-    if document_title:
+    if document_title or intro_text:
         entries.insert(
             0,
             {
                 "category": "module",
-                "title": document_title,
+                "title": document_title or file_title,
                 "text": intro_text,
                 "source": source,
             },

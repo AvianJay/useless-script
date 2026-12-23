@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from globalenv import bot, start_bot, get_user_data, set_user_data, get_command_mention, modules, failed_modules, config, get_global_config, get_emoji_by_name, get_emoji_mention_by_name
+from command_totals import command_attempt_count
 from CustomPrefix import get_prefix
 from typing import Union
 from datetime import datetime, timezone
@@ -344,7 +345,7 @@ def build_bot_info_embed(*, full: bool, user_count_value: str | int, include_tim
     embed.add_field(name=t("utilcommands.botinfo.field.memory_usage"), value=f"{psutil.virtual_memory().percent}%")
     embed.add_field(name="Discord.py " + t("utilcommands.botinfo.field.version_suffix"), value=discord.__version__)
     embed.add_field(name="Python " + t("utilcommands.botinfo.field.version_suffix"), value=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
-    embed.add_field(name=t("utilcommands.botinfo.field.command_usage_count"), value=f"{sum(get_global_config('command_usage_stats', {}).values()) + sum(get_global_config('app_command_usage_stats', {}).values()) + sum(get_global_config('command_error_stats', {}).values()) + sum(get_global_config('app_command_error_stats', {}).values())}", inline=False)
+    embed.add_field(name=t("utilcommands.botinfo.field.command_usage_count"), value=str(command_attempt_count(get_global_config)), inline=False)
     embed.add_field(name=t("utilcommands.botinfo.field.uptime"), value=uptime)
     embed.add_field(name=t("utilcommands.botinfo.field.database_info"),
                     value=t("utilcommands.botinfo.database_info_value", total=dbcount["total"],

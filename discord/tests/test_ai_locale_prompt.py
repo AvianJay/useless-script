@@ -24,7 +24,7 @@ class AILocalePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("自然な日本語", ja)
         self.assertIn("明確に指定", ja)
 
-    def test_system_prompt_uses_effective_locale(self):
+    async def test_system_prompt_uses_effective_locale(self):
         command = AICommands.__new__(AICommands)
         command._build_runtime_prompt_context = lambda _context: ""
         command._get_docs_feature_prompt = lambda: ""
@@ -36,7 +36,7 @@ class AILocalePromptTests(unittest.IsolatedAsyncioTestCase):
             ("ja", "自然な日本語"),
         ):
             with self.subTest(locale=locale), i18n.use_locale(locale):
-                prompt = command._build_system_with_context()
+                prompt = await command._build_system_with_context()
                 self.assertIn(expected, prompt)
 
     async def test_parallel_locale_scopes_do_not_cross_contaminate(self):

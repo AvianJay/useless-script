@@ -211,11 +211,17 @@ def extract_attachment(data: bytes, filename: str) -> tuple[str, str, bool]:
                     truncated = True
                     break
                 writer.writerow([f"[Sheet: {sheet.title}]"])
-                for index, row in enumerate(sheet.iter_rows(max_col=100, values_only=True)):
+                # Read-only mode can otherwise pad every row to the supplied
+                # width (or omit cells if the producer declared a bad range).
+                sheet.reset_dimensions()
+                for index, row in enumerate(sheet.iter_rows(values_only=True)):
                     if index >= 5000 or output.tell() >= MAX_EXTRACTED_CHARS:
                         truncated = True
                         break
-                    writer.writerow([str(value)[:4000] if value is not None else "" for value in row])
+                    truncated |= len(row) > 100
+                    cells = [str(value) if value is not None else "" for value in row[:100]]
+                    truncated |= any(len(value) > 4000 for value in cells)
+                    writer.writerow(value[:4000] for value in cells)
         finally:
             book.close()
         text = output.getvalue()

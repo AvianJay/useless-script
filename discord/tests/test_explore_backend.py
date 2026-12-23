@@ -1822,6 +1822,31 @@ class SeatTests(ExploreBackendTestCase):
         self.assertEqual(sorted(call.args[1]["user_id"] for call in stood), ["2", "3"])
         self.assertEqual({(call.args[1]["x"], call.args[1]["y"]) for call in stood}, {(3, 4), (4, 4)})
 
+    async def test_removal_waits_for_a_seat_lookup_then_stands_the_player(self):
+        sofa = self.place("sofa", 3, 4)
+        player = self.enter("2", 4, 5)
+        admin = self.enter(self.ADMIN, 1, 1)
+        checked, resume = asyncio.Event(), asyncio.Event()
+        to_thread = asyncio.to_thread
+
+        async def delay_after_read(fn, *args, **kwargs):
+            result = await to_thread(fn, *args, **kwargs)
+            if fn is Explore.find_space_seat:
+                checked.set()
+                await resume.wait()
+            return result
+
+        with patch.object(Explore.asyncio, "to_thread", side_effect=delay_after_read):
+            take = asyncio.create_task(self.take(player, 4, 4))
+            await asyncio.wait_for(checked.wait(), 2)
+            remove = asyncio.create_task(Explore.on_object_remove(admin, {"id": sofa["id"]}))
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.gather(take, remove)
+        self.assertEqual(Explore.get_space_objects(self.GUILD), [])
+        self.assertIsNone(self.seat_of("2"))
+        self.assertEqual(len(self.emitted("user_stood")), 1)
+
     async def test_rejoining_the_room_resets_the_seat(self):
         self.place("sofa", 3, 4)
         sid = self.enter("2", 3, 5)
@@ -1889,6 +1914,17 @@ class NoteTests(ExploreBackendTestCase):
         self.assertEqual(posted[0].kwargs["room"], self.GUILD)
         self.assertNotIn("skip_sid", posted[0].kwargs)  # 自己也要收到，才知道留言的 id
         self.assertEqual(self.emitted("chat_message"), [])  # 留言不會跑進聊天
+
+    async def test_draft_ack_is_correlated_and_old_room_is_ignored(self):
+        self.board()
+        sid = self.join("2")
+        payload = {"text": "hello", "request_id": "n1", "guild_id": "222"}
+        await Explore.on_note_post(sid, payload)
+        self.assertFalse(Explore.get_space_notes(self.GUILD))
+        await Explore.on_note_post(sid, {**payload, "guild_id": self.GUILD})
+        self.assertEqual(self.emitted("note_posted")[0].args[1]["request_id"], "n1")
+        await Explore.on_note_post(sid, {"text": "next", "request_id": "n2"})
+        self.assertEqual(self.emitted("note_error")[0].args[1]["request_id"], "n2")
 
     async def test_notes_need_a_board_but_outlive_it(self):
         member = self.join("2")
@@ -2024,6 +2060,22 @@ class NoteTests(ExploreBackendTestCase):
         self.assertEqual(data["board"]["can_post"], True)
         self.assertEqual(data["board"]["can_manage"], False)
         self.assertEqual(data["board"]["max_length"], Explore.NOTE_MAX_LENGTH)
+        previous = fetch("100")["notes"]
+        self.assertEqual([n["text"] for n in previous], ["note 0", *texts])
+        self.assertEqual(len(fetch("102")["notes"]), Explore.NOTE_VISIBLE)
+
+    async def test_old_personal_notes_can_be_removed_to_free_quota(self):
+        self.board()
+        for i in range(Explore.NOTE_PER_USER):
+            Explore.post_space_note(self.GUILD, "2", "me", str(i), now=i * 60)
+        for i in range(Explore.NOTE_VISIBLE):
+            Explore.post_space_note(self.GUILD, 100 + i, "other", str(i), now=200 + i)
+        visible = Explore.get_space_notes(self.GUILD, viewer_id="2")
+        mine = [note for note in visible if note["user_id"] == "2"]
+        self.assertEqual(len(mine), Explore.NOTE_PER_USER)
+        Explore.remove_space_note(self.GUILD, "2", mine[0]["id"], is_admin=False)
+        result = Explore.post_space_note(self.GUILD, "2", "me", "new", now=999)
+        self.assertEqual(result["text"], "new")
 
 
 class GrowthTests(ExploreBackendTestCase):
@@ -3065,6 +3117,26 @@ class VisitTests(ExploreBackendTestCase):
         self.visit("2", "Alice")
         self.assertEqual(len(self.rows()), 1)
 
+    async def test_visit_preference_and_cleanup_commit_or_roll_back_together(self):
+        self.visit("2", "Alice")
+        with closing(database.db.get_connection()) as conn, conn:
+            conn.execute("""CREATE TRIGGER fail_cleanup BEFORE DELETE ON explore_space_visits
+                            BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        with self.assertRaises(sqlite3.Error):
+            Explore.set_visits_hidden("2", True)
+        self.assertFalse(Explore.is_visits_hidden("2"))
+        self.assertEqual(len(self.rows()), 1)
+
+    async def test_concurrent_hide_leaves_no_named_records(self):
+        await asyncio.gather(
+            asyncio.to_thread(self.visit, "2", "Alice"),
+            asyncio.to_thread(Explore.pet_space_mascot, self.GUILD, "2", "Alice", True),
+            asyncio.to_thread(Explore.set_visits_hidden, "2", True),
+        )
+        self.assertTrue(Explore.is_visits_hidden("2"))
+        self.assertFalse(self.rows())
+        self.assertFalse(Explore.get_mascot_petters(self.GUILD)["petters"])
+
     async def test_joining_records_the_visit_and_leaving_updates_its_time(self):
         server = {"enabled": True, "is_public": True, "require_join": False, "invite_link": None}
 
@@ -3130,6 +3202,10 @@ class VisitTests(ExploreBackendTestCase):
         token = Explore._issue_explore_auth_token(1, "tester", {self.GUILD})
         headers = {"Authorization": f"Bearer {token}"}
         self.assertEqual(client.post("/api/explore/visits/hidden", json={"hidden": "yes"}, headers=headers).status_code, 400)
+        with patch.object(Explore, "write_user_value", side_effect=sqlite3.OperationalError("fixture")):
+            failed = client.post("/api/explore/visits/hidden", json={"hidden": True}, headers=headers)
+            self.assertEqual(failed.status_code, 503)
+            self.assertEqual(len(self.rows()), 1)
         response = client.post("/api/explore/visits/hidden", json={"hidden": True}, headers=headers)
         self.assertEqual(response.get_json(), {"hidden": True})
         self.assertEqual(self.rows(), [])
@@ -3178,6 +3254,15 @@ class StatusTextTests(ExploreBackendTestCase):
         await Explore.on_status_set(self.sid, {})
         self.assertIsNone(Explore.space_players[self.GUILD]["1"]["status"])
         self.assertEqual([call.args[1]["status"] for call in self.emitted("user_status")], [{"preset": "focus", "text": None}, None])
+
+    async def test_status_ack_and_retry_identify_the_submission(self):
+        await Explore.on_status_set(self.sid, {"preset": "focus", "request_id": "s1"})
+        await Explore.on_status_set(self.sid, {"preset": "music", "request_id": "s2"})
+        self.assertEqual(self.emitted("user_status")[0].args[1]["request_id"], "s1")
+        retry, = self.emitted("status_retry")
+        self.assertEqual(retry.kwargs, {"to": self.sid})
+        self.assertEqual(retry.args[1]["request_id"], "s2")
+        self.assertGreater(retry.args[1]["retry_ms"], 0)
 
     async def test_not_in_a_room_does_nothing(self):
         sid = self.add_session("sid-2", "2", room=None, token="tok-2")
@@ -3927,6 +4012,29 @@ class MascotTests(ExploreBackendTestCase):
         mascot = Explore.get_space_mascot(self.GUILD, self.NOW)
         self.assertEqual((mascot["pets_total"], mascot["today"], mascot["mood"]), (3, 2, "happy"))
 
+    async def test_concurrent_first_pets_and_settings_preserve_the_count_and_name(self):
+        first, second, duplicate, _ = await asyncio.gather(
+            asyncio.to_thread(self.pet, "2"),
+            asyncio.to_thread(self.pet, "3"),
+            asyncio.to_thread(self.pet, "2"),
+            asyncio.to_thread(Explore.update_space_mascot, self.GUILD, name="Rex"),
+        )
+        self.assertEqual(sum(int(row["counted"]) for row in (first, second, duplicate)), 2)
+        mascot = Explore.get_space_mascot(self.GUILD, self.NOW)
+        self.assertEqual((mascot["pets_total"], mascot["name"]), (2, "Rex"))
+
+    async def test_mascot_ack_is_private_and_correlated(self):
+        admin = self.enter(self.ADMIN)
+        await Explore.on_mascot_settings(admin, {"name": "Rex", "request_id": "m1"})
+        update, = self.emitted("mascot_state")
+        self.assertNotIn("request_id", update.args[1])
+        ack, = self.emitted("mascot_saved")
+        self.assertEqual(ack.kwargs, {"to": admin})
+        self.assertEqual(ack.args[1]["request_id"], "m1")
+        self.assertEqual(ack.args[1]["mascot"]["name"], "Rex")
+        await Explore.on_mascot_settings(admin, {"species": "dragon", "request_id": "m2"})
+        self.assertEqual(self.emitted("mascot_error")[0].args[1]["request_id"], "m2")
+
     def test_uncounted_pets_do_not_reset_the_20_hours(self):
         self.pet("2", hours_ago=21)
         self.pet("2", hours_ago=10)  # 不算：還不到 20 小時
@@ -4380,6 +4488,7 @@ class SeasonTests(ExploreBackendTestCase):
         self.assertEqual(body["season"], {
             "id": "winter_test", "name": "冬季活動", "hint": "❄️ 到 {date}", "weather": "snow", "power": 4,
             "maps": [1, 2], "souvenir": self.SNOWMAN, "greet": None, "ends_at": int(self.END),
+            "remaining_seconds": self.END - self.START - 3600,
         })
         with patch.object(Explore, "_season_time", lambda: self.END):
             self.assertEqual(client.get("/api/explore/season", headers=headers).get_json(), {"season": None})

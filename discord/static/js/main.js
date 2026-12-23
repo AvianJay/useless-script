@@ -1,14 +1,19 @@
 const numberFormatter = new Intl.NumberFormat(window.I18N_LOCALE || "zh-TW");
 
+function statusNumber(value) {
+    if (typeof value === "number") return value;
+    return typeof value === "string" && value.trim() ? Number(value) : NaN;
+}
+
 function formatNumber(value) {
-    const number = Number(value);
+    const number = statusNumber(value);
     return Number.isFinite(number)
         ? numberFormatter.format(number)
         : t("web.index.js.unavailable");
 }
 
 function secondsToDhms(seconds) {
-    const value = Number(seconds);
+    const value = statusNumber(seconds);
     if (!Number.isFinite(value)) return t("web.index.js.unavailable");
     const remaining = Math.max(0, Math.floor(value));
     const units = [
@@ -91,12 +96,12 @@ document.addEventListener("DOMContentLoaded", function () {
             return response.json();
         })
         .then(function (data) {
-            document.title = t("web.index.js.title", { name: data.name });
+            if (data.name) document.title = t("web.index.js.title", { name: data.name });
 
             const avatarEl = document.getElementById("botavatar");
-            if (avatarEl) avatarEl.src = data.avatar_url || "";
+            if (avatarEl && data.avatar_url) avatarEl.src = data.avatar_url;
             const nameEl = document.getElementById("botname");
-            if (nameEl) nameEl.textContent = data.name;
+            if (nameEl && data.name) nameEl.textContent = data.name;
 
             const statusBadge = document.getElementById("botstatus-badge");
             if (statusBadge) {
@@ -115,12 +120,12 @@ document.addEventListener("DOMContentLoaded", function () {
             }
 
             const navAvatar = document.getElementById("nav-avatar");
-            if (navAvatar) {
-                navAvatar.src = data.avatar_url || "";
+            if (navAvatar && data.avatar_url) {
+                navAvatar.src = data.avatar_url;
                 navAvatar.style.display = "inline-block";
             }
             const navName = document.getElementById("nav-name");
-            if (navName) navName.textContent = data.name;
+            if (navName && data.name) navName.textContent = data.name;
 
             const values = {
                 "stat-servers": data.server_count,
@@ -134,7 +139,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
             const statPing = document.getElementById("stat-ping");
             if (statPing) {
-                const latency = Number(data.latency_ms);
+                const latency = statusNumber(data.latency_ms);
                 statPing.textContent = Number.isFinite(latency)
                     ? `${numberFormatter.format(latency)} ms`
                     : t("web.index.js.unavailable");
@@ -142,7 +147,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const statVersion = document.getElementById("stat-version");
             if (statVersion) statVersion.textContent = data.version || t("web.index.js.unavailable");
 
-            uptimeSeconds = Number(data.uptime);
+            uptimeSeconds = statusNumber(data.uptime);
             if (Number.isFinite(uptimeSeconds)) {
                 updateUptime();
                 setInterval(updateUptime, 1000);

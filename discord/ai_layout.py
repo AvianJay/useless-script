@@ -85,6 +85,35 @@ _CODE_MARK = chr(1)
 CODE_PLACEHOLDER_PATTERN = re.compile(_CODE_MARK + r"CODE(\d+)" + _CODE_MARK)
 
 
+def rich_text_ranges(text: str):
+    """Yield source spans that accept generated images, outside layout controls."""
+    # Keep source offsets stable: markup inside a code sample isn't a control.
+    def mask(match):
+        return re.sub(r"[^\r\n]", "\x02", match.group())
+
+    masked = INLINE_CODE_PATTERN.sub(mask, CODE_FENCE_PATTERN.sub(mask, text))
+    boundaries = sorted(
+        (*TOKEN_PATTERN.finditer(masked), *LEGACY_FOLLOWUP_PATTERN.finditer(masked)),
+        key=lambda match: match.start(),
+    )
+    cursor = 0
+    block = None
+    for match in boundaries:
+        if match.start() < cursor:
+            continue
+        if not block and match.start() > cursor:
+            yield cursor, match.start()
+        if match.re is TOKEN_PATTERN:
+            if match.group("open"):
+                name = match.group("open").lower()
+                block = None if name == "container" else name
+            elif match.group("close") and match.group("close").lower() in (block, "container"):
+                block = None
+        cursor = match.end()
+    if not block and cursor < len(text):
+        yield cursor, len(text)
+
+
 @dataclass
 class Text:
     content: str

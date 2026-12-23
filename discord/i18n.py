@@ -46,8 +46,6 @@ from discord.app_commands.translator import (
     locale_str,
 )
 
-from database import db
-
 SOURCE_LOCALE = "zh-TW"   # 語言檔的原文語言
 DEFAULT_LOCALE = "zh-TW"  # 無任何訊號時的預設
 LOCALES_DIR = Path(__file__).parent / "locales"
@@ -110,10 +108,14 @@ def _flatten(prefix: str, node: dict, out: dict) -> None:
         key = f"{prefix}.{k}" if prefix else str(k)
         if isinstance(v, dict):
             if v and set(v.keys()) <= _PLURAL_KEYS:
+                if not all(isinstance(text, str) for text in v.values()):
+                    raise ValueError(f"{key}: plural forms must be strings")
                 out[key] = v  # 複數項整包保留
             else:
                 _flatten(key, v, out)
         else:
+            if v is not None and not isinstance(v, str):
+                raise ValueError(f"{key}: expected a string or null")
             out[key] = v  # str 或 null（null = 尚未翻譯）
 
 
@@ -128,42 +130,62 @@ def _scan_signature() -> tuple:
     return tuple(sig)
 
 
-def reload_catalogs() -> dict[str, int]:
-    """重新載入全部語言檔。回傳 {locale: key 數}。"""
+def _read_catalogs() -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Build a candidate without modifying the live translations or their cache."""
+    catalogs: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for entry in sorted(LOCALES_DIR.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_file() and entry.suffix == ".json":
+            locale, files = entry.stem, [entry]
+        elif entry.is_dir():
+            locale, files = entry.name, sorted(entry.glob("*.json"))
+        else:
+            continue
+        flat = catalogs.setdefault(locale, {})
+        for path in files:
+            ns = "" if path == entry else path.stem
+            if ns.startswith("_"):
+                ns = _NAMESPACE_ALIASES.get(ns[1:], ns[1:])
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+                _flatten(ns, data, flat)
+            except (OSError, ValueError) as error:
+                errors.append(f"{path}: {error}")
+    if SOURCE_LOCALE not in catalogs:
+        errors.append(f"missing source locale: {SOURCE_LOCALE}")
+    for locale, flat in catalogs.items():
+        if not flat:
+            errors.append(f"empty locale: {locale}")
+    return catalogs, errors
+
+
+def reload_catalogs(*, strict: bool = False) -> dict[str, int]:
+    """Reload as a unit. Lint must see failures, not a previous good snapshot."""
     global _catalogs, _loaded, _dir_signature
     with _load_lock:
-        catalogs: dict[str, dict[str, Any]] = {}
-        if LOCALES_DIR.exists():
-            for entry in sorted(LOCALES_DIR.iterdir()):
-                if entry.name.startswith("."):
-                    continue  # .migrated / .coverage.json 等中繼檔
-                if entry.is_file() and entry.suffix == ".json":
-                    # 單檔形式 locales/<locale>.json
-                    flat = catalogs.setdefault(entry.stem, {})
-                    try:
-                        data = json.loads(entry.read_text(encoding="utf-8-sig"))
-                    except (OSError, ValueError) as e:
-                        _log.error("Failed to load locale file %s: %s", entry, e)
-                        continue
-                    _flatten("", data, flat)
-                elif entry.is_dir() and not entry.name.startswith("."):
-                    # 目錄形式 locales/<locale>/<namespace>.json
-                    flat = catalogs.setdefault(entry.name, {})
-                    for f in sorted(entry.glob("*.json")):
-                        ns = f.stem
-                        if ns.startswith("_"):
-                            ns = _NAMESPACE_ALIASES.get(ns[1:], ns[1:])
-                        try:
-                            data = json.loads(f.read_text(encoding="utf-8-sig"))
-                        except (OSError, ValueError) as e:
-                            _log.error("Failed to load locale file %s: %s", f, e)
-                            continue
-                        _flatten(ns, data, flat)
-        _catalogs = catalogs
-        _resolved.clear()
-        _dir_signature = _scan_signature()
+        try:
+            signature = _scan_signature()
+            catalogs, errors = _read_catalogs()
+        except OSError as error:
+            signature, catalogs, errors = None, {}, [str(error)]
+        for locale in sorted(_catalogs.keys() - catalogs.keys()):
+            errors.append(f"missing locale: {locale}")
+        if errors:
+            if strict:
+                raise ValueError("; ".join(errors))
+            _log.error("Locale load failed: %s", "; ".join(errors))
+        # On first boot only, keep usable translations even if one file is
+        # broken. Once loaded, never replace a working set with a partial one.
+        if not errors or not _loaded:
+            _catalogs = catalogs
+            _resolved.clear()
+        _dir_signature = signature
         _loaded = True
-        return {loc: len(flat) for loc, flat in catalogs.items()}
+        return {loc: len(flat) for loc, flat in _catalogs.items()}
 
 
 def _hot_reload_check() -> None:
@@ -440,6 +462,14 @@ _VALID_UNSET = (None, "", "auto")
 _user_locale_cache: dict[int, str | None] = {}
 _guild_locale_cache: dict[int, str | None] = {}
 _last_locale_cache: dict[int, str | None] = {}
+db = None  # Optional injected store. Catalog-only tools must not open the bot DB.
+
+
+def _preference_db():
+    if db is not None:
+        return db
+    from database import db as store
+    return store
 
 
 def _normalize_setting(value) -> str | None:
@@ -452,14 +482,14 @@ def get_user_locale(user_id: int) -> str | None:
     """None == auto。"""
     if user_id in _user_locale_cache:
         return _user_locale_cache[user_id]
-    value = _normalize_setting(db.get_user_data(user_id, 0, USER_LOCALE_KEY, None))
+    value = _normalize_setting(_preference_db().get_user_data(user_id, 0, USER_LOCALE_KEY, None))
     _user_locale_cache[user_id] = value
     return value
 
 
 def set_user_locale(user_id: int, locale: str | None) -> bool:
     value = _normalize_setting(locale)
-    ok = db.set_user_data(user_id, 0, USER_LOCALE_KEY, value or "auto")
+    ok = _preference_db().set_user_data(user_id, 0, USER_LOCALE_KEY, value or "auto")
     if ok:
         _user_locale_cache[user_id] = value
     return ok
@@ -469,14 +499,14 @@ def get_guild_locale(guild_id: int) -> str | None:
     """None == auto。"""
     if guild_id in _guild_locale_cache:
         return _guild_locale_cache[guild_id]
-    value = _normalize_setting(db.get_server_config(guild_id, GUILD_LOCALE_KEY, None))
+    value = _normalize_setting(_preference_db().get_server_config(guild_id, GUILD_LOCALE_KEY, None))
     _guild_locale_cache[guild_id] = value
     return value
 
 
 def set_guild_locale(guild_id: int, locale: str | None) -> bool:
     value = _normalize_setting(locale)
-    ok = db.set_server_config(guild_id, GUILD_LOCALE_KEY, value or "auto")
+    ok = _preference_db().set_server_config(guild_id, GUILD_LOCALE_KEY, value or "auto")
     if ok:
         _guild_locale_cache[guild_id] = value
     return ok
@@ -491,7 +521,7 @@ def get_last_locale(user_id: int) -> str | None:
     """最後一次 interaction 觀察到的 Discord 客戶端語言（text command 路徑用）。"""
     if user_id in _last_locale_cache:
         return _last_locale_cache[user_id]
-    value = _normalize_setting(db.get_user_data(user_id, 0, LAST_LOCALE_KEY, None))
+    value = _normalize_setting(_preference_db().get_user_data(user_id, 0, LAST_LOCALE_KEY, None))
     _last_locale_cache[user_id] = value
     return value
 
@@ -506,7 +536,7 @@ def note_discord_locale(user_id: int, discord_locale) -> None:
     stored = get_last_locale(user_id)
     if stored != value:
         try:
-            db.set_user_data(user_id, 0, LAST_LOCALE_KEY, value)
+            _preference_db().set_user_data(user_id, 0, LAST_LOCALE_KEY, value)
         except Exception:
             _log.exception("Failed to persist last_locale for %s", user_id)
     _last_locale_cache[user_id] = value

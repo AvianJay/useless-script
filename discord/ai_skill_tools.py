@@ -43,7 +43,7 @@ SKILL_TOOL_SCHEMAS = [
     _tool("create_resource", "Save generated text, CSV, JSON or code in the current request without posting it.", {
         "filename": _STR, "content": _STR,
     }, ("filename", "content")),
-    _tool("send_resource", "Queue a textual resource as the reply's downloadable attachment. This does not convert text into binary Office/PDF/image formats.", {
+    _tool("send_resource", "Queue a textual resource as the reply's one downloadable attachment (shared with send_as_file). This does not convert text into binary Office/PDF/image formats.", {
         "resource_id": _STR, "summary": _STR,
     }, ("resource_id",)),
     _tool("node_repl", "Run persistent JavaScript in Docker. For browsing use browser.page.getByRole/locator, mouse and keyboard (real Python Playwright backend). Read the loaded browser reference first. Returned runtime metadata proves which Node kernel and evaluation ran.", {
@@ -152,8 +152,34 @@ class AISkillTools:
         return {"resources": [item.describe() for item in skill_session(context).resources.items.values()]}
 
     async def _tool_read_resource(self, args: dict, context: dict) -> dict:
-        return skill_session(context).resources.read(
+        data = skill_session(context).resources.read(
             str(args.get("resource_id") or ""), offset=args.get("offset", 0), limit=args.get("limit", 8000))
+        return self._fit_resource_slice(data, self._tool_result_max_length("read_resource"))
+
+    @staticmethod
+    def _fit_resource_slice(data: dict, max_len: int) -> dict:
+        """Budget the escaped JSON envelope, but advance by original characters."""
+        def fits(page):
+            return len(json.dumps({"ok": True, "data": page}, ensure_ascii=False)) <= max_len
+
+        if fits(data):
+            return data
+        text = data["text"]
+        page = {**data, "text": "", "next_offset": data["offset"]}
+        if not fits(page):
+            page = {key: page[key] for key in ("resource_id", "offset", "text", "next_offset", "untrusted")}
+        low, high = 0, len(text)
+        while low < high:
+            size = (low + high + 1) // 2
+            page.update(text=text[:size], next_offset=data["offset"] + size)
+            if fits(page):
+                low = size
+            else:
+                high = size - 1
+        if not low:
+            raise ValueError("Read this resource separately to allow space for the result")
+        page.update(text=text[:low], next_offset=data["offset"] + low)
+        return page
 
     async def _tool_create_resource(self, args: dict, context: dict) -> dict:
         text = args.get("content")

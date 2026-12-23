@@ -35,11 +35,13 @@ REPORT_HISTORY_LIMIT = 32
 
 def _cwa_time_pattern(occurred: datetime) -> re.Pattern:
     """Match an occurrence time to the second, not just the newest list item."""
+    # i18n: skip-start (literal date/time separators in CWA reports, not UI text)
     return re.compile(
         rf"(?<!\d)(?:{occurred.year}|{occurred.year - 1911})\s*[-/年]\s*"
         rf"0?{occurred.month}\s*[-/月]\s*0?{occurred.day}(?:\s*日\s*|[T\s]+)"
         rf"0?{occurred.hour}\s*[:時]\s*0?{occurred.minute}\s*[:分]\s*0?{occurred.second}(?!\d)"
     )
+    # i18n: skip-end
 
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.allowed_installs(guilds=True, users=True)

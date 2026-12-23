@@ -27,19 +27,22 @@ import json
 import re
 import sys
 from pathlib import Path
+from string import Formatter
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import i18n  # noqa: E402
+from doc_markdown import read_docs_manifest  # noqa: E402
+from tools.i18n.extract import skipped_lines  # noqa: E402
 
 MIGRATED_FILE = ROOT / "locales" / ".migrated"
 RATCHET_FILE = ROOT / "locales" / ".coverage.json"
 SNAPSHOT_FILE = Path(__file__).parent / "dsl_snapshot.json"
 
 _CJK_RE = re.compile(r"[一-鿿]")
-_PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
+_FORMATTER = Formatter()
 _MEASURE_WORD_RE = re.compile(r"\{\w+\}\s*(個|次|位|天|秒|則|名|張|場|人|筆|條)")
 _PLURAL_KEYS = {"zero", "one", "two", "few", "many", "other"}
 
@@ -58,12 +61,22 @@ class Report:
 
 def _placeholder_names(text: str, report: Report, where: str) -> set[str]:
     names = set()
-    for match in _PLACEHOLDER_RE.finditer(text):
-        token = match.group(1)
-        if token == "" or token.isdigit():
-            report.error("positional-placeholder", f"{where}: {{{token}}}")
-            continue
-        names.add(token.split(":")[0].split("!")[0])
+    # Embed syntax diagnostics quote a lone brace as inline code, not a field.
+    pending = [re.sub(r"`[{}]`", "", text)]
+    try:
+        while pending:
+            for _, field, spec, _ in _FORMATTER.parse(pending.pop()):
+                if field is None:
+                    continue
+                root = field.partition(".")[0].partition("[")[0]
+                if not root or root.isdecimal():
+                    report.error("positional-placeholder", f"{where}: {{{field}}}")
+                else:
+                    names.add(field)
+                if spec and "{" in spec:
+                    pending.append(spec)
+    except ValueError as error:
+        report.error("placeholders", f"{where}: {error}")
     return names
 
 
@@ -79,7 +92,11 @@ def _iter_values(value):
 
 def check_catalogs(report: Report) -> dict[str, int]:
     """回傳 {locale: untranslated 數}（相對 source）。"""
-    i18n.reload_catalogs()
+    try:
+        i18n.reload_catalogs(strict=True)
+    except ValueError as error:
+        report.error("catalog-load", str(error))
+        return {}
     catalogs = i18n._catalogs
     source = catalogs.get(i18n.SOURCE_LOCALE, {})
     untranslated: dict[str, int] = {}
@@ -116,16 +133,15 @@ def check_catalogs(report: Report) -> dict[str, int]:
 
             # placeholder 一致性（與 source 比；count 允許只在其中一邊）
             if locale != i18n.SOURCE_LOCALE and key in source_placeholders:
-                names = set()
+                expected = source_placeholders[key]
                 for variant, text in _iter_values(value):
                     where = f"{locale}:{key}" + (f".{variant}" if variant else "")
-                    names |= _placeholder_names(text, report, where)
-                expected = source_placeholders[key]
-                if (names - {"count"}) != (expected - {"count"}):
-                    report.error(
-                        "placeholders",
-                        f"{locale}:{key} placeholders {sorted(names)} != "
-                        f"source {sorted(expected)}")
+                    names = _placeholder_names(text, report, where)
+                    if (names - {"count"}) != (expected - {"count"}):
+                        report.error(
+                            "placeholders",
+                            f"{where} placeholders {sorted(names)} != "
+                            f"source {sorted(expected)}")
 
         # untranslated（只對 source 之外的語言統計）
         if locale != i18n.SOURCE_LOCALE:
@@ -208,9 +224,12 @@ def check_ratchet(report: Report, untranslated: dict[str, int], update: bool):
     stored = {}
     if RATCHET_FILE.exists():
         try:
-            stored = json.loads(RATCHET_FILE.read_text(encoding="utf-8"))
+            stored = json.loads(RATCHET_FILE.read_text(encoding="utf-8-sig"))
         except ValueError:
-            report.warning("untranslated", f"{RATCHET_FILE} is corrupt; rewriting")
+            report.error("untranslated", f"{RATCHET_FILE} is corrupt")
+            return
+    for locale in sorted(stored.keys() - untranslated.keys()):
+        report.error("untranslated", f"missing locale: {locale}")
     changed = False
     for locale, count in untranslated.items():
         previous = stored.get(locale)
@@ -221,7 +240,7 @@ def check_ratchet(report: Report, untranslated: dict[str, int], update: bool):
             report.error("untranslated",
                          f"{locale}: untranslated keys increased {previous} -> {count} "
                          f"(run with --update-ratchet only if intentional)")
-    if changed:
+    if changed and not report.errors:
         RATCHET_FILE.write_text(
             json.dumps(stored, indent=4, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -253,23 +272,12 @@ def check_hardcoded(report: Report):
             report.warning("hardcoded", f"{module} listed in .migrated but {path.name} missing")
             continue
         source = path.read_text(encoding="utf-8-sig")
-        lines = source.splitlines()
+        skipped = skipped_lines(source)
         try:
             tree = ast.parse(source)
         except SyntaxError as e:
             report.error("hardcoded", f"{path.name}: cannot parse ({e})")
             continue
-        # 區域標記：# i18n: skip-start / skip-end 之間整段跳過
-        # （擁有者導向的 dev-* 指令等，依約定保留中文）
-        skipped_lines = set()
-        in_skip = False
-        for lineno, line in enumerate(lines, start=1):
-            if "# i18n: skip-start" in line:
-                in_skip = True
-            if in_skip:
-                skipped_lines.add(lineno)
-            if "# i18n: skip-end" in line:
-                in_skip = False
         docstrings = _docstring_nodes(tree)
         # dict 的 key 是查表資料（如中文動作詞 -> en key 的輸入正規化表），
         # 與 extract.py 的 dict_key 規則一致，不視為需要翻譯的字面值
@@ -295,10 +303,7 @@ def check_hardcoded(report: Report):
                 continue
             if not _CJK_RE.search(node.value):
                 continue
-            if node.lineno in skipped_lines:
-                continue
-            line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
-            if "# i18n: skip" in line:
+            if node.lineno in skipped:
                 continue
             report.error("hardcoded",
                          f"{path.name}:{node.lineno} Chinese literal {node.value[:30]!r}")
@@ -430,22 +435,13 @@ def check_manifest_parity(report: Report):
         manifest = entry / "manifest.json"
         if entry.is_dir() and manifest.exists():
             try:
-                data = json.loads(manifest.read_text(encoding="utf-8-sig"))
-            except ValueError as e:
-                report.error("manifest-parity", f"{manifest}: invalid JSON ({e})")
+                data = read_docs_manifest(manifest)
+            except (OSError, ValueError) as e:
+                report.error("manifest-parity", f"{manifest}: invalid manifest ({e})")
                 continue
-            ids = set()
-            def collect(node):
-                if isinstance(node, dict):
-                    if "id" in node:
-                        ids.add(node["id"])
-                    for value in node.values():
-                        collect(value)
-                elif isinstance(node, list):
-                    for item in node:
-                        collect(item)
-            collect(data)
-            manifests[entry.name] = ids
+            manifests[entry.name] = {
+                str(item["id"]) for group in data["groups"] for item in group["items"] if "id" in item
+            }
     if len(manifests) > 1:
         locales = sorted(manifests)
         base = manifests[locales[0]]

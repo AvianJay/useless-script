@@ -323,6 +323,8 @@
         "status_pending": "Pending automatic review",
         "status_reviewing": "Under automatic review",
         "status_approved": "Approved",
+        "status_superseded": "Approved previously, superseded by v{version}",
+        "status_withdrawn": "Approved previously, now withdrawn",
         "status_rejected": "Rejected",
         "status_error": "Review failed; not published",
         "submission_status": "Submission: {submission_id}\nStatus: {status}\nKnowledge ID: {knowledge_id}\nReview model: {model}\nExplanation: {reason}",

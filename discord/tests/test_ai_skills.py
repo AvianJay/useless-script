@@ -55,6 +55,28 @@ class ResourceTests(unittest.TestCase):
 
 
 class AttachmentExtractionTests(unittest.TestCase):
+    def test_workbook_limits_flag_hidden_columns_and_long_cells(self):
+        from openpyxl import Workbook
+        for values in ([None] * 100 + ["LAST"], ["a" * 4000 + "LAST"]):
+            book = Workbook()
+            book.active.append(values)
+            output = io.BytesIO()
+            book.save(output)
+            text, _, truncated = extract_attachment(output.getvalue(), 'wide.xlsx')
+            self.assertTrue(truncated)
+            self.assertNotIn("LAST", text)
+
+    def test_single_column_at_row_limit_does_not_force_ninety_nine_extra_commas(self):
+        from openpyxl import Workbook
+        book = Workbook()
+        for _ in range(5000):
+            book.active.append(["x"])
+        output = io.BytesIO()
+        book.save(output)
+        text, _, truncated = extract_attachment(output.getvalue(), 'thin.xlsx')
+        self.assertFalse(truncated)
+        self.assertEqual(text.splitlines()[1:], ["x"] * 5000)
+
     def test_text_encoding_and_structured_data_survive_extraction(self):
         for filename, content, data in (
             ('data.csv', 'name,value\n"a,b",2\n', b'name,value\n"a,b",2\n'),

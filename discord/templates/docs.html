@@ -469,8 +469,10 @@
 <body>
     <nav class="navbar">
         <a href="/" class="navbar-brand">
-            <img id="nav-avatar" src="" alt="Logo"
-                style="width: 30px; height: 30px; border-radius: 50%; display: none;">
+            {% if bot.user.avatar %}
+            <img id="nav-avatar" src="{{ bot.user.avatar.url }}" alt="Logo"
+                style="width: 30px; height: 30px; border-radius: 50%;">
+            {% endif %}
             <span id="nav-name">{{ bot.user.name }}</span>
         </a>
         <button class="nav-toggle" id="navToggle" aria-label="{{ t('web.nav.menu') }}"><i class="fa-solid fa-bars" aria-hidden="true"></i></button>
@@ -556,20 +558,6 @@
                 }
             });
         });
-
-        // Load bot info for navbar
-        fetch("/api/status")
-            .then(r => r.json())
-            .then(data => {
-                document.title = `${data.name} | {{ t('web.docs.title') }}`;
-                const navAvatar = document.getElementById("nav-avatar");
-                if (navAvatar && data.avatar_url) {
-                    navAvatar.src = data.avatar_url;
-                    navAvatar.style.display = "inline-block";
-                }
-                const navName = document.getElementById("nav-name");
-                if (navName) navName.textContent = data.name;
-            });
 
         // Back to top button
         const backToTop = document.getElementById("backToTop");

@@ -8,6 +8,7 @@ from unittest.mock import patch
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
+import ai_layout
 from ai_rich_media import render_rich_markdown_images
 
 
@@ -17,6 +18,34 @@ ATTACHMENT_TAG_PATTERN = re.compile(
 
 
 class AIRichMarkdownMediaTests(unittest.TestCase):
+    def test_button_right_after_table_is_not_a_row_or_a_math_attachment(self):
+        button = "<button>Explain $x^2$</button>"
+        original = "| A | B |\n|---|---|\n| 1 | 2 |\n" + button
+        with patch("ai_rich_media.render_table_png", return_value=b"png"), \
+                patch("ai_rich_media.render_math_png", return_value=b"png") as math:
+            response, attachments = render_rich_markdown_images(original, max_images=9)
+        self.assertEqual([item["kind"] for item in attachments], ["table"])
+        self.assertNotIn(button, attachments[0]["table_source"])
+        math.assert_not_called()
+        layout = ai_layout.parse_layout(response, normalize_image_url=lambda _: None, attachments=attachments)
+        self.assertIsInstance(layout.nodes[-1], ai_layout.ButtonRow)
+        self.assertEqual(layout.nodes[-1].buttons[0].label, "Explain $x^2$")
+
+    def test_select_attributes_and_labels_are_protected_but_adjacent_text_can_render(self):
+        control = '<select placeholder="$x^2$"><option>Show $y=2$</option></select>'
+        with patch("ai_rich_media.render_math_png", return_value=b"png") as math:
+            response, _ = render_rich_markdown_images(control + "\n$z=3$", max_images=9)
+        self.assertTrue(response.startswith(control))
+        math.assert_called_once_with("z=3")
+
+    def test_single_price_cannot_consume_the_next_math_opener(self):
+        for prefix in ("Cost: $3/day; solve ", "費用$3/日，求", "費用$3/日，求解", "Cost: $3/day;solve"):
+            with self.subTest(prefix=prefix), patch("ai_rich_media.render_math_png", return_value=b"png") as math:
+                response, _ = render_rich_markdown_images(prefix + "$x=2$ next.", max_images=9)
+                self.assertTrue(response.startswith(prefix))
+                self.assertTrue(response.endswith(" next."))
+                math.assert_called_once_with("x=2")
+
     def test_renders_tables_and_math_in_source_order(self):
         original = (
             "Start\n\n"

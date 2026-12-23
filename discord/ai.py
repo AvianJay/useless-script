@@ -41,6 +41,7 @@ from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 from doc_markdown import DOCS_SOURCE_LOCALE, read_markdown_file, extract_markdown_search_entries, load_docs_site
+from command_totals import command_attempt_count
 from OwnerTools import is_owner
 import ai_emoji
 import ai_layout
@@ -100,7 +101,7 @@ from ai_provider import (
 import ai_browser
 from ai_browser_playwright import BROWSER_PLAYWRIGHT_TOOL_SCHEMA
 from ai_skill_tools import AISkillTools, SKILL_TOOL_NAMES
-from ai_knowledge import PROACTIVE_MEMORY_PROMPT
+from ai_knowledge import PROACTIVE_MEMORY_PROMPT, search_text
 from ai_knowledge_tools import AIKnowledgeTools, KNOWLEDGE_NOTIFY_CHANNEL_KEY, KNOWLEDGE_TOOL_SCHEMAS
 from ai_skills import skill_session
 from ai_browser import (
@@ -3186,10 +3187,9 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                             {
                                 "role": "tool",
                                 "tool_call_id": str(entry.get("id") or ""),
-                                "content": self._truncate_tool_text(
-                                    json.dumps(entry["result"], ensure_ascii=False, default=str),
-                                    max_len=self._tool_result_max_length(entry.get("name")),
-                                ),
+                                "content": json.dumps(self._bounded_tool_result(
+                                    entry, self._tool_result_max_length(entry.get("name")),
+                                ), ensure_ascii=False, default=str),
                             }
                         )
                 else:
@@ -3211,10 +3211,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     working_messages.append(
                         {
                             "role": "user",
-                            "content": self._truncate_tool_text(
-                                "Tool results:\n" + json.dumps(tool_payload, ensure_ascii=False, default=str),
-                                max_len=self._tool_payload_max_length(tool_results),
-                            ),
+                            "content": self._tool_payload_text(tool_payload),
                         }
                     )
                 working_image = None
@@ -3532,6 +3529,46 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             return min(requested_length, cls.BROWSER_TOOL_RESULT_MAX_LENGTH)
         return min(requested_length, cls.MAX_AI_TOOL_PAYLOAD_LENGTH)
 
+    def _bounded_tool_result(self, entry: dict, max_len: int) -> dict:
+        result = entry["result"]
+        encoded = json.dumps(result, ensure_ascii=False, default=str)
+        if len(encoded) <= max_len:
+            return result
+        if entry["name"] == "read_resource" and result.get("ok"):
+            try:
+                return {"ok": True, "data": self._fit_resource_slice(result["data"], max_len)}
+            except ValueError as error:
+                return {"ok": False, "error": str(error)}
+        # A serialized preview may itself contain escaped characters. Never
+        # slice JSON after encoding: keep both the status and valid JSON.
+        preview = encoded[:max_len]
+        while preview:
+            bounded = {"ok": bool(result.get("ok")), "truncated": True, "preview": preview}
+            if len(json.dumps(bounded, ensure_ascii=False)) <= max_len:
+                return bounded
+            preview = preview[:len(preview) // 2]
+        return {"ok": False, "truncated": True}
+
+    def _tool_payload_text(self, payload: dict) -> str:
+        def encode(value):
+            return "Tool results:\n" + json.dumps(value, ensure_ascii=False, default=str)
+
+        entries = payload["tool_results"]
+        limit = self._tool_payload_max_length(entries)
+        text = encode(payload)
+        if len(text) <= limit:
+            return text
+        # For large emulated batches omit repeated arguments and distribute
+        # the remaining space across responses, retaining each page cursor.
+        compact = [{"id": item["id"], "name": item["name"], "result": None} for item in entries]
+        bounded = {**payload, "tool_results": compact}
+        share = (limit - len(encode(bounded))) // max(len(entries), 1)
+        if share < 150:
+            return encode({"error": "Too many tool results. Request fewer tools per round."})
+        for target, entry in zip(compact, entries):
+            target["result"] = self._bounded_tool_result(entry, share)
+        return encode(bounded)
+
     @staticmethod
     def _shrink_tool_data(data, max_len: int = 3500):
         try:
@@ -3589,21 +3626,14 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
     def _sanitize_send_as_file_name(cls, filename: str | None) -> str:
         raw = str(filename or cls.SEND_AS_FILE_DEFAULT_NAME).strip()
         raw = raw.replace("\\", "/").split("/")[-1]
-        raw = re.sub(r"\s+", "-", raw)
-        raw = re.sub(r"[^a-zA-Z0-9._-]", "-", raw)
-        raw = raw.strip(" ._-")
-        if not raw:
-            raw = cls.SEND_AS_FILE_DEFAULT_NAME
-        if "." not in raw:
-            raw += ".txt"
-        if len(raw) > cls.SEND_AS_FILE_NAME_LIMIT:
-            stem, dot, suffix = raw.rpartition(".")
-            if dot and suffix:
-                max_stem_len = max(1, cls.SEND_AS_FILE_NAME_LIMIT - len(suffix) - 1)
-                raw = f"{stem[:max_stem_len].rstrip(' ._-') or 'ai-response'}.{suffix}"
-            else:
-                raw = raw[:cls.SEND_AS_FILE_NAME_LIMIT].rstrip(" ._-") or cls.SEND_AS_FILE_DEFAULT_NAME
-        return raw
+        stem, dot, suffix = raw.rpartition(".")
+        if not dot or not stem or not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", suffix):
+            stem, suffix = raw, "txt"
+        # Choose the extension before replacing non-ASCII base names so a
+        # localized spreadsheet doesn't become "csv.txt".
+        stem = re.sub(r"[^a-zA-Z0-9._-]+", "-", stem).strip(" ._-")
+        stem = stem[:cls.SEND_AS_FILE_NAME_LIMIT - len(suffix) - 1].rstrip(" ._-")
+        return f"{stem or 'ai-response'}.{suffix}"
 
     @classmethod
     def _sanitize_upload_html_name(cls, filename: str | None) -> str:
@@ -5664,7 +5694,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 )
         return "\n".join(lines)
 
-    def _build_system_with_context(
+    async def _build_system_with_context(
         self,
         user_context: str = "",
         guild_info: str = "",
@@ -5680,7 +5710,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             self._get_docs_feature_prompt(),
             self._build_guild_ai_custom_prompt_context(tool_context),
             self._build_ai_profile_context(tool_context),
-            self._build_knowledge_context(tool_context),
+            await self._build_knowledge_context(tool_context),
             f"{user_context}{guild_info}{emoji_context}".strip(),
         ]
         return "\n\n".join(part for part in parts if part)
@@ -7497,7 +7527,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
 
     @staticmethod
     def _search_terms(query: str) -> list[str]:
-        normalized_query = str(query or "").strip().lower()
+        normalized_query = search_text(query).strip()
         if not normalized_query:
             return []
         normalized_query = re.sub(
@@ -7515,17 +7545,17 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             for term in re.split(r"[\s/,_:：、，。!?！？()\[\]{}\"'`<>|+-]+", normalized_query)
             if term
         ]
-        return terms or [normalized_query]
+        return terms
 
     @staticmethod
     def _score_search_entry(query: str, entry: dict) -> int:
-        normalized_query = str(query or "").strip().lower()
+        normalized_query = search_text(query).strip()
         if not normalized_query:
             return 0
-        title = str(entry.get("title", "")).lower()
-        text = str(entry.get("text", "")).lower()
-        source = str(entry.get("source", "")).lower()
-        category = str(entry.get("category", "")).lower()
+        title = search_text(entry.get("title"))
+        text = search_text(entry.get("text"))
+        source = search_text(entry.get("source"))
+        category = search_text(entry.get("category"))
         score = 0
         if normalized_query in title:
             score += 12
@@ -8138,7 +8168,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 "type": "function",
                 "function": {
                     "name": "send_as_file",
-                    "description": "Queue the full answer as a text file attachment when Discord's message limit would be exceeded. Use this for long answers, code, logs, or documents.",
+                    "description": "Queue the full answer as a text file attachment when Discord's message limit would be exceeded. One attachment per reply, shared with send_resource.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -11164,6 +11194,10 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             return {"error": f"video generation failed: {e}"}
 
     async def _tool_send_as_file(self, args: dict, tool_context: dict) -> dict:
+        if not isinstance(tool_context, dict):
+            return {"error": "A request context is required to queue an attachment", "queued": False}
+        if tool_context.get("pending_file_response") is not None:
+            return {"error": "Only one text attachment per reply; the first file is still queued", "queued": False}
         content = str(args.get("content", "") or "")
         if not content:
             return {"error": "content is required"}
@@ -11182,14 +11216,13 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         if len(summary) > 500:
             summary = summary[:497] + "..."
 
-        if isinstance(tool_context, dict):
-            tool_context["pending_file_response"] = {
-                "filename": filename,
-                "content": content,
-                "summary": summary or None,
-                "char_count": len(content),
-                "size_bytes": len(encoded),
-            }
+        tool_context["pending_file_response"] = {
+            "filename": filename,
+            "content": content,
+            "summary": summary or None,
+            "char_count": len(content),
+            "size_bytes": len(encoded),
+        }
 
         return {
             "queued": True,
@@ -12511,11 +12544,6 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
 
         application = getattr(self.bot, "application", None)
         bot_user = getattr(self.bot, "user", None)
-        command_usage = get_global_config("command_usage_stats", {}) or {}
-        app_command_usage = get_global_config("app_command_usage_stats", {}) or {}
-        command_errors = get_global_config("command_error_stats", {}) or {}
-        app_command_errors = get_global_config("app_command_error_stats", {}) or {}
-
         return {
             "status": status_text,
             "name": getattr(bot_user, "name", None),
@@ -12526,12 +12554,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             "server_count": len(self.bot.guilds),
             "user_count": len(set(self.bot.get_all_members())),
             "user_install_count": getattr(application, "approximate_user_install_count", None),
-            "command_stats": (
-                sum(command_usage.values())
-                + sum(app_command_usage.values())
-                + sum(command_errors.values())
-                + sum(app_command_errors.values())
-            ),
+            "command_stats": command_attempt_count(get_global_config),
             "latency_ms": bot_latency,
             "version": getattr(util_module, "full_version", "N/A") if util_module else "N/A",
             "fully_ready": fully_ready,
@@ -13226,8 +13249,8 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         if handler is None:
             return {"ok": False, "error": f"Unknown tool: {name}"}
         try:
-            result = await handler(arguments or {}, tool_context or {})
-            if name == "music_control" and "error" in result:
+            result = await handler(arguments or {}, tool_context)
+            if name in {"music_control", "send_as_file", "send_resource"} and "error" in result:
                 return {"ok": False, **result}
             if name in self.BROWSER_TOOL_NAMES and isinstance(result, dict):
                 self.browser.annotate_tool_result(name, arguments or {}, result, tool_context or {})
@@ -14659,7 +14682,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 except Exception as e:
                     log(f"Failed to fetch channel messages: {e}", module_name="AI", level=logging.WARNING)
 
-            system_with_context = self._build_system_with_context(
+            system_with_context = await self._build_system_with_context(
                 user_context=user_context,
                 guild_info=guild_info,
                 emoji_context=emoji_context,
@@ -15609,7 +15632,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                     except Exception as e:
                         log(f"Failed to fetch channel messages: {e}", module_name="AI", level=logging.WARNING)
 
-                system_with_context = self._build_system_with_context(
+                system_with_context = await self._build_system_with_context(
                     user_context=user_context,
                     guild_info=guild_info,
                     emoji_context=emoji_context,

@@ -132,17 +132,20 @@ class AIKnowledgeTools:
         user_id = getattr(user, "id", None)
         return user_id is not None and str(user_id) in {str(item) for item in (config("owners", []) or [])}
 
-    def _search_knowledge(self, query: str, limit=5) -> list[dict]:
-        return self._knowledge_store.search(
-            query, score=self._score_search_entry, terms=self._search_terms(query), limit=limit,
+    async def _search_knowledge(self, query: str, limit=5) -> list[dict]:
+        terms = self._search_terms(query)
+        if query and not terms:
+            return []  # Only an explicitly empty manual search lists recent entries.
+        return await asyncio.to_thread(
+            self._knowledge_store.search, query, score=self._score_search_entry, terms=terms, limit=limit,
         )
 
-    def _build_knowledge_context(self, tool_context: dict | None) -> str:
+    async def _build_knowledge_context(self, tool_context: dict | None) -> str:
         query = str((tool_context or {}).get("request_text") or "").strip()[:500]
         if not query or not hasattr(self, "_knowledge_store"):
             return ""
         try:
-            entries = self._search_knowledge(query, limit=3)
+            entries = await self._search_knowledge(query, limit=3)
         except Exception as error:
             log(f"AI knowledge lookup failed: {type(error).__name__}", module_name="AI", level=logging.WARNING)
             return ""
@@ -164,12 +167,25 @@ class AIKnowledgeTools:
         if not query:
             return {"error": "query is required"}
         limit = self._coerce_int(args.get("limit"), 5, minimum=1, maximum=5)
-        entries = self._search_knowledge(query, limit)
+        entries = await self._search_knowledge(query, limit)
         return {"query": query, "result_count": len(entries), "entries": entries, "scope": "public_global"}
 
     async def _tool_get_knowledge(self, args: dict, tool_context: dict) -> dict:
-        entry = self._knowledge_store.get_entry(str(args.get("knowledge_id") or "").strip()[:48])
+        entry = await asyncio.to_thread(self._knowledge_store.get_entry, str(args.get("knowledge_id") or "").strip()[:48])
         return {"entry": entry, "scope": "public_global"} if entry else {"error": "Published knowledge entry not found"}
+
+    def _knowledge_publication(self, item: dict) -> dict:
+        if item["status"] != "approved":
+            return {"published": False}
+        current = self._knowledge_store.get_entry(item["knowledge_id"])
+        submitted_version = (item["expected_version"] or 0) + 1
+        current_version = current["version"] if current else None
+        return {
+            "published": current_version == submitted_version,
+            "submitted_version": submitted_version,
+            "current_version": current_version,
+            "superseded": current_version is not None and current_version > submitted_version,
+        }
 
     async def _tool_submit_knowledge(self, args: dict, tool_context: dict) -> dict:
         user_id = getattr((tool_context or {}).get("user"), "id", None)
@@ -199,7 +215,8 @@ class AIKnowledgeTools:
         if not knowledge_id and expected_version is not None:
             return {"error": "expected_version requires knowledge_id"}
         try:
-            submission, created = self._knowledge_store.submit(
+            submission, created = await asyncio.to_thread(
+                self._knowledge_store.submit,
                 title=title, content=content, tags=tags, source_url=source_url, submitter_id=int(user_id),
                 guild_id=getattr(tool_context.get("guild"), "id", None),
                 channel_id=getattr(tool_context.get("channel"), "id", None),
@@ -208,25 +225,41 @@ class AIKnowledgeTools:
         except ValueError as error:
             return {"error": str(error)}
         self._knowledge_wakeup.set()
+        publication = await asyncio.to_thread(self._knowledge_publication, submission)
+        note = "Review-model or bot-owner approval is required before public use. Check get_knowledge_submission for the result."
+        if publication.get("superseded"):
+            note = "This approved version was replaced. Use get_knowledge to read the current version."
+        elif submission["status"] == "approved":
+            note = "Published." if publication["published"] else "The approved entry was withdrawn."
         return {
             "submission_id": submission["submission_id"], "status": submission["status"],
             "knowledge_id": submission["knowledge_id"], "created": created,
-            "published": submission["status"] == "approved" and self._knowledge_store.get_entry(submission["knowledge_id"]) is not None,
-            "note": "Review-model or bot-owner approval is required before public use. Check get_knowledge_submission for the result.",
+            **publication, "note": note,
         }
 
     async def _tool_get_knowledge_submission(self, args: dict, tool_context: dict) -> dict:
-        item = self._knowledge_store.get_submission(str(args.get("submission_id") or "").strip()[:48])
+        item = await asyncio.to_thread(self._knowledge_store.get_submission, str(args.get("submission_id") or "").strip()[:48])
         user = (tool_context or {}).get("user")
         if item is None or (item["submitter_id"] != getattr(user, "id", None) and not self._knowledge_owner(user)):
             return {"error": "Submission not found or not owned by the current user"}
-        return {key: item[key] for key in ("submission_id", "knowledge_id", "title", "status", "reason", "review_model", "attempts", "reviewer_id")}
+        result = {key: item[key] for key in ("submission_id", "knowledge_id", "title", "status", "reason", "review_model", "attempts", "reviewer_id")}
+        result.update(await asyncio.to_thread(self._knowledge_publication, item))
+        return result
 
     @staticmethod
-    def _knowledge_submission_status(item: dict) -> str:
+    def _knowledge_status_label(item: dict) -> str:
+        if item.get("superseded"):
+            return t("ai.knowledge.status_superseded", version=item["current_version"])
+        if item["status"] == "approved" and item.get("published") is False:
+            return t("ai.knowledge.status_withdrawn")
+        return t(f"ai.knowledge.status_{item['status']}")
+
+    def _knowledge_submission_status(self, item: dict) -> str:
+        if "published" not in item:
+            item = {**item, **self._knowledge_publication(item)}
         message = t(
             "ai.knowledge.submission_status", submission_id=item["submission_id"],
-            status=t(f"ai.knowledge.status_{item['status']}"), reason=item["reason"] or "—",
+            status=self._knowledge_status_label(item), reason=item["reason"] or "—",
             knowledge_id=item["knowledge_id"] or "—", model=item["review_model"] or "—",
         )
         if item.get("reviewer_id") is not None:
@@ -246,7 +279,10 @@ class AIKnowledgeTools:
         if item is None:
             return t("ai.knowledge.not_found")
         self._knowledge_wakeup.set()
-        if item["status"] == "approved" and self._knowledge_store.get_entry(item["knowledge_id"]) is None:
+        item.update(self._knowledge_publication(item))
+        if item.get("superseded"):
+            return self._knowledge_submission_status(item)
+        if item["status"] == "approved" and not item["published"]:
             return t("ai.knowledge.withdrawn_submission")
         if item["status"] == "approved" and not approved:
             return t("ai.knowledge.already_approved", knowledge_id=item["knowledge_id"])
@@ -279,8 +315,9 @@ class AIKnowledgeTools:
 
     async def _request_knowledge_review(self, submission: dict) -> dict:
         model = get_ai_review_model()
-        target = self._knowledge_store.get_entry(submission["knowledge_id"]) if submission["knowledge_id"] else None
-        similar = self._search_knowledge(submission["title"], limit=3)
+        target = (await asyncio.to_thread(self._knowledge_store.get_entry, submission["knowledge_id"])
+                  if submission["knowledge_id"] else None)
+        similar = await self._search_knowledge(submission["title"], limit=3)
         payload = {
             "candidate": {key: submission[key] for key in ("title", "content", "tags", "source_url", "knowledge_id", "expected_version")},
             "current_entry": target, "similar_published_entries": similar,
@@ -297,34 +334,35 @@ class AIKnowledgeTools:
         return {**decision, "model": model}
 
     async def _review_knowledge_submission(self, submission_id: str):
-        item = self._knowledge_store.claim(submission_id)
+        item = await asyncio.to_thread(self._knowledge_store.claim, submission_id)
         if item is None:
             return
         model = get_ai_review_model()
         try:
             decision = await self._request_knowledge_review(item)
-            self._knowledge_store.finish_review(
-                submission_id, approved=decision["approved"], reason=decision["reason"],
+            await asyncio.to_thread(
+                self._knowledge_store.finish_review, submission_id, approved=decision["approved"], reason=decision["reason"],
                 model=decision["model"], attempt=item["attempts"],
             )
         except asyncio.CancelledError:
-            self._knowledge_store.fail_review(submission_id, model=model, attempt=item["attempts"])
+            await asyncio.to_thread(self._knowledge_store.fail_review, submission_id, model=model, attempt=item["attempts"])
             raise
         except Exception as error:
             # Provider responses can contain credentials: log only the exception type.
             log(f"AI knowledge review failed: {type(error).__name__}", module_name="AI", level=logging.WARNING)
-            self._knowledge_store.fail_review(submission_id, model=model, attempt=item["attempts"])
+            await asyncio.to_thread(self._knowledge_store.fail_review, submission_id, model=model, attempt=item["attempts"])
 
-    async def _notify_knowledge_review(self, item: dict) -> bool:
+    async def _notify_knowledge_review(self, item: dict) -> bool | None:
         channel_id = get_global_config(KNOWLEDGE_NOTIFY_CHANNEL_KEY, 0)
         if not str(channel_id or "").isdigit() or not int(channel_id):
-            return False
+            return None  # Disabled, not a failed attempt. Keep all notifications pending.
         try:
             channel = self.bot.get_channel(int(channel_id))
             if channel is None:
                 channel = await self.bot.fetch_channel(int(channel_id))
             with i18n.use_locale(i18n.resolve_locale(guild_id=getattr(getattr(channel, "guild", None), "id", None))):
-                status = t(f"ai.knowledge.status_{item['status']}")
+                publication = await asyncio.to_thread(self._knowledge_publication, item)
+                status = self._knowledge_status_label({**item, **publication})
                 # Do not post rejected/unreviewed content, which may contain private data.
                 embed = discord.Embed(
                     title=t("ai.knowledge.manual_notification_title" if item.get("reviewer_id") is not None else "ai.knowledge.notification_title"),
@@ -345,11 +383,16 @@ class AIKnowledgeTools:
             return False
 
     async def _process_knowledge_queue(self):
-        for submission_id in self._knowledge_store.ready_submissions(limit=5):
+        for submission_id in await asyncio.to_thread(self._knowledge_store.ready_submissions, limit=5):
             await self._review_knowledge_submission(submission_id)
-        for item in self._knowledge_store.notifications():
-            if await self._notify_knowledge_review(item):
-                self._knowledge_store.mark_notified(item["submission_id"], updated_at=item["updated_at"])
+        for item in await asyncio.to_thread(self._knowledge_store.notifications):
+            delivered = await self._notify_knowledge_review(item)
+            if delivered is None:
+                break
+            if delivered:
+                await asyncio.to_thread(self._knowledge_store.mark_notified, item["submission_id"], updated_at=item["updated_at"])
+            else:
+                await asyncio.to_thread(self._knowledge_store.retry_notification, item)
 
     async def _knowledge_worker(self):
         await self.bot.wait_until_ready()
@@ -376,6 +419,7 @@ class AIKnowledgeTools:
             return t("ai.knowledge.channel_permissions")
         if set_global_config(KNOWLEDGE_NOTIFY_CHANNEL_KEY, channel.id) is False:
             return t("ai.knowledge.save_failed")
+        await asyncio.to_thread(self._knowledge_store.reset_notification_backoff)
         self._knowledge_wakeup.set()
         return t("ai.knowledge.channel_set", channel=channel.mention)
 
@@ -396,8 +440,9 @@ class AIKnowledgeTools:
                           description=app_commands.locale_str("Search approved public knowledge", i18n_key="cmd.ai.ai_knowledge.search.desc"))
     @app_commands.describe(query=app_commands.locale_str("Keywords to search", i18n_key="cmd.ai.ai_knowledge.search.param.query"))
     async def ai_knowledge_search(self, interaction: discord.Interaction, query: str = ""):
-        message, kwargs = self._knowledge_display(self._search_knowledge(query.strip()[:500]))
-        await interaction.response.send_message(message, **kwargs, ephemeral=True, allowed_mentions=NO_MENTIONS)
+        await interaction.response.defer(ephemeral=True)
+        message, kwargs = self._knowledge_display(await self._search_knowledge(query.strip()[:500]))
+        await interaction.followup.send(message, **kwargs, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
     @ai_knowledge.command(name=app_commands.locale_str("submit", i18n_key="cmd.ai.ai_knowledge.submit.name"),
                           description=app_commands.locale_str("Submit public knowledge for automatic review", i18n_key="cmd.ai.ai_knowledge.submit.desc"))
@@ -419,7 +464,7 @@ class AIKnowledgeTools:
             message = t("ai.knowledge.invalid", reason=result["error"])
         else:
             message = t("ai.knowledge.submitted", submission_id=result["submission_id"],
-                        status=t(f"ai.knowledge.status_{result['status']}"))
+                        status=self._knowledge_status_label(result))
         await interaction.followup.send(message, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
     @ai_knowledge.command(name=app_commands.locale_str("status", i18n_key="cmd.ai.ai_knowledge.status.name"),
@@ -432,7 +477,7 @@ class AIKnowledgeTools:
 
     @commands.group(name="ai-knowledge", aliases=["aikb"], invoke_without_command=True)
     async def ai_knowledge_text(self, ctx: commands.Context, *, query: str = ""):
-        message, kwargs = self._knowledge_display(self._search_knowledge(query.strip()[:500]))
+        message, kwargs = self._knowledge_display(await self._search_knowledge(query.strip()[:500]))
         await ctx.reply(message, **kwargs, allowed_mentions=NO_MENTIONS)
 
     @ai_knowledge_text.command(name="submit")
@@ -441,7 +486,7 @@ class AIKnowledgeTools:
             "user": ctx.author, "guild": ctx.guild, "channel": ctx.channel,
         })
         message = t("ai.knowledge.invalid", reason=result["error"]) if "error" in result else t(
-            "ai.knowledge.submitted", submission_id=result["submission_id"], status=t(f"ai.knowledge.status_{result['status']}"))
+            "ai.knowledge.submitted", submission_id=result["submission_id"], status=self._knowledge_status_label(result))
         await ctx.reply(message, allowed_mentions=NO_MENTIONS)
 
     @ai_knowledge_text.command(name="status")

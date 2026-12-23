@@ -187,9 +187,23 @@ def _fstring_parts(node: ast.JoinedStr) -> str:
     return "".join(parts)
 
 
+def skipped_lines(source: str) -> set[int]:
+    """Use the same single-line and inclusive region markers as hardcoded lint."""
+    skipped = set()
+    in_skip = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        if "# i18n: skip-start" in line:
+            in_skip = True
+        if in_skip or "# i18n: skip" in line:
+            skipped.add(lineno)
+        if "# i18n: skip-end" in line:
+            in_skip = False
+    return skipped
+
+
 def scan_file(path: Path) -> list[dict]:
     source = path.read_text(encoding="utf-8-sig")
-    lines = source.splitlines()
+    skipped = skipped_lines(source)
     try:
         tree = ast.parse(source)
     except SyntaxError as e:
@@ -220,8 +234,7 @@ def scan_file(path: Path) -> list[dict]:
         if text is None:
             continue
 
-        line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
-        if "# i18n: skip" in line:
+        if node.lineno in skipped:
             continue
 
         kind, risks = _classify(node, parents)

@@ -9,6 +9,8 @@ from flask import jsonify, render_template, request, send_from_directory, abort,
 import datetime
 import time
 import asyncio
+import sqlite3
+from weakref import WeakValueDictionary
 import os
 import subprocess
 import base64
@@ -2357,13 +2359,21 @@ def space_has_board(guild_id) -> bool:
     return any(catalog[o["item_id"]].get("board") for o in get_space_objects(guild_id))
 
 
-def get_space_notes(guild_id, limit: int = NOTE_VISIBLE) -> list[dict]:
-    """最新的幾則留言，依時間由舊到新。"""
-    with db.get_connection() as conn:
+def get_space_notes(guild_id, limit: int = NOTE_VISIBLE, *, viewer_id=None) -> list[dict]:
+    """最新留言加上仍占本人配額的舊留言（最多再三則），同一則只回傳一次。"""
+    key = _space_key(guild_id)
+    with closing(db.get_connection()) as conn:
         rows = conn.execute(
-            "SELECT id, user_id, name, text, created_at FROM explore_space_notes "
-            "WHERE space_key = ? ORDER BY id DESC LIMIT ?",
-            (_space_key(guild_id), int(limit)),
+            """WITH latest AS (
+                   SELECT id, user_id, name, text, created_at FROM explore_space_notes
+                   WHERE space_key = ? ORDER BY id DESC LIMIT ?
+               )
+               SELECT * FROM latest
+               UNION
+               SELECT id, user_id, name, text, created_at FROM explore_space_notes
+               WHERE space_key = ? AND user_id = ?
+               ORDER BY id DESC""",
+            (key, int(limit), key, int(viewer_id) if viewer_id is not None else None),
         ).fetchall()
     return [
         {"id": int(r[0]), "user_id": str(r[1]), "name": r[2], "text": r[3], "ts": int(r[4])}
@@ -2631,27 +2641,36 @@ def is_visits_hidden(user_id) -> bool:
         return True
 
 
+def _visits_hidden_in(conn, user_id: int) -> bool:
+    # Older data may use Python's "False" rather than JSON's "false".
+    value = read_user_value(conn, 0, user_id, VISIT_HIDE_KEY, False)
+    return value != "False" and bool(value)
+
+
 def set_visits_hidden(user_id, hidden: bool) -> bool:
     """不被列出：記下設定，並刪掉這個人在所有空間的到訪紀錄。"""
     uid = int(user_id)
-    set_user_data(0, uid, VISIT_HIDE_KEY, bool(hidden))
-    if hidden:
-        with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        write_user_value(conn, 0, uid, VISIT_HIDE_KEY, json.dumps(bool(hidden)))
+        if hidden:
             conn.execute("DELETE FROM explore_space_visits WHERE user_id = ?", (str(uid),))
             # 摸過吉祥物的紀錄留著（次數照算），只是不再有名字
             conn.execute("UPDATE explore_mascot_pets SET name = NULL WHERE user_id = ?", (str(uid),))
-            conn.commit()
     return bool(hidden)
 
 
 def record_space_visit(guild_id, user_id, name, is_member: bool, now: float | None = None) -> bool:
     """進入伺服器空間時記一筆（同一個人同一個空間只留最後一次），順便刪掉過期的。大廳不記。"""
-    if not str(guild_id).isdigit() or is_visits_hidden(user_id):
+    if not str(guild_id).isdigit() or not str(user_id).isdigit():
         return False
     now = time.time() if now is None else float(now)
     key = _space_key(guild_id)
     stored_name = str(name or "")[:VISIT_NAME_MAX] if is_member else None
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _visits_hidden_in(conn, int(user_id)):
+            return False
         conn.execute(
             "INSERT OR REPLACE INTO explore_space_visits (space_key, user_id, name, is_member, last_visit)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -2661,7 +2680,6 @@ def record_space_visit(guild_id, user_id, name, is_member: bool, now: float | No
             "DELETE FROM explore_space_visits WHERE space_key = ? AND last_visit < ?",
             (key, now - VISIT_KEEP_SECONDS),
         )
-        conn.commit()
     return True
 
 
@@ -2821,9 +2839,10 @@ def pet_space_mascot(guild_id, user_id, name, is_member: bool, now: float | None
     now = time.time() if now is None else float(now)
     key = _space_key(guild_id)
     uid = str(int(user_id))
-    listed = bool(is_member) and not is_visits_hidden(user_id)
-    stored_name = str(name or "")[:VISIT_NAME_MAX] if listed else None
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        listed = bool(is_member) and not _visits_hidden_in(conn, int(uid))
+        stored_name = str(name or "")[:VISIT_NAME_MAX] if listed else None
         row = _mascot_row(conn, key)
         if row is not None and row[2]:
             raise SpaceObjectError("mascot_hidden")
@@ -2850,7 +2869,6 @@ def pet_space_mascot(guild_id, user_id, name, is_member: bool, now: float | None
         conn.execute(
             "DELETE FROM explore_mascot_pets WHERE space_key = ? AND last_at < ?", (key, now - MASCOT_KEEP_SECONDS)
         )
-        conn.commit()
     return {"counted": counted}
 
 
@@ -2859,7 +2877,8 @@ def update_space_mascot(guild_id, *, species=None, name=_MASCOT_UNSET, hidden=No
     if species is not None and species not in MASCOT_SPECIES:
         raise SpaceObjectError("bad_species")
     key = _space_key(guild_id)
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = _mascot_row(conn, key)
         current_species, current_name, current_hidden = (row[0], row[1], row[2]) if row else (MASCOT_DEFAULT_SPECIES, None, 0)
         new_species = species if species is not None else current_species
@@ -2876,7 +2895,6 @@ def update_space_mascot(guild_id, *, species=None, name=_MASCOT_UNSET, hidden=No
                 "UPDATE explore_space_mascot SET species = ?, name = ?, hidden = ? WHERE space_key = ?",
                 (new_species, new_name, new_hidden, key),
             )
-        conn.commit()
 
 
 def get_mascot_petters(guild_id, viewer_id=None, now: float | None = None) -> dict:
@@ -3111,7 +3129,7 @@ def current_season(now: float | None = None) -> dict | None:
     return next((season for season in _get_seasons() if season["start"] <= now < season["end"]), None)
 
 
-def _season_payload(season: dict | None) -> dict | None:
+def _season_payload(season: dict | None, *, now: float | None = None) -> dict | None:
     """給遊戲的活動內容。name、hint 是 zh-TW 原文，遊戲用自己的翻譯檔翻。"""
     if not season:
         return None
@@ -3125,6 +3143,7 @@ def _season_payload(season: dict | None) -> dict | None:
         "souvenir": season["souvenir"],
         "greet": season["greet"],
         "ends_at": int(season["end"]),
+        "remaining_seconds": max(0, season["end"] - (_season_time() if now is None else now)),
     }
 
 
@@ -4153,7 +4172,8 @@ def explore_pick_random_space():
 @_require_explore_auth
 def explore_get_season():
     """現在的季節活動（沒有時是 null）：遊戲用來下雪、進大廳時提示。"""
-    return jsonify({"season": _season_payload(current_season())})
+    now = _season_time()
+    return jsonify({"season": _season_payload(current_season(now), now=now)})
 
 
 @app.route('/api/explore/respects', methods=['GET', 'POST'])
@@ -4198,7 +4218,7 @@ def explore_get_space_data(guild_id: str):
         'tiles': tiles,
         'objects': get_space_objects(gid),
         'decor': _build_space_decor_payload(gid, g.explore_user["user_id"], guild_ids, server),
-        'notes': get_space_notes(gid),
+        'notes': get_space_notes(gid, viewer_id=g.explore_user["user_id"]),
         'board': _build_space_board_payload(gid, g.explore_user["user_id"], guild_ids),
         'growth': _build_space_growth_payload(gid),
         'server': _build_space_server_payload(gid, server),
@@ -4225,7 +4245,7 @@ def _build_home_space_payload(owner_id: str, user_id) -> dict:
             "voice_board": False,
             "souvenirs": get_user_souvenirs(user_id),
         },
-        'notes': get_space_notes(room),
+        'notes': get_space_notes(room, viewer_id=user_id),
         'board': _build_space_board_payload(room, user_id, set()),
         'growth': None,
         # 門牌：主人的名字（遊戲顯示成「某某的房間」）
@@ -4312,7 +4332,10 @@ def explore_set_visits_hidden():
     payload = request.get_json(silent=True) or {}
     if not isinstance(payload.get('hidden'), bool):
         return jsonify({'error': 'hidden must be true or false'}), 400
-    hidden = set_visits_hidden(g.explore_user["user_id"], payload['hidden'])
+    try:
+        hidden = set_visits_hidden(g.explore_user["user_id"], payload['hidden'])
+    except sqlite3.Error:
+        return jsonify({"error": "Unable to save visit preference"}), 503
     return jsonify({'hidden': hidden})
 
 
@@ -5258,6 +5281,33 @@ async def on_edit_map(sid, data=None):
     )
 
 
+_room_updates = WeakValueDictionary()
+
+
+def _ordered_room_event(scope):
+    """Keep related DB changes, in-memory state and socket broadcasts in the same order."""
+    def decorate(handler):
+        @wraps(handler)
+        async def ordered(sid, data=None):
+            room = _socket_room(_get_socket_session(sid))
+            if not room:
+                return await handler(sid, data)
+            if isinstance(data, dict) and "guild_id" in data and str(data["guild_id"]) != room:
+                return
+            async with _room_updates.setdefault((scope, room), asyncio.Lock()):
+                if _socket_room(_get_socket_session(sid)) != room:
+                    return
+                return await handler(sid, data)
+        return ordered
+    return decorate
+
+
+def _request_fields(data) -> dict:
+    """Optional UI correlation ID; legacy clients keep the previous event shape."""
+    value = data.get("request_id") if isinstance(data, dict) else None
+    return {"request_id": value} if isinstance(value, str) and 0 < len(value) <= 64 else {}
+
+
 async def _decor_context(sid):
     """佈置事件共用：回傳 (session, guild_id, server)；不在可佈置的空間裡則回傳 None。"""
     sess = _get_socket_session(sid)
@@ -5286,6 +5336,7 @@ async def _emit_decor_error(sid, guild_id: str, code: str) -> None:
 
 
 @sio.on("object_place")
+@_ordered_room_event("seating")
 async def on_object_place(sid, data=None):
     ctx = await _decor_context(sid)
     if not ctx:
@@ -5338,6 +5389,7 @@ async def on_object_place(sid, data=None):
 
 
 @sio.on("object_move")
+@_ordered_room_event("seating")
 async def on_object_move(sid, data=None):
     """移動已經擺好的物件：要能佈置，而且是管理員或自己放的。坐在上面的人會站起來。"""
     ctx = await _decor_context(sid)
@@ -5362,12 +5414,15 @@ async def on_object_move(sid, data=None):
         await _emit_decor_error(sid, guild_id, exc.code)
         return
     _mark_space_active(guild_id, sess["user_id"])
-    await sio.emit("object_moved", {"guild_id": guild_id, "object": after}, room=guild_id)
-    if (before["x"], before["y"]) != (after["x"], after["y"]):
-        await _release_seats(guild_id, before)
+    try:
+        await sio.emit("object_moved", {"guild_id": guild_id, "object": after}, room=guild_id)
+    finally:
+        if (before["x"], before["y"]) != (after["x"], after["y"]):
+            await _release_seats(guild_id, before)
 
 
 @sio.on("object_remove")
+@_ordered_room_event("seating")
 async def on_object_remove(sid, data=None):
     ctx = await _decor_context(sid)
     if not ctx:
@@ -5387,8 +5442,10 @@ async def on_object_remove(sid, data=None):
         await _emit_decor_error(sid, guild_id, exc.code)
         return
     _mark_space_active(guild_id, sess["user_id"])
-    await sio.emit("object_removed", {"guild_id": guild_id, "id": object_id}, room=guild_id)
-    await _release_seats(guild_id, removed)
+    try:
+        await sio.emit("object_removed", {"guild_id": guild_id, "id": object_id}, room=guild_id)
+    finally:
+        await _release_seats(guild_id, removed)
 
 
 async def _release_seats(guild_id: str, obj: dict) -> None:
@@ -5424,6 +5481,7 @@ async def _emit_seat_error(sid, guild_id: str, code: str) -> None:
 
 
 @sio.on("seat_take")
+@_ordered_room_event("seating")
 async def on_seat_take(sid, data=None):
     """坐上家具。誰坐在哪裡由伺服器決定，同一格只能坐一個人；訪客也可以坐。"""
     ctx = await _decor_context(sid)
@@ -5464,6 +5522,7 @@ async def on_seat_take(sid, data=None):
 
 
 @sio.on("seat_leave")
+@_ordered_room_event("seating")
 async def on_seat_leave(sid, data=None):
     """起身，站到用戶端選好的旁邊格子。"""
     sess = _get_socket_session(sid)
@@ -5521,8 +5580,8 @@ async def on_decor_settings(sid, data=None):
         await _sync_space_voice_safely(guild_id, force=True)
 
 
-async def _emit_note_error(sid, guild_id: str, code: str) -> None:
-    await sio.emit("note_error", {"guild_id": guild_id, "code": code}, to=sid)
+async def _emit_note_error(sid, guild_id: str, code: str, data=None) -> None:
+    await sio.emit("note_error", {"guild_id": guild_id, "code": code, **_request_fields(data)}, to=sid)
 
 
 def _note_bridge_allowed(guild_id: str, user_id) -> bool:
@@ -5570,6 +5629,8 @@ async def on_note_post(sid, data=None):
         return
     sess, guild_id, _server = ctx
     payload = data if isinstance(data, dict) else {}
+    if str(payload.get("guild_id", guild_id)) != guild_id:
+        return
     text = str(payload.get("text") or "").strip()
     if not text:
         return
@@ -5577,15 +5638,15 @@ async def on_note_post(sid, data=None):
     guild_ids = set(sess.get("guild_ids") or [])
     home = is_home_room(guild_id)  # 個人房間：進得來的人都能留言
     if not (home or _is_explore_server_member(guild_id, guild_ids) or _is_explore_guild_admin(guild_id, uid)):
-        await _emit_note_error(sid, guild_id, "forbidden")
+        await _emit_note_error(sid, guild_id, "forbidden", payload)
         return
     try:
         note = await asyncio.to_thread(post_space_note, guild_id, uid, sess.get("username", "Unknown"), text)
     except SpaceObjectError as exc:
-        await _emit_note_error(sid, guild_id, exc.code)
+        await _emit_note_error(sid, guild_id, exc.code, payload)
         return
     _mark_space_active(guild_id, uid)
-    await sio.emit("note_posted", {"guild_id": guild_id, "note": note}, room=guild_id)
+    await sio.emit("note_posted", {"guild_id": guild_id, "note": note, **_request_fields(payload)}, room=guild_id)
     if not home:
         await _forward_note_to_discord(guild_id, note)
 
@@ -5798,13 +5859,22 @@ async def on_status_set(sid, data=None):
     guild_id = _socket_room(sess)
     if not guild_id:
         return
+    if isinstance(data, dict) and str(data.get("guild_id", guild_id)) != guild_id:
+        return
+    request_fields = _request_fields(data)
     uid = str(sess["user_id"])
     now = time.time()
     with _xp_lock:
         per_user = _xp_cooldowns.setdefault(uid, {})
-        if now - per_user.get("status_rate", 0.0) < STATUS_RATE_SECONDS:
-            return
-        per_user["status_rate"] = now
+        remaining = STATUS_RATE_SECONDS - (now - per_user.get("status_rate", 0.0))
+        if remaining <= 0:
+            per_user["status_rate"] = now
+    if remaining > 0:
+        if request_fields:
+            await sio.emit("status_retry", {
+                "guild_id": guild_id, **request_fields, "retry_ms": math.ceil(remaining * 1000),
+            }, to=sid)
+        return
 
     status = normalize_player_status(data, guild_id)
     with _presence_lock:
@@ -5813,10 +5883,13 @@ async def on_status_set(sid, data=None):
             return
         me["status"] = status
     _mark_space_active(guild_id, uid, now)
-    await sio.emit("user_status", {"guild_id": guild_id, "user_id": uid, "status": status}, room=guild_id)
+    await sio.emit("user_status", {
+        "guild_id": guild_id, "user_id": uid, "status": status, **request_fields,
+    }, room=guild_id)
 
 
 @sio.on("mascot_pet")
+@_ordered_room_event("mascot")
 async def on_mascot_pet(sid, data=None):
     """摸吉祥物。房間裡的人都看得到愛心；訪客也可以摸，只是不留名字。"""
     ctx = await _decor_context(sid)
@@ -5855,14 +5928,16 @@ async def on_mascot_pet(sid, data=None):
 
 
 @sio.on("mascot_settings")
+@_ordered_room_event("mascot")
 async def on_mascot_settings(sid, data=None):
     """管理員改名字、換動物、藏起來。只改有送來的欄位；name 是空字串時改回預設名字。"""
     ctx = await _decor_context(sid)
     if not ctx:
         return
     sess, guild_id, _server = ctx
+    request_fields = _request_fields(data)
     if not _is_explore_guild_admin(guild_id, sess["user_id"]):
-        await sio.emit("mascot_error", {"guild_id": guild_id, "code": "forbidden"}, to=sid)
+        await sio.emit("mascot_error", {"guild_id": guild_id, "code": "forbidden", **request_fields}, to=sid)
         return
     payload = data if isinstance(data, dict) else {}
     changes = {}
@@ -5877,10 +5952,12 @@ async def on_mascot_settings(sid, data=None):
     try:
         await asyncio.to_thread(update_space_mascot, guild_id, **changes)
     except SpaceObjectError as exc:
-        await sio.emit("mascot_error", {"guild_id": guild_id, "code": exc.code}, to=sid)
+        await sio.emit("mascot_error", {"guild_id": guild_id, "code": exc.code, **request_fields}, to=sid)
         return
     mascot = await asyncio.to_thread(get_space_mascot, guild_id)
     await sio.emit("mascot_state", {"guild_id": guild_id, "mascot": mascot}, room=guild_id)
+    if request_fields:
+        await sio.emit("mascot_saved", {"guild_id": guild_id, "mascot": mascot, **request_fields}, to=sid)
 
 
 @sio.on("chat_send")

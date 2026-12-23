@@ -1,11 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
+from ai_layout import rich_text_ranges
 from ai_math import (
     CODE_PATTERN,
     MAX_MATH_EXPRESSION_LENGTH,
     iter_math_matches,
-    looks_like_inline_math,
     render_math_png,
     should_render_inline_math,
 )
@@ -66,8 +66,6 @@ def _math_candidates(
         if _overlaps(start, end, blocked_ranges):
             continue
         expression = str(match.group(1) or "").strip()
-        if is_inline and not looks_like_inline_math(expression):
-            continue
         candidates.append(
             _RichMediaCandidate(
                 start=start,
@@ -111,10 +109,16 @@ def render_rich_markdown_images(
     if "|" not in text and "$" not in text:
         return text, []
 
-    tables = _table_candidates(text) if "|" in text else []
-    table_ranges = [(candidate.start, candidate.end) for candidate in tables]
-    math = _math_candidates(text, table_ranges) if "$" in text else []
-    candidates = sorted((*tables, *math), key=lambda candidate: candidate.start)
+    # Split *before* Markdown parsing. A table can otherwise consume a
+    # following button as a row, and math may split a label or attribute.
+    candidates = []
+    for start, end in rich_text_ranges(text):
+        fragment = text[start:end]
+        tables = _table_candidates(fragment) if "|" in fragment else []
+        table_ranges = [(candidate.start, candidate.end) for candidate in tables]
+        math = _math_candidates(fragment, table_ranges) if "$" in fragment else []
+        for candidate in sorted((*tables, *math), key=lambda item: item.start):
+            candidates.append(replace(candidate, start=start + candidate.start, end=start + candidate.end))
     if not candidates:
         return text, []
 

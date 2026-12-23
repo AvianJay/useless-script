@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -16,6 +18,15 @@ MAX_KNOWLEDGE_CONTENT = 4000
 MAX_REVIEW_ATTEMPTS = 3
 REVIEW_LEASE_SECONDS = 180
 PUBLIC_COLUMNS = "knowledge_id, title, content, tags, source_url, version, updated_at"
+
+
+def search_text(value: str) -> str:
+    return unicodedata.normalize("NFC", str(value or "").casefold())
+
+
+def _entry_search_text(item: dict) -> str:
+    return search_text(" ".join((item["title"], item["content"], *item["tags"])))
+
 
 PROACTIVE_MEMORY_PROMPT = (
     "Proactively use and maintain memory during every conversation; no special remember command is needed. "
@@ -80,7 +91,8 @@ class KnowledgeStore:
                     CREATE TABLE IF NOT EXISTS ai_knowledge_entries (
                         knowledge_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
                         tags TEXT NOT NULL, source_url TEXT NOT NULL, version INTEGER NOT NULL,
-                        active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                        active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                        search_text TEXT
                     );
                     CREATE TABLE IF NOT EXISTS ai_knowledge_submissions (
                         submission_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,
@@ -90,16 +102,39 @@ class KnowledgeStore:
                         status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', review_model TEXT NOT NULL DEFAULT '',
                         attempts INTEGER NOT NULL DEFAULT 0, next_review_at REAL NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL, updated_at REAL NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
-                        reviewer_id INTEGER
+                        reviewer_id INTEGER, next_notify_at REAL NOT NULL DEFAULT 0,
+                        notify_attempts INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS ai_knowledge_queue
                         ON ai_knowledge_submissions(status, next_review_at);
                     CREATE INDEX IF NOT EXISTS ai_knowledge_contributor
                         ON ai_knowledge_submissions(submitter_id, created_at);
                 """)
-                columns = {row["name"] for row in connection.execute("PRAGMA table_info(ai_knowledge_submissions)")}
-                if "reviewer_id" not in columns:
-                    connection.execute("ALTER TABLE ai_knowledge_submissions ADD COLUMN reviewer_id INTEGER")
+                # Multiple worker threads can open the same old database at once.
+                # Check the schema *after* taking the write lock.
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    columns = {row["name"] for row in connection.execute("PRAGMA table_info(ai_knowledge_submissions)")}
+                    for field, definition in (
+                        ("reviewer_id", "INTEGER"),
+                        ("next_notify_at", "REAL NOT NULL DEFAULT 0"),
+                        ("notify_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                    ):
+                        if field not in columns:
+                            connection.execute(f"ALTER TABLE ai_knowledge_submissions ADD COLUMN {field} {definition}")
+                    connection.execute("""
+                        CREATE INDEX IF NOT EXISTS ai_knowledge_notifications
+                        ON ai_knowledge_submissions(next_notify_at, updated_at)
+                        WHERE notified=0 AND status IN ('approved','rejected','error')
+                    """)
+                    columns = {row["name"] for row in connection.execute("PRAGMA table_info(ai_knowledge_entries)")}
+                    if "search_text" not in columns:
+                        connection.execute("ALTER TABLE ai_knowledge_entries ADD COLUMN search_text TEXT")
+                        rows = connection.execute("SELECT knowledge_id, title, content, tags FROM ai_knowledge_entries")
+                        connection.executemany(
+                            "UPDATE ai_knowledge_entries SET search_text=? WHERE knowledge_id=?",
+                            ((_entry_search_text(self._decode(row)), row["knowledge_id"]) for row in rows),
+                        )
                 self._initialized = True
             with connection:
                 yield connection
@@ -122,31 +157,37 @@ class KnowledgeStore:
             ).fetchone())
 
     def search(self, query: str, *, score, terms=(), limit: int = 5) -> list[dict]:
-        terms = list(dict.fromkeys([query.casefold(), *[str(term).casefold() for term in terms]]))[:16]
-        terms = [term for term in terms if term]
-        params = []
-        clause = ""
-        if terms:
-            clause = " AND (" + " OR ".join(
-                "LOWER(title || ' ' || content || ' ' || tags) LIKE ? ESCAPE '\\'" for _ in terms
-            ) + ")"
-            params = ["%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for term in terms]
+        query = search_text(query).strip()
+        if limit <= 0:
+            return []
+        candidates = (search_text(term).strip() for term in (query, *terms))
+        needles = list(dict.fromkeys(term for term in candidates if term))[:16]
+
+        def ranked(rows):
+            for row in rows:
+                entry = self._decode(row)
+                value = score(query, {
+                    "title": entry["title"], "text": entry["content"] + " " + " ".join(entry["tags"]),
+                    "source": entry["source_url"], "category": "knowledge",
+                })
+                if value > 0:
+                    yield {**entry, "score": value}
+
         with self._connection() as conn:
+            if not query:
+                rows = conn.execute(
+                    f"SELECT {PUBLIC_COLUMNS} FROM ai_knowledge_entries WHERE active=1 ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                )
+                return [{**self._decode(row), "score": 1} for row in rows]
+            # Normalize on publication rather than repeatedly LOWER()ing concatenated
+            # fields for every query term. Stream all candidates, not just the newest.
+            matches = " OR ".join("instr(search_text, ?)>0" for _ in needles)
             rows = conn.execute(
-                f"SELECT {PUBLIC_COLUMNS} FROM ai_knowledge_entries WHERE active=1{clause} ORDER BY updated_at DESC LIMIT 200",
-                params,
-            ).fetchall()
-        results = []
-        for row in rows:
-            entry = self._decode(row)
-            value = score(query, {
-                "title": entry["title"], "text": entry["content"] + " " + " ".join(entry["tags"]),
-                "source": entry["source_url"], "category": "knowledge",
-            }) if query else 1
-            if value > 0:
-                results.append({**entry, "score": value})
-        results.sort(key=lambda item: (item["score"], item["updated_at"]), reverse=True)
-        return results[:limit]
+                f"SELECT {PUBLIC_COLUMNS} FROM ai_knowledge_entries WHERE active=1 AND (search_text IS NULL OR {matches})",
+                needles,
+            )
+            return heapq.nlargest(limit, ranked(rows), key=lambda item: (item["score"], item["updated_at"]))
 
     def submit(self, *, title: str, content: str, tags: list[str], source_url: str,
                submitter_id: int, guild_id=None, channel_id=None, knowledge_id=None,
@@ -238,22 +279,25 @@ class KnowledgeStore:
         knowledge_id = item["knowledge_id"]
         if approved and knowledge_id:
             changed = conn.execute("""
-                UPDATE ai_knowledge_entries SET title=?, content=?, tags=?, source_url=?, version=version+1, updated_at=?
+                UPDATE ai_knowledge_entries SET title=?, content=?, tags=?, source_url=?, version=version+1,
+                    updated_at=?, search_text=?
                 WHERE knowledge_id=? AND active=1 AND version=?
             """, (item["title"], item["content"], json.dumps(item["tags"], ensure_ascii=False),
-                  item["source_url"], stamp, knowledge_id, item["expected_version"])).rowcount
+                  item["source_url"], stamp, _entry_search_text(item), knowledge_id, item["expected_version"])).rowcount
             if not changed:
                 approved = False
                 reason = "Knowledge changed during review; read the latest version and submit a new revision."
         elif approved:
             knowledge_id = "k_" + uuid4().hex[:16]
-            conn.execute("INSERT INTO ai_knowledge_entries VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)", (
+            conn.execute("""INSERT INTO ai_knowledge_entries
+                (knowledge_id, title, content, tags, source_url, version, active, created_at, updated_at, search_text)
+                VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)""", (
                 knowledge_id, item["title"], item["content"], json.dumps(item["tags"], ensure_ascii=False),
-                item["source_url"], stamp, stamp,
+                item["source_url"], stamp, stamp, _entry_search_text(item),
             ))
         conn.execute("""
             UPDATE ai_knowledge_submissions SET status=?, reason=?, review_model=?, knowledge_id=?, updated_at=?,
-                notified=0, reviewer_id=? WHERE submission_id=?
+                notified=0, next_notify_at=0, notify_attempts=0, reviewer_id=? WHERE submission_id=?
         """, ("approved" if approved else "rejected", reason, model, knowledge_id, now, reviewer_id, item["submission_id"]))
         return self._decode(conn.execute("SELECT * FROM ai_knowledge_submissions WHERE submission_id=?", (item["submission_id"],)).fetchone())
 
@@ -266,12 +310,32 @@ class KnowledgeStore:
             """, ("error" if attempt >= MAX_REVIEW_ATTEMPTS else "pending",
                   "Automatic review failed; no content was published.", model, now, now + 30 * attempt, submission_id, attempt))
 
-    def notifications(self, limit=10) -> list[dict]:
+    def notifications(self, limit=10, *, now=None) -> list[dict]:
+        now = time.time() if now is None else now
         with self._connection() as conn:
             return [self._decode(row) for row in conn.execute(
-                "SELECT * FROM ai_knowledge_submissions WHERE status IN ('approved','rejected','error') AND notified=0 ORDER BY updated_at LIMIT ?",
-                (limit,),
+                """SELECT * FROM ai_knowledge_submissions WHERE status IN ('approved','rejected','error')
+                   AND notified=0 AND next_notify_at<=?
+                   ORDER BY CASE WHEN next_notify_at=0 THEN updated_at ELSE next_notify_at END LIMIT ?""",
+                (now, limit),
             ).fetchall()]
+
+    def retry_notification(self, item: dict, *, now=None):
+        now = time.time() if now is None else now
+        delay = min(1800, 30 * 2 ** min(6, item["notify_attempts"]))
+        with self._connection() as conn:
+            conn.execute("""
+                UPDATE ai_knowledge_submissions SET notify_attempts=notify_attempts+1, next_notify_at=?
+                WHERE submission_id=? AND updated_at=? AND notified=0 AND notify_attempts=?
+            """, (now + delay, item["submission_id"], item["updated_at"], item["notify_attempts"]))
+
+    def reset_notification_backoff(self):
+        """A newly configured destination should not inherit old delivery failures."""
+        with self._connection() as conn:
+            conn.execute("""
+                UPDATE ai_knowledge_submissions SET notify_attempts=0, next_notify_at=0
+                WHERE notified=0 AND notify_attempts>0
+            """)
 
     def mark_notified(self, submission_id: str, *, updated_at=None):
         with self._connection() as conn:

@@ -318,6 +318,8 @@
         "status_pending": "自動審査待ち",
         "status_reviewing": "自動審査中",
         "status_approved": "承認済み",
+        "status_superseded": "承認後に新版 v{version} に置き換えられました",
+        "status_withdrawn": "承認後に公開が取り下げられました",
         "status_rejected": "不承認",
         "status_error": "審査失敗・未公開",
         "submission_status": "投稿：{submission_id}\n状態：{status}\n知識 ID：{knowledge_id}\n審査モデル：{model}\n説明：{reason}",
