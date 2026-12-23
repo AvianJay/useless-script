@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.25.4
+* Updated AutoModerate | /automod
+  * Invite detection can now allow specific servers and Discord Activity invites.
+  * Fixed mute-evasion punishments possibly banning the wrong people. If it can't be confirmed, nobody gets banned.
+* Updated reports | /report
+  * The same report can no longer trigger duplicate actions.
+  * Punishment notices that failed to send can now be resent on their own.
+* Updated Explore | /explore
+  * Added meme sound effects to the Chapter 1 and 2 story.
+  * Fixed saves getting overwritten by other devices, quest rewards, and desyncs when switching rooms or reconnecting.
+* Updated economy and minigames | /economy, /games
+  * Games that fail to start refund your stake, and unpaid winnings retry automatically.
+  * Fixed issues with red packets, item transfers, and the bot freezing up.
+* Updated music | /music
+  * Failing to jump to a track no longer loses queued songs.
+  * Radio mode now ends by itself if it can't reconnect, so you can queue songs again.
+* Updated web verification | /webverify
+  * Verification now finishes only after restrictions are actually lifted, and can be retried on failure.
+* Updated tickets | /ticket
+  * Tickets now stay open when deleting the channel fails, so you can try again.
+* Fixed some bugs. A few more were escorted out after failing to show ID.
+
 ## 0.25.3
 * Added 6 radio stations | /music radio, `y!radio`
   * Added LISTEN.moe KPOP, Gensokyo Radio (Touhou Project arrangements), Nightwave Plaza (vaporwave & city pop), laut.fm Lofi, and Radio Paradise's Main and Mellow mixes, for 8 stations alongside LISTEN.moe and R/a/dio.
