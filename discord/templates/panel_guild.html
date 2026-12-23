@@ -50,6 +50,18 @@
             </div>
         </div>
 
+        {% if social_notify %}
+        <section class="module-card">
+            <a class="module-header" href="https://discord.com/channels/{{ guild.id }}">
+                <span class="module-icon">🔔</span>
+                <div>
+                    <div class="module-title">{{ t("social.panel") }}</div>
+                    <div class="module-desc">{{ t("social.panel_help") }}</div>
+                </div>
+            </a>
+        </section>
+        {% endif %}
+
         <!-- Module Settings -->
         <div class="settings-wrapper" id="settings-wrapper">
             <div class="loading-spinner">{{ t('web.panel.loading') }}</div>

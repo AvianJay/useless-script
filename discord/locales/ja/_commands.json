@@ -1,4 +1,23 @@
 {
+    "social": {
+        "root": {
+            "name": "social",
+            "desc": "SNS 通知"
+        },
+        "add": {
+            "name": "add",
+            "desc": "購読をプレビューして追加",
+            "param": {
+                "url": "クリエイターの URL、YouTube チャンネル ID または @アカウント",
+                "channel": "通知チャンネル",
+                "platform": "@アカウントのみの場合は必須"
+            }
+        },
+        "list": {
+            "name": "list",
+            "desc": "購読を管理"
+        }
+    },
     "activityrole": {
         "activity_role": {
             "root": {

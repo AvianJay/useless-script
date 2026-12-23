@@ -599,6 +599,7 @@ def panel_guild_page(guild_id):
         bot=bot,
         user=user,
         guild=bg,
+        social_notify="SocialNotify" in modules,
         settings_json=json.dumps(safe_settings, ensure_ascii=False),
         gtag=config("website_gtag", ""),
     )

@@ -91,3 +91,31 @@ Components V2 分享卡片，同時提供 Open Graph／Twitter metadata。網站
 $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
 py -3 -m pytest tests/test_web_previews.py tests/test_i18n_web.py tests/test_i18n_catalogs.py -q
 ```
+
+## SocialNotify 社群通知
+
+在伺服器使用 `/social add` 與 `/social list`。操作說明見[社群通知](docs/zh-TW/sections/social-notify.md)。
+此模組跟隨 `modules.json` 載入，使用 `database.DB_PATH` 的 SQLite 資料庫。每份資料庫只啟動一個排程程序。
+啟用前先備份資料庫。模組會建立 `social_*` 資料表，停用模組會保留資料。
+
+### 逐階段啟用
+
+由營運者在執行環境設定下列變數，再重啟 Yee。未配置的平台不開放新增。請勿把密鑰放進版控、網頁面板或 Discord。
+
+| 功能 | 設定與開放前檢查 |
+| --- | --- |
+| YouTube 新發布 | `SOCIAL_YOUTUBE_KEY` 使用已啟用 YouTube Data API v3 的金鑰。先在測試環境用公開頻道核對 handle 與 channel ID、首次靜默、兩群分送和重啟去重。 |
+| YouTube WebSub（選用） | 啟用 Website，將 `config.json` 的 `website_url` 設為公開 HTTPS 網站根網址。確認 hub 能完成挑戰和續租。正常輪詢約 5 分鐘，租期內約每小時補查，失效後回復正常。 |
+| Instagram | 設定 `SOCIAL_IG_ACCOUNT`（已連結 Facebook 粉專的營運方 IG 專業帳號 ID）、`SOCIAL_IG_TOKEN`（Facebook Login 存取權杖）、`SOCIAL_IG_VERSION`（已驗證的 Graph API 版本，含 v 前綴）。先核對 instagram_basic、instagram_manage_insights、pages_read_engagement、Business Manager 額外權限、應用審查和配額。用第三方專業帳號實測 Business Discovery 的 ID、時間戳和 permalink。預設包含所有貼文，確認能可靠取得 media_product_type 後才設 `SOCIAL_IG_REELS=1` 分開篩選。 |
+| YouTube 直播 | 額外設 `SOCIAL_YOUTUBE_LIVE=1`。先測試排程延期、開播和下播編輯，量測 feed 涵蓋率與 videos.list 用量。只會追蹤 feed 發現的候選影片。 |
+| Twitch | 需要 Website 與公開 HTTPS（443）、`SOCIAL_TWITCH_ID`、`SOCIAL_TWITCH_SECRET`（應用程式 client ID、client secret），以及獨立的 `SOCIAL_EVENTSUB_SECRET`（10–100 個 ASCII 字元的隨機密鑰）。先實測 EventSub 驗簽、重送、立即重開與 Helix 配額。 |
+
+反向代理需轉送 `/api/social/<platform>/<source_id>/<token>`，保留查詢字串、原始 POST 內容與 Twitch 標頭。避免記錄含 token 的路徑。回呼上限 256 KiB，推送只會排入官方 API 重查。
+停用回呼前請先移除訂閱並確認上游解除。伺服器管理員無須提供任何平台憑證。
+
+### 投遞與復原
+
+- 保留 Yee 的「讀取訊息歷史」權限，有助於在回應遺失時由最近 50 則訊息核對原文網址與事件。無法確認時標為 `review`，從 `/social list` 選取該訂閱查看提示，再人工核對頻道。
+- 停機復原只補近 6 小時，每個訂閱最多 3 則，額外更新合併為無標記摘要。上游清單完全替換時會留下缺口提示。無法回溯已離開清單的貼文。
+- `SocialNotify` 的 INFO 日誌包含來源檢查延遲、各投遞狀態筆數及本次啟動累計的 API 請求次數。實際計費單位與剩餘額度請查看供應商後台。
+- 在 `discord/` 用 `python -m pytest -q tests/test_social_notify*.py` 執行離線測試。測試使用模擬 API、時鐘和暫存 SQLite，不需要平台憑證或連接 Discord。

@@ -66,6 +66,10 @@ def _resolve_flask_secret_key() -> str:
 
 app.secret_key = _resolve_flask_secret_key()
 
+if "SocialNotify" in modules:
+    from social_notify.webhooks import register as register_social_hooks
+    register_social_hooks(app, lambda: getattr(bot.get_cog("SocialNotify"), "service", None))
+
 # ============= i18n (choke point 4) =============
 # 每個 request 依 ?lang= > session > 面板登入者的個人語言 > Accept-Language
 # > zh-TW 解析 locale 並設進 ContextVar；template 可用 t()/html_lang。

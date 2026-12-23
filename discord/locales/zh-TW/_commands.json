@@ -1,4 +1,23 @@
 {
+    "social": {
+        "root": {
+            "name": "social",
+            "desc": "社群通知"
+        },
+        "add": {
+            "name": "add",
+            "desc": "預覽並新增社群訂閱",
+            "param": {
+                "url": "創作者網址、YouTube 頻道 ID 或 @帳號",
+                "channel": "通知頻道",
+                "platform": "只輸入 @帳號時必填"
+            }
+        },
+        "list": {
+            "name": "list",
+            "desc": "管理社群訂閱"
+        }
+    },
     "activityrole": {
         "activity_role": {
             "root": {
