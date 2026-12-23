@@ -120,6 +120,7 @@ class HackedDetector(commands.Cog):
     TIMEOUT_DURATION = timedelta(days=28)
     LEGACY_TIMEOUT_EXPIRY_KEY = "hacked_timeout_expires_at"
     TIMEOUT_EXPIRIES_KEY = "hacked_timeout_expires_by_guild"
+    KICK_FAILURES_KEY = "hacked_kick_failures_by_guild"
 
     def __init__(self):
         super().__init__()
@@ -267,6 +268,7 @@ class HackedDetector(commands.Cog):
         self._set_hacked_user_data(user_id, "hacked_admin_removed", {})
         self._set_hacked_user_data(user_id, self.TIMEOUT_EXPIRIES_KEY, {})
         self._set_hacked_user_data(user_id, self.LEGACY_TIMEOUT_EXPIRY_KEY, None)
+        self._set_hacked_user_data(user_id, self.KICK_FAILURES_KEY, {})
 
     def _merge_hacked_user_records(self, user_id: int, guild_expiries, admin_ids=None):
         normalized_expiries = {}
@@ -1153,7 +1155,51 @@ class HackedDetector(commands.Cog):
         )
         await self.handle_hacked_user(user, channel=channel)
 
-    async def _kick_expired_unverified_user(self, user_id: int, now: datetime | None = None):
+    @staticmethod
+    def _kick_error_label(action: str, error: Exception) -> str:
+        # Group by stable error type/code, not request-specific exception text.
+        code = getattr(error, "code", None) or getattr(error, "status", None)
+        detail = type(error).__name__
+        if isinstance(code, int):
+            detail += f" {code}"
+        return f"{action} failed ({detail})"
+
+    async def _attempt_expired_kick(self, user_id: int, guild_id: int) -> tuple[bool, str]:
+        """Return (resolved, outcome). Unresolved cases remain eligible for the next scan."""
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return True, "guild not found"
+
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.NotFound:
+                member = None
+            except Exception as error:
+                return False, self._kick_error_label("member fetch", error)
+        if member is None:
+            return True, "member not found"
+
+        bot_member = guild.me
+        if bot_member is None:
+            return False, "bot member not found"
+        ok, _ = check_member_hierarchy(bot_member, member, bot_member)
+        if not ok:
+            return False, "hierarchy check failed (server owner or bot role too low)"
+
+        try:
+            await member.kick(
+                reason=t("hackeddetector.audit.unverified_kick", locale=i18n.resolve_locale(guild_id=guild.id))
+            )
+        except Exception as error:
+            return False, self._kick_error_label("kick", error)
+        return True, "kicked"
+
+    async def _kick_expired_unverified_user(
+        self, user_id: int, now: datetime | None = None,
+    ) -> dict[int, tuple[bool, str]]:
+        """Return only resolved cases and new or changed failures, keyed by guild."""
         if get_user_data(0, user_id, "verified", False):
             self._clear_hacked_user_records(user_id)
             log(
@@ -1161,7 +1207,7 @@ class HackedDetector(commands.Cog):
                 level=logging.DEBUG,
                 module_name="HackedDetector",
             )
-            return
+            return {}
 
         recorded_guild_ids = self._normalize_guild_ids(
             self._get_hacked_user_data(user_id, "hacked_timed_out_channel", [])
@@ -1175,96 +1221,73 @@ class HackedDetector(commands.Cog):
                 level=logging.DEBUG,
                 module_name="HackedDetector",
             )
-            return
+            return {}
 
         now = self._parse_datetime(now) or datetime.now(timezone.utc)
-        due_guild_ids = {
-            guild_id
-            for guild_id, expires_at in expiries.items()
-            if expires_at <= now
-        }
+        due_guild_ids = [
+            guild_id for guild_id in guild_ids
+            if guild_id in expiries and expiries[guild_id] <= now
+        ]
         if not due_guild_ids:
-            return
+            return {}
 
-        admin_removed = self._normalize_admin_removed(self._get_hacked_user_data(user_id, "hacked_admin_removed", {}) or {})
-        remaining_guilds = list(guild_ids)
-        remaining_expiries = dict(expiries)
-        remaining_admin_removed = dict(admin_removed)
-        kicked_guilds = []
-        skipped_guilds = []
-        failed_guilds = []
-
-        def remove_guild_record(guild_id: int):
-            if guild_id in remaining_guilds:
-                remaining_guilds.remove(guild_id)
-            remaining_expiries.pop(guild_id, None)
-            remaining_admin_removed.pop(guild_id, None)
-
-        for guild_id in guild_ids:
-            if guild_id not in due_guild_ids:
-                continue
-            guild = bot.get_guild(guild_id)
-            if guild is None:
-                skipped_guilds.append(guild_id)
-                remove_guild_record(guild_id)
-                log(f"Skip expired hacked timeout kick for user {user_id} in guild {guild_id}: guild not found.", level=logging.DEBUG, module_name="HackedDetector")
-                continue
-
-            member = guild.get_member(user_id)
-            if member is None:
-                try:
-                    member = await guild.fetch_member(user_id)
-                except discord.NotFound:
-                    member = None
-                except Exception as error:
-                    failed_guilds.append(guild_id)
-                    log(
-                        f"Failed to fetch expired unverified user {user_id} in guild {guild_id}: {error}",
-                        level=logging.ERROR,
-                        module_name="HackedDetector",
-                        guild=guild,
-                    )
+        previous = self._get_hacked_user_data(user_id, self.KICK_FAILURES_KEY, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        failures = {}
+        changes = {}
+        resolved = set()
+        for guild_id in due_guild_ids:
+            done, outcome = await self._attempt_expired_kick(user_id, guild_id)
+            if done:
+                resolved.add(guild_id)
+            else:
+                # Persist the notification state, not a new deadline: a role fix
+                # should work on the next scan and a new timeout should alert again.
+                failure = {"expiry": expiries[guild_id].isoformat(), "reason": outcome}
+                failures[str(guild_id)] = failure
+                if previous.get(str(guild_id)) == failure:
                     continue
-            if member is None:
-                skipped_guilds.append(guild_id)
-                remove_guild_record(guild_id)
-                log(f"Skip expired hacked timeout kick for user {user_id} in guild {guild_id}: member not found.", level=logging.DEBUG, module_name="HackedDetector", guild=guild)
-                continue
+            changes[guild_id] = (done, outcome)
 
-            bot_member = guild.me
-            if bot_member is None:
-                failed_guilds.append(guild_id)
-                log(f"Failed to kick expired unverified user {user_id} in guild {guild_id}: bot member not found.", level=logging.ERROR, module_name="HackedDetector", user=member, guild=guild)
-                continue
-
-            ok, msg = check_member_hierarchy(bot_member, member, bot_member)
-            if not ok:
-                failed_guilds.append(guild_id)
-                log(f"Failed to kick expired unverified user {user_id} in guild {guild_id}: hierarchy check failed ({msg}).", level=logging.ERROR, module_name="HackedDetector", user=member, guild=guild)
-                continue
-
-            try:
-                await member.kick(reason=t("hackeddetector.audit.unverified_kick", locale=i18n.resolve_locale(guild_id=guild.id)))
-                kicked_guilds.append(guild_id)
-                remove_guild_record(guild_id)
-            except Exception as e:
-                failed_guilds.append(guild_id)
-                log(f"Failed to kick expired unverified user {user_id} in guild {guild_id}: {e}", level=logging.ERROR, module_name="HackedDetector", user=member, guild=guild)
-
-        if remaining_guilds:
-            self._set_hacked_user_data(user_id, "hacked_timed_out_channel", remaining_guilds)
-            self._set_hacked_user_data(user_id, "hacked_admin_removed", remaining_admin_removed)
-            self._write_timeout_expiries(user_id, remaining_expiries)
-            self._set_hacked_user_data(user_id, self.LEGACY_TIMEOUT_EXPIRY_KEY, None)
-        else:
+        remaining_guilds = [gid for gid in guild_ids if gid not in resolved]
+        if not remaining_guilds:
             self._clear_hacked_user_records(user_id)
+            return changes
 
+        if remaining_guilds != recorded_guild_ids:
+            self._set_hacked_user_data(user_id, "hacked_timed_out_channel", remaining_guilds)
+        if resolved:
+            admin_removed = self._normalize_admin_removed(
+                self._get_hacked_user_data(user_id, "hacked_admin_removed", {})
+            )
+            for guild_id in resolved:
+                expiries.pop(guild_id)
+                admin_removed.pop(guild_id, None)
+            self._set_hacked_user_data(user_id, "hacked_admin_removed", admin_removed)
+            self._write_timeout_expiries(user_id, expiries)
+            self._set_hacked_user_data(user_id, self.LEGACY_TIMEOUT_EXPIRY_KEY, None)
+        if failures != previous:
+            self._set_hacked_user_data(user_id, self.KICK_FAILURES_KEY, failures)
+        return changes
+
+    @staticmethod
+    def _log_expired_kick_changes(guild_id: int, groups: dict[tuple[bool, str], list[int]]):
+        pending = any(not done for done, _ in groups)
+        lines = [f"Expired hacked timeout kick updates in guild {guild_id}:"]
+        for (_, outcome), user_ids in groups.items():
+            sample = ", ".join(map(str, sorted(user_ids)[:5]))
+            if len(user_ids) > 5:
+                sample += ", ..."
+            lines.append(f"{outcome}: {len(user_ids)} (user IDs: {sample})")
+        if pending:
+            lines.append("Failed kicks will retry silently unless the outcome changes.")
         log(
-            f"Expired hacked timeout kick processed for user {user_id}: due={sorted(due_guild_ids)}, "
-            f"kicked={kicked_guilds}, skipped={skipped_guilds}, failed={failed_guilds}, "
-            f"remaining={remaining_guilds}.",
-            level=logging.INFO if kicked_guilds or skipped_guilds else logging.WARNING,
+            "\n".join(lines),
+            level=logging.ERROR if pending else logging.INFO,
             module_name="HackedDetector",
+            # Route failures to the affected guild too, as before.
+            guild=bot.get_guild(guild_id) if pending else None,
         )
 
     @tasks.loop(minutes=5)
@@ -1287,12 +1310,18 @@ class HackedDetector(commands.Cog):
             return
 
         now = datetime.now(timezone.utc)
+        reports = {}
         for raw_user_id in user_ids:
             try:
                 user_id = int(raw_user_id)
             except (TypeError, ValueError):
                 continue
-            await self._kick_expired_unverified_user(user_id, now)
+            changes = await self._kick_expired_unverified_user(user_id, now)
+            for guild_id, outcome in changes.items():
+                reports.setdefault(guild_id, {}).setdefault(outcome, []).append(user_id)
+
+        for guild_id, groups in reports.items():
+            self._log_expired_kick_changes(guild_id, groups)
 
     @expired_unverified_kick_task.before_loop
     async def before_expired_unverified_kick_task(self):

@@ -258,6 +258,129 @@ class HackedDetectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._stored(10, "hacked_timed_out_channel"), [2])
         self.assertEqual(set(self._stored(10, self.cog.TIMEOUT_EXPIRIES_KEY)), {"2"})
 
+    async def test_expiry_task_batches_hierarchy_failures_and_retries_silently(self):
+        guild = FakeGuild(1)
+        members = {uid: FakeMember(uid, guild) for uid in range(100, 125)}
+        guild.get_member = members.get
+        expired = datetime.now(timezone.utc) - timedelta(minutes=1)
+        for uid in members:
+            self.cog._merge_hacked_user_records(uid, {1: expired})
+
+        with (
+            patch.object(hacked.bot, "get_guild", return_value=guild),
+            patch.object(hacked, "check_member_hierarchy", return_value=(False, "role too high")) as check,
+        ):
+            hacked.log.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_called_once()
+            self.assertIs(hacked.log.call_args.kwargs["guild"], guild)
+            message = hacked.log.call_args.args[0]
+            self.assertIn("hierarchy", message)
+            self.assertIn("25", message)
+            self.assertNotIn("124", message)  # The report samples IDs rather than listing every member.
+
+            # Reloading the cog must not announce the same backlog again.
+            self.cog = hacked.HackedDetector()
+            hacked.log.reset_mock()
+            hacked.set_user_data.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_not_called()
+            hacked.set_user_data.assert_not_called()
+            for uid, member in members.items():
+                member.kick.assert_not_awaited()
+                self.assertEqual(self.cog._get_timeout_expiries(uid), {1: expired})
+
+            check.return_value = (True, "ok")
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_called_once()
+            self.assertIn("kicked", hacked.log.call_args.args[0])
+            for uid, member in members.items():
+                member.kick.assert_awaited_once()
+                self.assertEqual(self._stored(uid, "hacked_timed_out_channel"), [])
+                self.assertEqual(self._stored(uid, self.cog.KICK_FAILURES_KEY), {})
+
+    async def test_expiry_task_reports_only_changed_failures_per_guild_and_timeout(self):
+        guilds = {gid: FakeGuild(gid) for gid in (1, 2)}
+        guilds[1].fetch_member.side_effect = TimeoutError("request 1")
+        guilds[2].member = FakeMember(10, guilds[2])
+        guilds[2].member.kick.side_effect = TimeoutError("request 2")
+        expired = datetime.now(timezone.utc) - timedelta(days=1)
+        self.cog._merge_hacked_user_records(10, {1: expired, 2: expired}, {1: 99})
+        # A partial record still needs its guild list repaired for /imhacked.
+        del self.user_data[(0, 10, "hacked_timed_out_channel")]
+
+        with (
+            patch.object(hacked.bot, "get_guild", side_effect=guilds.get),
+            patch.object(hacked, "check_member_hierarchy", return_value=(True, "ok")),
+        ):
+            hacked.log.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            self.assertEqual(hacked.log.call_count, 2)
+            self.assertEqual({c.kwargs["guild"].id for c in hacked.log.call_args_list}, {1, 2})
+            self.assertEqual(self._stored(10, "hacked_timed_out_channel"), [1, 2])
+
+            guilds[1].fetch_member.side_effect = TimeoutError("different request")
+            hacked.log.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_not_called()
+
+            guilds[1].fetch_member.side_effect = None
+            guilds[1].member = FakeMember(10, guilds[1])
+            guilds[1].me = None
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_called_once()
+            self.assertIs(hacked.log.call_args.kwargs["guild"], guilds[1])
+            self.assertIn("bot member", hacked.log.call_args.args[0])
+            self.assertEqual(self._stored(10, "hacked_admin_removed"), {1: 99})
+
+            self.cog._merge_hacked_user_records(10, {2: expired + timedelta(hours=1)})
+            hacked.log.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_called_once()
+            self.assertIs(hacked.log.call_args.kwargs["guild"], guilds[2])
+
+            self.user_data[(0, 10, "verified")] = True
+            await self.cog.expired_unverified_kick_task()
+            self.assertEqual(self._stored(10, self.cog.KICK_FAILURES_KEY), {})
+            self.assertEqual(self._stored(10, "hacked_timed_out_channel"), [])
+            guilds[1].member.kick.assert_not_awaited()
+
+    async def test_expiry_cleanup_keeps_blocked_and_future_guilds_unlockable(self):
+        now = datetime.now(timezone.utc)
+        expired = now - timedelta(minutes=1)
+        future = now + timedelta(days=1)
+        guilds = {gid: FakeGuild(gid) for gid in (1, 2, 3, 4)}
+        blocked = MagicMock(spec=hacked.discord.Member, id=10, guild=guilds[1], top_role=5, mention="<@10>")
+        guilds[1].owner = None
+        guilds[1].me.top_role = 5
+        guilds[1].member = blocked
+        guilds[1].roles = [SimpleNamespace(id=91)]
+        guilds[2].member = FakeMember(10, guilds[2])
+        guilds[4].member = FakeMember(10, guilds[4], timeout_until=future)
+        self.cog._merge_hacked_user_records(
+            10, {1: expired, 2: expired, 3: expired, 4: future}, {1: 91, 2: 92, 3: 93},
+        )
+
+        with patch.object(hacked.bot, "get_guild", side_effect=guilds.get):
+            await self.cog.expired_unverified_kick_task()
+            blocked.kick.assert_not_awaited()
+            guilds[2].member.kick.assert_awaited_once()
+            guilds[3].fetch_member.assert_awaited_once_with(10)
+            guilds[4].member.kick.assert_not_awaited()
+            self.assertEqual(self._stored(10, "hacked_timed_out_channel"), [1, 4])
+            self.assertEqual(self._stored(10, "hacked_admin_removed"), {1: 91})
+            self.assertEqual(self.cog._get_timeout_expiries(10), {1: expired, 4: future})
+            self.assertEqual(set(self._stored(10, self.cog.KICK_FAILURES_KEY)), {"1"})
+
+            with patch.object(hacked, "tracked_timeout", new=AsyncMock()):
+                self.assertTrue(await self.cog.unlock_user(SimpleNamespace(id=10)))
+            blocked.add_roles.assert_awaited_once()
+            self.assertEqual(self._stored(10, self.cog.KICK_FAILURES_KEY), {})
+            hacked.log.reset_mock()
+            await self.cog.expired_unverified_kick_task()
+            hacked.log.assert_not_called()
+            blocked.kick.assert_not_awaited()
+
     def test_disabled_cached_events_are_removed_before_threshold(self):
         self.server_data[(2, hacked.CROSS_GUILD_DEFENSE_ENABLED_KEY)] = False
         events = [
