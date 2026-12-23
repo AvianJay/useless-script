@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.25.5
+* Updated AI tools
+  * Web search now uses self-hosted SearXNG instead of the Serper API.
+  * Web page fetching now uses self-hosted fastCRW.
+* Improved the AI prompts.
+* Fixed some bugs.
+
 ## 0.25.4
 * Updated AutoModerate | /automod
   * Invite detection can now allow specific servers and Discord Activity invites.

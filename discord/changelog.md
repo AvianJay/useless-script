@@ -1,5 +1,12 @@
 # 更新日誌
 
+## 0.25.5
+* 更新 AI 工具
+  * 將線上搜尋 Serper API 改為自架 SearXNG。
+  * 網頁獲取改為自架 fastCRW。
+* 優化了 AI 提示詞。
+* 修復一些 Bug。
+
 ## 0.25.4
 * 更新自動管理 | /automod
   * 邀請連結偵測可額外允許指定伺服器與 Discord Activity 邀請。
