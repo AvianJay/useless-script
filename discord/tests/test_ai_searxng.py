@@ -10,42 +10,7 @@ DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
 from ai import AICommands, normalize_searxng_endpoint
-
-
-class FakeResponse:
-    def __init__(self, status=200, headers=None, body=b""):
-        self.status = status
-        self.headers = headers or {}
-        self.content = SimpleNamespace(iter_chunked=self._iter_chunked)
-        self._body = body
-
-    async def _iter_chunked(self, size):
-        for start in range(0, len(self._body), size):
-            yield self._body[start:start + size]
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        return False
-
-
-def fake_session(responses, calls):
-    class FakeSession:
-        def __init__(self, **_):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-        def get(self, url, **kwargs):
-            calls.append((url, kwargs))
-            return responses[len(calls) - 1]
-
-    return FakeSession
+from tests.http_fakes import FakeResponse, fake_session
 
 
 ARTICLE_HTML = b"""<!doctype html>
@@ -359,6 +324,7 @@ class WebpageFetchTests(unittest.IsolatedAsyncioTestCase):
     async def fetch(self, responses, args, calls=None):
         calls = [] if calls is None else calls
         with (
+            patch("ai._get_fastcrw_endpoint", return_value=""),
             patch("ai.aiohttp.ClientSession", fake_session(responses, calls)),
             patch.object(self.cog, "_create_ai_fetch_connector", return_value=object()),
             patch.object(self.cog, "_validate_public_fetch_target", AsyncMock(return_value=None)),

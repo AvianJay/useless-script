@@ -147,7 +147,7 @@
 
 - `search_ai` は OpenAI 互換 Responses API のネイティブ `web_search` を使い、既定モデルは `gpt-6.1-terra`、SearXNG は経由しません。検索が実際に完了することが必須で、要約・引用・重複を除いた出典を返します。プロバイダーが完了した検索記録を返さなければ失敗として報告し、モデルの思い込みを検索結果として出すことはありません。全体のタイムアウトは 120 秒、要約は最大 900 文字、出典は最大 4 件です。
 - `search_google` と `search_google_images` は Bot オーナーがセルフホストしている SearXNG で検索します。Google など複数の検索エンジンの結果をまとめたもので、言語、期間（1 日・1 週間・1 か月・1 年）、ページ番号を指定できます。
-- `fetch_webpage` は Bot が公開 URL を直接 GET し、タイトル、概要、本文の読める部分を抽出します。1 回の返却は最大 2,800 文字です。JavaScript は実行しないため、クライアント側で描画するページは内容を取得できないことがあり、Bot を拒否するサイトもあります。SOCKS5 プロキシと公開 URL の制限は `fetch_raw` と同じです。
+- `fetch_webpage` は Bot が公開 URL を直接 GET し、タイトル、概要、本文の読める部分を抽出します。1 回の返却は最大 2,800 文字です。JavaScript は実行しないため、クライアント側で描画するページは内容を取得できないことがあり、Bot を拒否するサイトもあります。SOCKS5 プロキシと公開 URL の制限は `fetch_raw` と同じです。Bot オーナーが fastCRW を設定すると、代わりに fastCRW 経由で取得します。必要に応じて JavaScript を描画し、PDF も読み取れます。返すのは同じく主要な内容の読める部分です。接続は fastCRW 側が行うため Bot の SOCKS5 プロキシは使わず、fastCRW が失敗しても直接取得には切り替えません。
 - `fetch_raw` は Bot が公開 URL を直接 GET するツールで、生の JSON、プレーンテキスト、HTML、XML、YAML、ソースコードの読み取りに向いています。Bot オーナーが設定した SOCKS5 プロキシを使います。公開 HTTP／HTTPS の標準ポートのみ許可され、URL 内の認証情報、localhost、内部ネットワークのアドレス、バイナリは受け付けません。リダイレクトのたびに再検証し、ダウンロードは最大 1 MB、1 回の返却は最大 12,000 文字です。
 - `fetch_webpage` と `fetch_raw` のツール進捗にはドメインだけが表示され、パス、クエリ、フラグメントは表示されません。
 - `upload_html` は私が作った単一の HTML ファイル（CSS／JS はインライン）を [sharemyhtml.com](https://sharemyhtml.com) にアップロードし、公開 URL を返します。Web ページ、HTML のサンプル、インタラクティブなデモに便利です。**リンクを知っている人は誰でも開ける**ので、パスワード、トークン、個人情報は入れさせないでください。1 ファイル最大 5 MB で、アップロード後は私には編集も削除もできません。
@@ -308,7 +308,8 @@
 | `y!ai-config endpoint [URL]`、`api-key [key]` | 通常の会話に使う OpenAI 互換 API |
 | `y!ai-config search-endpoint [URL]`、`search-api-key [key]`、`search-model [モデル]` | `search_ai` 専用の独立した検索プロバイダー。会話のエンドポイント・キー・既定モデルには影響せず、実行時に Codex の設定も読みません。エンドポイント未設定時の既定は `https://api.openai.com/v1` ですが、検索キーは別途必要です |
 | `y!ai-config searxng-endpoint [URL/clear]` | `search_google` と画像検索に使う SearXNG インスタンスの URL。インスタンスの `settings.yml` で `search.formats` に `json` を追加しておく必要があります。設定時にテスト検索を実行して結果を表示します |
-| `y!ai-config proxy [socks5://host:port/clear]` | 画像のダウンロード、`fetch_webpage`、`fetch_raw` 専用の SOCKS5 プロキシ。`sock5://` は `socks5://` に自動修正され、認証情報はマスク表示。Discord、AI API、SearXNG の接続には影響しません |
+| `y!ai-config fastcrw-endpoint [URL/clear]`、`fastcrw-api-key [key]` | `fetch_webpage` に使うセルフホストの fastCRW（Firecrawl 互換の `/v1/scrape`）。設定すると `fetch_webpage` は fastCRW だけを使い、クリアすると Bot による直接取得に戻ります。設定時にテスト取得を実行して結果を表示します |
+| `y!ai-config proxy [socks5://host:port/clear]` | 画像のダウンロード、`fetch_raw`、および fastCRW 未設定時の `fetch_webpage` 専用の SOCKS5 プロキシ。`sock5://` は `socks5://` に自動修正され、認証情報はマスク表示。Discord、AI API、SearXNG、fastCRW の接続には影響しません |
 | `y!ai-config piston-endpoint [URL]` | Piston サービスを設定し、コード実行ツールを有効にします |
 | `y!ai-config browser-cdp [CDP URL]` | ブラウザープロファイルの CDP 接続を設定します |
 | `y!ai-config node-repl [on/off] [image]` | Node REPL サンドボックスの確認・オンオフ。事前に pull した互換イメージも指定可 |
