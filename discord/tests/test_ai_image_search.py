@@ -116,41 +116,42 @@ class AIImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(content.startswith(b"\xff\xd8"))
 
     async def test_image_search_queues_one_reviewed_attachment(self):
-        serper_payload = {
-            "images": [
+        searxng_payload = {
+            "results": [
+                {"title": "Inline data", "img_src": "data:image/png;base64,AAAA"},
                 {
                     "title": "Example image",
-                    "imageUrl": "https://images.example/photo.png",
-                    "link": "https://example.com/source",
-                    "domain": "example.com",
+                    "img_src": "//images.example/photo.png",
+                    "url": "https://example.com/source",
                 }
             ]
         }
         tool_context = {}
+        request = AsyncMock(return_value=(searxng_payload, None))
+        fetch = AsyncMock(return_value=(b"downloaded", "image/png", "https://images.example/photo.png", None))
+        review = AsyncMock(return_value={"approved": True, "human_review": False, "reason": "safe", "model": "review"})
 
         with (
-            patch.object(self.cog, "_request_serper", AsyncMock(return_value=(serper_payload, None))),
-            patch.object(
-                self.cog,
-                "_fetch_public_image_bytes",
-                AsyncMock(return_value=(b"downloaded", "image/png", "https://images.example/photo.png", None)),
-            ),
+            patch.object(self.cog, "_request_searxng", request),
+            patch.object(self.cog, "_fetch_public_image_bytes", fetch),
             patch.object(
                 self.cog,
                 "_reencode_external_image",
                 return_value=(b"safe-image", "image/jpeg", "jpg", None),
             ),
-            patch.object(
-                self.cog,
-                "_review_searched_image",
-                AsyncMock(return_value={"approved": True, "human_review": False, "reason": "safe", "model": "review"}),
-            ),
+            patch.object(self.cog, "_review_searched_image", review),
         ):
             result = await self.cog._tool_search_google_images(
-                {"query": "example", "max_candidates": 3},
+                {"query": "example", "language": "ZH_tw", "max_candidates": 3},
                 tool_context,
             )
 
+        request.assert_awaited_once_with(
+            {"q": "example", "categories": "images", "safesearch": 2, "language": "zh-TW"}
+        )
+        fetch.assert_awaited_once_with("https://images.example/photo.png")
+        self.assertEqual(review.await_args.kwargs["source_domain"], "example.com")
+        self.assertEqual(result["reviewed_candidates"], 1)
         self.assertTrue(result["attachment_url"].startswith("attachment://searched-image-"))
         self.assertEqual(result["source_url"], "https://example.com/source")
         self.assertEqual(len(tool_context["pending_image_attachments"]), 1)
@@ -159,20 +160,20 @@ class AIImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["content"], b"safe-image")
 
     async def test_image_search_fails_closed_when_review_is_uncertain(self):
-        serper_payload = {
-            "images": [
+        searxng_payload = {
+            "results": [
                 {
                     "title": f"Candidate {index}",
-                    "imageUrl": f"https://images.example/{index}.png",
-                    "link": "https://example.com/source",
+                    "img_src": f"https://images.example/{index}.png",
+                    "url": "https://example.com/source",
                 }
-                for index in range(3)
+                for index in range(5)
             ]
         }
         tool_context = {}
 
         with (
-            patch.object(self.cog, "_request_serper", AsyncMock(return_value=(serper_payload, None))),
+            patch.object(self.cog, "_request_searxng", AsyncMock(return_value=(searxng_payload, None))),
             patch.object(
                 self.cog,
                 "_fetch_public_image_bytes",
@@ -197,6 +198,64 @@ class AIImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", result)
         self.assertEqual(result["reviewed_candidates"], 3)
         self.assertNotIn("pending_image_attachments", tool_context)
+
+    async def test_image_search_skips_refused_hosts_without_spending_reviews(self):
+        searxng_payload = {
+            "results": [
+                {"title": "Blocked 1", "img_src": "https://blocked.example/1.png", "url": "https://example.com/1"},
+                {"title": "Blocked 2", "img_src": "https://blocked.example/2.png", "url": "https://example.com/2"},
+                {"title": "Usable", "img_src": "https://images.example/3.png", "url": "https://example.com/3"},
+            ]
+        }
+
+        async def fetch_image(url):
+            if "blocked.example" in url:
+                return None, None, None, "image server returned HTTP 403"
+            return b"downloaded", "image/png", url, None
+
+        fetch = AsyncMock(side_effect=fetch_image)
+        review = AsyncMock(return_value={"approved": True, "human_review": False, "reason": "safe", "model": "review"})
+
+        with (
+            patch.object(self.cog, "_request_searxng", AsyncMock(return_value=(searxng_payload, None))),
+            patch.object(self.cog, "_fetch_public_image_bytes", fetch),
+            patch.object(
+                self.cog,
+                "_reencode_external_image",
+                return_value=(b"safe-image", "image/jpeg", "jpg", None),
+            ),
+            patch.object(self.cog, "_review_searched_image", review),
+        ):
+            result = await self.cog._tool_search_google_images(
+                {"query": "example", "max_candidates": 1},
+                {},
+            )
+
+        self.assertEqual(
+            [call.args[0] for call in fetch.await_args_list],
+            ["https://blocked.example/1.png", "https://images.example/3.png"],
+        )
+        self.assertEqual(result["source_url"], "https://example.com/3")
+        self.assertEqual(result["reviewed_candidates"], 1)
+
+    async def test_image_search_stops_after_too_many_failed_downloads(self):
+        searxng_payload = {
+            "results": [{"img_src": f"https://host{index}.example/image.png"} for index in range(20)]
+        }
+        fetch = AsyncMock(return_value=(None, None, None, "image server returned HTTP 403"))
+        review = AsyncMock()
+
+        with (
+            patch.object(self.cog, "_request_searxng", AsyncMock(return_value=(searxng_payload, None))),
+            patch.object(self.cog, "_fetch_public_image_bytes", fetch),
+            patch.object(self.cog, "_review_searched_image", review),
+        ):
+            result = await self.cog._tool_search_google_images({"query": "example"}, {})
+
+        self.assertEqual(fetch.await_count, self.cog.SEARXNG_IMAGE_MAX_DOWNLOADS)
+        review.assert_not_awaited()
+        self.assertEqual(result["reviewed_candidates"], 0)
+        self.assertEqual(result["failures"], ["image server returned HTTP 403"])
 
     def test_attachment_image_tag_places_only_real_attachment(self):
         payloads = [{"filename": "searched.jpg", "content": b"image", "kind": "searched"}]

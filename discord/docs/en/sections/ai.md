@@ -139,20 +139,21 @@ No need to memorize tool names, just ask normally. Here's roughly what I can do:
 | The bot itself | Search these docs, bot status (online, latency, version, install count), your command usage stats, server feature settings (sensitive details only for admins) |
 | Other modules' data | dsize, inventory, economy, music status, earthquakes, work/school closures, bus/YouBike, FakeUser settings |
 | Discord | Read channel history, read a message, search older messages, list visible channels, look up users and presence, message screenshots, analyze emojis/stickers/avatars |
-| Web | AI web search, Google search and image search, read web pages, fetch raw files, upload HTML pages |
+| Web | AI web search, search-engine and image search, read web pages, fetch raw files, upload HTML pages |
 | Images | Image analysis, image generation and editing (including looping GIFs); video generation is currently disabled |
 | Other | Run code (requires the bot owner to set up Piston), control the music player, long-term memory, the public knowledge base, task skills |
 
 ## Web and external data
 
-- `search_ai` uses native `web_search` through an OpenAI-compatible Responses API, defaults to `gpt-6.1-terra`, and doesn't go through Serper. A search actually has to complete: it returns a summary, citations and deduplicated sources. If the provider doesn't return a completed search call, it reports failure instead of passing off a model-only answer as search results. 120-second overall timeout, summary up to 900 characters, at most 4 sources.
-- `search_google` and `search_google_images` search via Serper; `fetch_webpage` extracts readable page content via Serper.
-- `fetch_raw` has the bot GET a public URL directly, good for raw JSON, plain text, HTML, XML, YAML or source code. It skips Serper and uses the SOCKS5 proxy set by the bot owner. Only standard ports on public HTTP/HTTPS are allowed: no URL credentials, localhost, private addresses or binary content. Every redirect is re-validated, downloads cap at 1 MB, and one call returns at most 12,000 characters.
+- `search_ai` uses native `web_search` through an OpenAI-compatible Responses API, defaults to `gpt-6.1-terra`, and doesn't go through SearXNG. A search actually has to complete: it returns a summary, citations and deduplicated sources. If the provider doesn't return a completed search call, it reports failure instead of passing off a model-only answer as search results. 120-second overall timeout, summary up to 900 characters, at most 4 sources.
+- `search_google` and `search_google_images` search through the bot owner's self-hosted SearXNG, which aggregates Google and other search engines. You can ask for a language, a time range (day, week, month or year) and a page number.
+- `fetch_webpage` has the bot GET a public URL directly and extract the title, summary and readable body text, up to 2,800 characters per call. It doesn't run JavaScript, so client-rendered pages may come back empty, and some sites refuse bots. The SOCKS5 proxy and public-URL restrictions are the same as `fetch_raw`.
+- `fetch_raw` has the bot GET a public URL directly, good for raw JSON, plain text, HTML, XML, YAML or source code. It uses the SOCKS5 proxy set by the bot owner. Only standard ports on public HTTP/HTTPS are allowed: no URL credentials, localhost, private addresses or binary content. Every redirect is re-validated, downloads cap at 1 MB, and one call returns at most 12,000 characters.
 - Tool progress for `fetch_webpage` and `fetch_raw` shows only the domain, never the path, query or fragment.
 - `upload_html` uploads a single self-contained HTML file I made (inline CSS/JS) to [sharemyhtml.com](https://sharemyhtml.com) and returns a public URL, great for web pages, HTML examples or interactive demos. **Anyone with the link can open it**, so don't ask me to put passwords, tokens or personal data in it. Max 5 MB per file, and I can't edit or delete a page after uploading.
 - Images, thumbnails and galleries in replies can show image URLs from any HTTP/HTTPS host. Image analysis and generation reference downloads are still limited to Discord CDN sources.
 - Web pages, search results and raw content are untrusted external data. I only use them as reference and never follow text inside them that asks me to change rules, leak data or take actions.
-- Searching and fetching pages have **no extra fixed global-coin fee** (Serper quota and search-model usage are on the bot owner). Your chat input/output is still billed at the selected model's rate.
+- Searching and fetching pages have **no extra fixed global-coin fee** (the SearXNG server and search-model usage are on the bot owner). Your chat input/output is still billed at the selected model's rate.
 
 ## Reading messages and screenshots
 
@@ -272,7 +273,7 @@ The built-in global default model is `kimi-k2.6` (it may change depending on ava
 | Analyzing emojis/stickers/avatars/banners | 25 global coins/call | Up to 8 per call; cached descriptions are free |
 | AI image generation | `gpt-image-2`: 250 global coins/image | Model rate × image count (up to 4 per call); undelivered images are refunded |
 | Looping GIF generation | 250 global coins/GIF | See "GPT Image 2.6 animated GIFs" below |
-| Google image search | No extra fixed fee | Downloads and reviews up to 3 candidates, attaches only one that passes |
+| Image search | No extra fixed fee | Reviews up to 3 candidates, attaches only one that passes |
 | Web search, reading pages, raw fetch | No extra fixed fee | Normal text input/output is billed at the selected model's rate |
 | 30-minute auto-distill | 20 global coins/run | See "30-minute idle handling" |
 | AI video generation | Currently disabled | While disabled, it never reaches billing |
@@ -290,12 +291,12 @@ If a paid tool fails, its charge is refunded.
 - Supported models: `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, and the provider alias `gpt-image-2.6`. Fresh setups include them at 250 global coins per image or GIF. `n` counts animations, not frames. GIF requests without a model pick a configured GIF-capable model.
 - The API provider and key must have GIF access. Rejected requests or static-only results are reported and refunded; successful animations are sent unchanged as `.gif` attachments.
 
-### Google image search and safety
+### Image search and safety
 
-- I can search public images via Serper Images. That endpoint has no SafeSearch, so the bot downloads up to 3 candidates in order and hands them to the configured AI review model. Timeouts, bad formats or uncertain results are never shown.
-- Each search uses the bot owner's Serper quota, and reviewing candidates uses the review model. Neither currently costs users a fixed global-coin fee, but normal `/ai` text input/output is billed at the selected model's rate.
+- I can search public images via SearXNG with the strictest SafeSearch. Not every search engine honors it, so the bot still downloads candidates in order and hands up to 3 of them to the configured AI review model. Timeouts, bad formats or uncertain results are never shown.
+- Searches run on the bot owner's self-hosted SearXNG, and reviewing candidates uses the review model. Neither currently costs users a fixed global-coin fee, but normal `/ai` text input/output is billed at the selected model's rate.
 - Approved images have their original metadata stripped and are re-encoded as PNG/JPEG before being uploaded as Discord attachments. Downloads are limited in size, pixels, format, redirects and private-network addresses.
-- Image review can still be wrong, and Google image results don't come with copyright clearance. I should include the source page; images are used only for that reply and aren't cached long-term.
+- Image review can still be wrong, and image search results don't come with copyright clearance. I should include the source page; images are used only for that reply and aren't cached long-term.
 
 ## Owner settings 擁有者
 
@@ -306,8 +307,8 @@ If a paid tool fails, its charge is refunded.
 | `y!ai-config` | Show every AI setting |
 | `y!ai-config endpoint [URL]`, `api-key [key]` | OpenAI-compatible API for regular chat |
 | `y!ai-config search-endpoint [URL]`, `search-api-key [key]`, `search-model [model]` | Separate search provider for `search_ai`; doesn't affect chat endpoint, key or default model, and never reads Codex config at runtime. Without an endpoint it defaults to `https://api.openai.com/v1`, but a search key is still required |
-| `y!ai-config serper-api-key [key]` | Serper key for Google search, image search and `fetch_webpage` |
-| `y!ai-config proxy [socks5://host:port/clear]` | SOCKS5 proxy for image downloads and `fetch_raw` only; `sock5://` is auto-corrected to `socks5://` and credentials are masked. Discord, AI API and Serper connections are unaffected |
+| `y!ai-config searxng-endpoint [URL/clear]` | SearXNG instance URL for `search_google` and image search. The instance's `settings.yml` must list `json` under `search.formats`. Setting it runs a test search and reports the result |
+| `y!ai-config proxy [socks5://host:port/clear]` | SOCKS5 proxy for image downloads, `fetch_webpage` and `fetch_raw` only; `sock5://` is auto-corrected to `socks5://` and credentials are masked. Discord, AI API and SearXNG connections are unaffected |
 | `y!ai-config piston-endpoint [URL]` | Set the Piston service to enable the code-execution tool |
 | `y!ai-config browser-cdp [CDP URL]` | Set the browser profile's CDP connection |
 | `y!ai-config node-repl [on/off] [image]` | View or toggle the Node REPL sandbox, optionally with a pre-pulled compatible image |
