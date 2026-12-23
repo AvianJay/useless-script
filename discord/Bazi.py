@@ -681,11 +681,8 @@ def paipan(year: int, month: int, day: int, hour: Optional[int] = None, gender: 
         pillar_data.append(("時柱", hour_gan, hour_zhi))
     
     # 2. 轉農曆
-    try:
-        lunar_year, lunar_month, lunar_day, is_leap = gregorian_to_lunar(year, month, day)
-        lunar_str = f"{lunar_year}年{'閏' if is_leap else ''}{lunar_month}月{lunar_day}日"
-    except:
-        lunar_str = "無法轉換"
+    lunar_year, lunar_month, lunar_day, is_leap = gregorian_to_lunar(year, month, day)
+    lunar_str = f"{lunar_year}年{'閏' if is_leap else ''}{lunar_month}月{lunar_day}日"
     
     # 3. 計算十神
     pillar_branches = {name: zhi for name, _, zhi in pillar_data}
@@ -876,7 +873,7 @@ def _build_error_view(message: str) -> discord.ui.LayoutView:
 class BaziCog(commands.Cog):
     @app_commands.command(name=app_commands.locale_str("bazi", i18n_key="cmd.bazi.bazi.name"), description=app_commands.locale_str("Cast a BaZi (Four Pillars) chart from your birth date and time", i18n_key="cmd.bazi.bazi.desc"))
     @app_commands.describe(
-        year=app_commands.locale_str("Year of birth (Gregorian)", i18n_key="cmd.bazi.bazi.param.year"),
+        year=app_commands.locale_str("Gregorian birth date: 1900-01-31 to 2099-12-31", i18n_key="cmd.bazi.bazi.param.year"),
         month=app_commands.locale_str("Month of birth (1-12)", i18n_key="cmd.bazi.bazi.param.month"),
         day=app_commands.locale_str("Day of birth (1-31)", i18n_key="cmd.bazi.bazi.param.day"),
         hour=app_commands.locale_str("Hour of birth (24-hour, 0-23)", i18n_key="cmd.bazi.bazi.param.hour"),
@@ -902,19 +899,20 @@ class BaziCog(commands.Cog):
     ):
         try:
             # 驗證日期是否合法（例如 2/30）
-            date(year, month, day)
-
-            gender_value = gender.value if gender else "男"  # i18n: skip (internal domain value, not displayed)
-            result = paipan(year, month, day, hour, gender_value)
-            view = _build_bazi_view(result)
-            await interaction.response.send_message(view=view, ephemeral=not public, allowed_mentions=discord.AllowedMentions.none())
-        except ValueError as e:
-            await interaction.response.send_message(view=_build_error_view(str(e)), ephemeral=True)
-        except Exception:
+            birth = date(year, month, day)
+        except ValueError:
             await interaction.response.send_message(
                 view=_build_error_view(t("bazi.err.generic_failure")),
                 ephemeral=True,
             )
+            return
+        if not LUNAR_START_DATE <= birth <= date(2099, 12, 31):
+            await interaction.response.send_message(view=_build_error_view(t("bazi.err.out_of_range")), ephemeral=True)
+            return
+        gender_value = gender.value if gender else "男"  # i18n: skip (internal domain value, not displayed)
+        result = paipan(year, month, day, hour, gender_value)
+        view = _build_bazi_view(result)
+        await interaction.response.send_message(view=view, ephemeral=not public, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(client: commands.Bot):

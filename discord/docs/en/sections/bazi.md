@@ -10,7 +10,7 @@ Give me your birth date and I'll cast your BaZi (Four Pillars of Destiny) chart:
 
 | Option | Details |
 | --- | --- |
-| `year` | Birth year (Gregorian), 1900–2099 |
+| `year` | Gregorian birth date: 1900-01-31 through 2099-12-31 |
 | `month` | Birth month, 1–12 |
 | `day` | Birth day, 1–31; dates that don't exist (like Feb 30) are rejected |
 | `hour` | Birth hour, 24-hour clock 0–23; leave it out and you get three pillars (year, month, day) only |

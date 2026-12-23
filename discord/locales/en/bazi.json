@@ -4,6 +4,7 @@
         "header": "## 🎋 BaZi Chart Result"
     },
     "err": {
+        "out_of_range": "Enter a date between 1900-01-31 and 2099-12-31, inclusive.",
         "generic_failure": "Unable to complete the chart. Please check that the date and time are correct."
     },
     "msg": {

@@ -1,5 +1,6 @@
 {
     "err": {
+        "reply_unavailable": "返信先のメッセージを取得できませんでした。ユーザーを指定してください。",
         "generation_failed": "PetPet GIF の生成中にエラーが発生しました: {error}"
     }
 }

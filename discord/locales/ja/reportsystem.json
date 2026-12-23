@@ -7,6 +7,7 @@
         "blacklist_reporter": "レポート許可が取り消されました"
     },
     "btn": {
+        "retry_notice": "告知のみ再送",
         "ai_suggestion": "AI が提案したアクションを適用する",
         "ban": "禁止",
         "kick": "キック",
@@ -69,6 +70,16 @@
         "settings_hint": "これらを変更するには、/report 設定を使用します。"
     },
     "msg": {
+        "handled": "この操作は処理中か、すでに完了しています。",
+        "action_failed": "処分を完了できませんでした。メンバーと権限を確認してください。",
+        "notice_failed": "処分は完了しましたが告知を送れませんでした。処分を繰り返さず、告知だけを再送できます。",
+        "notice_sent": "処分の告知を再送しました。",
+        "kicked": "{user} をキックしました。",
+        "invalid_suggestion": "AI の提案が無効です。手動で対処してください。",
+        "no_valid_roles": "有効な通報禁止ロールがありません。先に設定してください。",
+        "already_restricted": "通報者にはすでに通報禁止ロールがあります。",
+        "roles_partial": "{total} 件中 {applied} 件のロールを付与しました。残りの権限を確認してください。",
+        "roles_file": "ロールは {count} 件です。一覧は添付ファイルをご覧ください。",
         "abuse_reason": "不正行為を報告する",
         "ai_actions_done": "AI が提案したアクションが適用されました。",
         "ai_error": "エラー:\n{error}",

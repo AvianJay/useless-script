@@ -6,7 +6,7 @@ import json
 import asyncio
 import aiohttp
 from datetime import datetime, timedelta, timezone
-from typing import Union, Optional
+from typing import NamedTuple, Union, Optional
 import ModerationNotify
 from mute_tracking import tracked_timeout
 from logger import log
@@ -86,6 +86,8 @@ MODERATION_TEMPLATE_VARIABLES = {
 }
 TAIPEI_TIMEZONE = timezone(timedelta(hours=8))
 _case_id_locks = defaultdict(asyncio.Lock)
+_unsaved_cases: dict[int, tuple[int, int]] = {}
+_TEMPLATE_FIELD_RE = re.compile(r"\{(" + "|".join(map(re.escape, MODERATION_TEMPLATE_VARIABLES)) + r")\}")
 _LEGACY_CASE_ID_RE = re.compile(r"裁判字號\s*[：:]\s*(?P<roc_year>\d{3})(?P<sequence>\d{4,9})(?!\d)")
 
 
@@ -258,27 +260,25 @@ def format_case_id(case_id_format: str, year: int, sequence: int) -> str:
         raise ValueError(t("moderate.err.case_id_generate_failed", error=error)) from error
 
 
-def _compile_case_id_regex(case_id_format: str) -> re.Pattern:
+def _compile_case_id_regex(case_id_format: str, message_year: int) -> re.Pattern:
     parsed = _parse_case_id_format(case_id_format)
     pattern_parts = []
-    seen_fields = set()
+    seen_sequence = False
     for literal, field_name, format_spec, _ in parsed:
         pattern_parts.append(re.escape(literal))
         if field_name is None:
             continue
-        if field_name in seen_fields:
-            pattern_parts.append(f"(?P={field_name})")
-            continue
-        seen_fields.add(field_name)
-        if field_name == "year":
-            field_pattern = r"\d{4}"
-        elif field_name == "roc_year":
-            field_pattern = r"\d{3,4}"
+        if field_name in ("year", "roc_year"):
+            # Use the local publication year to disambiguate adjacent digits:
+            # 11510000 in 2026 means ROC 115, sequence 10000, not ROC 1151.
+            pattern_parts.append(str(message_year if field_name == "year" else message_year - 1911))
         else:
-            width_match = re.fullmatch(r"0([1-9])d", format_spec or "")
-            minimum_width = int(width_match.group(1)) if width_match else 1
-            field_pattern = rf"\d{{{minimum_width},9}}"
-        pattern_parts.append(f"(?P<{field_name}>{field_pattern})")
+            # Only capture significant digits. Padding can differ at each
+            # occurrence; the exact format is checked with a round trip below.
+            padding = int(format_spec[1]) - 1 if len(format_spec) == 3 else 0
+            pattern_parts.append(rf"0{{0,{padding}}}")
+            pattern_parts.append(r"(?P=sequence)" if seen_sequence else r"(?P<sequence>[1-9]\d{0,8})")
+            seen_sequence = True
     return re.compile(r"(?<!\d)" + "".join(pattern_parts) + r"(?!\d)")
 
 
@@ -336,35 +336,23 @@ def _message_case_texts(message: discord.Message) -> list[str]:
 
 
 def _case_candidates_from_message(message: discord.Message, case_id_format: str) -> set[tuple[int, int]]:
-    format_regex = _compile_case_id_regex(case_id_format)
     created_at = getattr(message, "created_at", _taipei_now())
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
     message_year = created_at.astimezone(TAIPEI_TIMEZONE).year
+    format_regex = _compile_case_id_regex(case_id_format, message_year)
     candidates = set()
 
     for text in _message_case_texts(message):
         legacy_matches = list(_LEGACY_CASE_ID_RE.finditer(text))
+        for match in legacy_matches:
+            candidates.add((int(match.group("roc_year")) + 1911, int(match.group("sequence"))))
         if case_id_format == DEFAULT_MODERATION_CASE_ID_FORMAT and legacy_matches:
-            matches = legacy_matches
-            legacy_only = True
-        else:
-            matches = list(format_regex.finditer(text))
-            legacy_only = False
-        for match in matches:
-            groups = match.groupdict()
-            if legacy_only:
-                year = int(groups["roc_year"]) + 1911
-            elif groups.get("year"):
-                year = int(groups["year"])
-            elif groups.get("roc_year"):
-                year = int(groups["roc_year"]) + 1911
-            else:
-                year = message_year
-            candidates.add((year, int(groups["sequence"])))
-        if not legacy_only:
-            for match in legacy_matches:
-                candidates.add((int(match.group("roc_year")) + 1911, int(match.group("sequence"))))
+            continue
+        for match in format_regex.finditer(text):
+            sequence = int(match.group("sequence"))
+            if format_case_id(case_id_format, message_year, sequence) == match.group():
+                candidates.add((message_year, sequence))
     return candidates
 
 
@@ -406,11 +394,10 @@ async def _next_case_components(
     if case_id_format is None:
         case_id_format = get_moderation_announcement_config(guild.id)["case_id_format"]
     previous = await _find_previous_case(channel, guild, case_id_format) if channel else None
-    if previous is not None:
-        previous_year, previous_sequence = previous
-        return (current_year, previous_sequence + 1) if previous_year == current_year else (current_year, 1)
-    _, fallback_sequence = _fallback_case_state(guild.id, current_year)
-    return current_year, fallback_sequence + 1
+    # Deleted or delayed announcements must not roll back this bot's high-water mark.
+    sources = (previous, _fallback_case_state(guild.id, current_year), _unsaved_cases.get(guild.id))
+    highest = max((item[1] for item in sources if item and item[0] == current_year), default=0)
+    return current_year, highest + 1
 
 
 async def get_case_id(guild: discord.Guild) -> str:
@@ -740,6 +727,18 @@ def _parse_action_duration(token: str, *, allow_zero: bool = True) -> tuple[int 
     return seconds, None
 
 
+def escape_ban_seconds(value) -> int:
+    """Always reject missing or malformed durations. Only an explicit zero is permanent."""
+    text = str(value).strip()
+    if text == "0":
+        return 0
+    if len(text) <= 100:
+        seconds, error = _parse_action_duration(text, allow_zero=False)
+        if not error and seconds and seconds <= (datetime.max - datetime.now()).total_seconds():
+            return seconds
+    raise ValueError(t("automoderate.err.escape_duration"))
+
+
 def _suggest_shorthand_action(action: str) -> tuple[str | None, str | None]:
     chunks = _split_action_chunks(action)
     changed = False
@@ -789,12 +788,20 @@ def _suggest_shorthand_action(action: str) -> tuple[str | None, str | None]:
     return ", ".join(normalized_chunks), confirmation
 
 
+class _ActionStep(NamedTuple):
+    command: str
+    reason: str
+    duration: int = 0
+    delete_window: int = 0
+
+
 def analyze_action_string(
     action: str,
     guild_id: Optional[int] = None,
     *,
     infer_shorthand: bool = True,
     custom_actions_override: Optional[dict[str, str]] = None,
+    _plan: Optional[list[_ActionStep]] = None,
 ) -> dict:
     raw_action = str(action or "").strip()
     result = {
@@ -824,6 +831,7 @@ def analyze_action_string(
                 guild_id,
                 infer_shorthand=False,
                 custom_actions_override=custom_actions_override,
+                _plan=_plan,
             )
             if not analyzed["valid"]:
                 return analyzed
@@ -852,6 +860,7 @@ def analyze_action_string(
         return result
 
     previews = []
+    plan = []
     last_reason = t("moderate.default_reason")
     for chunk in actions:
         tokens = chunk.split()
@@ -862,6 +871,8 @@ def analyze_action_string(
             return result
 
         args = tokens[1:]
+        duration_seconds = delete_seconds = 0
+        reason = " ".join(args) or last_reason
         if command == "ban":
             if not args or not args[0][0].isdigit():
                 duration_seconds = 0
@@ -917,12 +928,14 @@ def analyze_action_string(
             previews.append(t("moderate.preview.unmute", reason=' '.join(args) or last_reason))
         elif command == "delete":
             message_text = " ".join(args)
+            reason = message_text
             previews.append(
                 t("moderate.preview.delete_with_warn", message=message_text) if message_text
                 else t("moderate.preview.delete")
             )
         elif command == "warn":
-            previews.append(t("moderate.preview.warn", message=' '.join(args) or t("moderate.default_warn_message")))
+            reason = " ".join(args) or t("moderate.default_warn_message")
+            previews.append(t("moderate.preview.warn", message=reason))
         elif command in ("send_mod_message", "smm"):
             previews.append(t("moderate.preview.send_mod_message"))
         elif command == "force_verify":
@@ -934,7 +947,10 @@ def analyze_action_string(
                 previews.append(t("moderate.preview.force_verify_duration", duration=_format_preview_duration(duration_seconds)))
             else:
                 previews.append(t("moderate.preview.force_verify"))
+        plan.append(_ActionStep(command, reason, duration_seconds, delete_seconds))
 
+    if _plan is not None:
+        _plan.extend(plan)
     result["valid"] = True
     result["preview"] = previews
     return result
@@ -1107,239 +1123,145 @@ async def do_action_str(
         priority = {"success": 0, "skipped": 1, "failed": 2}
         return incoming if priority[incoming] > priority[current] else current
 
-    # if user is none just check if action is valid
-    custom_actions = _load_custom_action_strings(guild.id if guild else None)
-    try:
-        actions = _expand_custom_action_aliases(action, custom_actions)
-    except ValueError as e:
-        return finish([t("moderate.log.error", error=e)], "failed")
-    if len(actions) > 5:
-        return finish([t("moderate.log.error", error=t("moderate.err.too_many_actions"))], "failed")
+    # Validate the entire chain before applying any step. Execution consumes
+    # the same typed values and defaults that produced the preview.
+    plan: list[_ActionStep] = []
     validation = analyze_action_string(
-        ", ".join(actions),
-        infer_shorthand=False,
-        custom_actions_override={},
+        action, guild.id if guild else None, infer_shorthand=False, _plan=plan,
     )
     if not validation["valid"]:
-        return finish([t("moderate.log.error", error=validation['error'])], "failed")
+        return finish([t("moderate.log.error", error=validation["error"])], "failed")
+
     logs = []
     execution_status = "success"
-    last_reason = t("moderate.default_reason")
     actions_json = []
-    for a in actions:
-        cmd = a.split(" ")
-        cmd[0] = cmd[0].lower()
-        if cmd[0] == "ban":
-            # ban <delete_messages> <duration> <reason>
-            if len(cmd) == 1:
-                cmd.append("0s")
-            if len(cmd) == 2:
-                cmd.append("0s")
-            if len(cmd) == 3:
-                cmd.append(last_reason)
-
-            if not cmd[1][0].isdigit():
-                # cmd[1] is reason
-                cmd[1], cmd[2], cmd[3] = "0s", "0s", cmd[1]
-
-            duration_seconds = timestr_to_seconds(cmd[1]) if cmd[1] != "0" else 0
-            delete_messages = timestr_to_seconds(cmd[2]) if cmd[2] != "0" else 0
-            cmd.pop(0)  # remove "ban"
-            cmd.pop(0)  # remove duration
-            cmd.pop(0)  # remove delete_messages
-            reason = " ".join(cmd)
-            last_reason = reason
-            success = True
-            skipped = False
+    preview = user is None and message is None
+    for command, reason, duration_seconds, delete_messages in plan:
+        if command == "ban":
             if user:
                 ok, msg = _bot_action_check(guild, user, "ban_members")
                 if not ok:
                     logs.append(t("moderate.log.ban_skipped", reason=msg))
-                    success = False
-                    skipped = True
                     execution_status = merge_status(execution_status, "skipped")
-                else:
-                    success = await ban_user(guild, user, reason=reason, duration=duration_seconds, delete_message_seconds=delete_messages)
-            if success:
-                logs.append(t("moderate.log.ban_done", reason=reason, duration=duration_seconds, delete_seconds=delete_messages))
-            elif user:
-                logs.append(t("moderate.log.ban_failed"))
-                if not skipped:
-                    execution_status = merge_status(execution_status, "failed")
-                break  # failed to ban, stop further actions to prevent confusion
+                    break
+                if not await ban_user(guild, user, reason=reason, duration=duration_seconds,
+                                      delete_message_seconds=delete_messages):
+                    logs.append(t("moderate.log.ban_failed"))
+                    execution_status = "failed"
+                    break
+            logs.append(t("moderate.log.ban_done", reason=reason, duration=duration_seconds, delete_seconds=delete_messages))
             actions_json.append({"action": "ban", "duration": duration_seconds, "reason": reason})
-        elif cmd[0] == "kick":
-            # kick <reason>
-            if len(cmd) == 1:
-                cmd.append(last_reason)
-            cmd.pop(0)  # remove "kick"
-            reason = " ".join(cmd)
+        elif command == "kick":
             if user:
                 ok, msg = _bot_action_check(guild, user, "kick_members")
                 if not ok:
                     logs.append(t("moderate.log.kick_skipped", reason=msg))
                     execution_status = merge_status(execution_status, "skipped")
-                else:
-                    await _kick_with_notice(guild, user, reason)
-                    logs.append(t("moderate.log.kick_done", reason=reason))
-            else:
-                logs.append(t("moderate.log.kick_done", reason=reason))
+                    continue
+                await _kick_with_notice(guild, user, reason)
+            logs.append(t("moderate.log.kick_done", reason=reason))
             actions_json.append({"action": "kick", "reason": reason})
-        elif cmd[0] in ("mute", "timeout", "to"):
-            # mute <duration> <reason>
-            if len(cmd) == 1:
-                cmd.append("1h")
-            if len(cmd) == 2:
-                cmd.append(last_reason)
-
-            if not cmd[1][0].isdigit():
-                # cmd[1] is reason
-                cmd[1], cmd[2] = "1h", cmd[1]
-
-            duration_seconds = timestr_to_seconds(cmd[1]) if cmd[1] != "0" else 0
-            cmd.pop(0)  # remove the timeout action name
-            cmd.pop(0)  # remove duration
-            reason = " ".join(cmd) if cmd else last_reason
+        elif command in ("mute", "timeout", "to"):
             if user:
                 ok, msg = _bot_action_check(guild, user, "moderate_members")
                 if not ok:
                     logs.append(t("moderate.log.mute_skipped", reason=msg))
                     execution_status = merge_status(execution_status, "skipped")
-                else:
-                    until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
-                    # Custom actions can skip a timeout or issue several. Only reserve
-                    # the exact timeout for which the caller sends a recovery notice.
-                    pending = None
-                    if suppress_timeout_notice:
-                        pending = ModerationNotify.ignore_user(user.id, guild.id, "mute", until=until)
-                    try:
-                        await tracked_timeout(
-                            user, until, reason=reason, actor_id=getattr(moderator, "id", None),
-                        )
-                    except (Exception, asyncio.CancelledError):
-                        ModerationNotify.forget_ignore(pending)
-                        raise
-                    logs.append(t("moderate.log.mute_done", reason=reason, duration=duration_seconds))
-            else:
-                logs.append(t("moderate.log.mute_done", reason=reason, duration=duration_seconds))
+                    continue
+                until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+                pending = None
+                if suppress_timeout_notice:
+                    pending = ModerationNotify.ignore_user(user.id, guild.id, "mute", until=until)
+                try:
+                    await tracked_timeout(user, until, reason=reason, actor_id=getattr(moderator, "id", None))
+                except (Exception, asyncio.CancelledError):
+                    ModerationNotify.forget_ignore(pending)
+                    raise
+            logs.append(t("moderate.log.mute_done", reason=reason, duration=duration_seconds))
             actions_json.append({"action": "mute", "duration": duration_seconds, "reason": reason})
-        elif cmd[0] == "unban":
-            # unban <reason>
-            if len(cmd) == 1:
-                cmd.append(last_reason)
-            cmd.pop(0)  # remove "unban"
-            reason = " ".join(cmd)
-            last_reason = reason
+        elif command == "unban":
             if guild and user:
-                ok, msg = _bot_action_check(guild, None, "ban_members")  # unban: no hierarchy concern
+                ok, msg = _bot_action_check(guild, None, "ban_members")
                 if not ok:
                     logs.append(t("moderate.log.unban_skipped", reason=msg))
-                else:
-                    try:
-                        await _unban_user(guild, user, reason)
-                        logs.append(t("moderate.log.unban_done", reason=reason))
-                    except Exception as e:
-                        logs.append(t("moderate.log.unban_failed", error=e))
-                        log(f"Error unbanning {user}: {e}", level=logging.ERROR, module_name="Moderate", guild=guild)
-                        break  # failed to unban, stop further actions to prevent confusion
-            else:
-                logs.append(t("moderate.log.unban_done", reason=reason))
+                    execution_status = merge_status(execution_status, "skipped")
+                    continue
+                try:
+                    await _unban_user(guild, user, reason)
+                except Exception as error:
+                    logs.append(t("moderate.log.unban_failed", error=error))
+                    execution_status = "failed"
+                    break
+            logs.append(t("moderate.log.unban_done", reason=reason))
             actions_json.append({"action": "unban", "reason": reason})
-        elif cmd[0] == "unmute" or cmd[0] == "untimeout":
-            # unmute <reason>
-            if len(cmd) == 1:
-                cmd.append(last_reason)
-            cmd.pop(0)  # remove "unmute" or "untimeout"
-            reason = " ".join(cmd)
+        elif command in ("unmute", "untimeout"):
             if user:
                 ok, msg = _bot_action_check(guild, user, "moderate_members")
                 if not ok:
                     logs.append(t("moderate.log.unmute_skipped", reason=msg))
-                else:
-                    await tracked_timeout(user, None, reason=reason, actor_id=getattr(moderator, "id", None))
-                    logs.append(t("moderate.log.unmute_done", reason=reason))
-            else:
-                logs.append(t("moderate.log.unmute_done", reason=reason))
+                    execution_status = merge_status(execution_status, "skipped")
+                    continue
+                await tracked_timeout(user, None, reason=reason, actor_id=getattr(moderator, "id", None))
+            logs.append(t("moderate.log.unmute_done", reason=reason))
             actions_json.append({"action": "unmute", "reason": reason})
-        elif cmd[0] == "delete": # or cmd[0] == "delete_dm":
-            # delete <warn_message>
-            logs.append(t("moderate.log.deleted_message"))
-            if message:
+        elif command in ("warn", "delete"):
+            if not preview and message is None:
+                logs.append(t("moderate.err.member_join_unsupported_actions", actions=command))
+                execution_status = merge_status(execution_status, "skipped")
+                continue
+            if command == "delete":
                 try:
-                    await message.delete()
-                except:
+                    if message is not None:
+                        await message.delete()
+                    logs.append(t("moderate.log.deleted_message"))
+                except Exception:
                     logs.append(t("moderate.log.delete_message_failed"))
-            if len(cmd) > 1:
-                msg = cmd.copy()
-                msg.pop(0)
-                warn_message = " ".join(msg)
-                warn_message = warn_message.replace("{user}", user.mention if user else t("moderate.fallback_user"))
-                logs.append(t("moderate.log.also_warned", message=warn_message))
-                if cmd[0] == "delete_dm" and user:
-                    embed = discord.Embed(title=t("moderate.embed.you_were_warned"), description=warn_message, color=discord.Color.orange())
-                    embed.set_footer(text=guild.name if guild else None, icon_url=guild.icon.url if guild and guild.icon else None)
-                    await user.send(embed=embed)
-                elif message:
-                    msg = await message.channel.send(warn_message)
-                    ignore_message_ids.add(msg.id)
-                    # limit 100 ids in memory to prevent memory leak
+                    execution_status = "failed"
+            if reason:
+                warning = reason.replace("{user}", user.mention if user else t("moderate.fallback_user"))
+                if message is not None:
+                    try:
+                        send = message.reply if command == "warn" else message.channel.send
+                        sent = await send(warning)
+                    except Exception as error:
+                        logs.append(t("moderate.log.error", error=type(error).__name__))
+                        execution_status = "failed"
+                        continue
+                    ignore_message_ids.add(sent.id)
                     if len(ignore_message_ids) > 100:
                         ignore_message_ids.pop()
-        elif cmd[0] == "warn": # or cmd[0] == "warn_dm":
-            # warn <warn_message>
-            if len(cmd) == 1:
-                cmd.append((user.mention if user else t("moderate.fallback_user")) + "，" + t("moderate.default_warn_reason"))
-            msg = cmd.copy()
-            msg.pop(0)
-            warn_message = " ".join(msg)
-            warn_message = warn_message.replace("{user}", user.mention if user else t("moderate.fallback_user"))
-            logs.append(t("moderate.log.sent_warning", message=warn_message))
-            if cmd[0] == "warn_dm" and user:
-                embed = discord.Embed(title=t("moderate.embed.you_were_warned"), description=warn_message, color=discord.Color.orange())
-                embed.set_footer(text=guild.name if guild else None, icon_url=guild.icon.url if guild and guild.icon else None)
-                await user.send(embed=embed)
-            elif message:
-                msg = await message.reply(warn_message)
-                ignore_message_ids.add(msg.id)
-                # limit 100 ids in memory to prevent memory leak
-                if len(ignore_message_ids) > 100:
-                    ignore_message_ids.pop()
-        elif cmd[0] == "send_mod_message" or cmd[0] == "smm":
-            # send_mod_message
-            if len(cmd) == 1:
-                cmd.append(t("moderate.default_smm_reason"))
-            if guild and user and moderator:
-                sent = await moderation_message_settings(None, user, moderator, actions_json, direct=True, guild=guild)
-                if sent or not return_status:
-                    logs.append(t("moderate.log.sent_mod_message"))
-                else:
-                    logs.append(t("moderate.log.send_mod_message_failed"))
-                if not sent:
-                    execution_status = merge_status(execution_status, "failed")
+                logs.append(t("moderate.log.sent_warning" if command == "warn" else "moderate.log.also_warned", message=warning))
+        elif command in ("send_mod_message", "smm"):
+            # Do not announce an empty action when all preceding steps failed.
+            sent = preview
+            if guild and user and moderator and (actions_json or execution_status == "success"):
+                sent = await moderation_message_settings(None, user, moderator, list(actions_json), direct=True, guild=guild)
+            if sent:
+                logs.append(t("moderate.log.sent_mod_message"))
             else:
-                logs.append(
-                    t("moderate.log.send_mod_message_failed")
-                    if return_status
-                    else t("moderate.log.sent_mod_message")
-                )
-                execution_status = merge_status(execution_status, "failed")
-        elif cmd[0] == "force_verify":
-            # force_verify <duration>
-            if "ServerWebVerify" in modules:
-                from ServerWebVerify import force_verify_user
-                if user:
-                    success, message = await force_verify_user(guild, user)
-                    logs.append(message)
-                    if not success:
-                        execution_status = merge_status(execution_status, "skipped")
-                if len(cmd) > 1:
-                    duration_seconds = timestr_to_seconds(cmd[1]) if cmd[1] != "0" else 0
-                    until_time = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
-                    logs.append(t("moderate.log.force_verify_duration", duration=duration_seconds))
-                    set_server_config(guild.id, "force_verify_until", until_time.timestamp())
-            else:
+                logs.append(t("moderate.log.send_mod_message_failed"))
+                if execution_status == "success" or actions_json:
+                    execution_status = "failed"
+        elif command == "force_verify":
+            if "ServerWebVerify" not in modules:
                 logs.append(t("moderate.log.force_verify_unavailable"))
-                execution_status = merge_status(execution_status, "failed")
+                execution_status = "failed"
+                continue
+            if user:
+                from ServerWebVerify import force_verify_user
+                success, verification_result = await force_verify_user(guild, user)
+                logs.append(verification_result)
+                if not success:
+                    execution_status = merge_status(execution_status, "skipped")
+                    continue
+            if duration_seconds:
+                if user:
+                    until_time = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+                    if set_server_config(guild.id, "force_verify_until", until_time.timestamp()) is False:
+                        logs.append(t("gettingstarted.err.save_failed"))
+                        execution_status = "failed"
+                        continue
+                logs.append(t("moderate.log.force_verify_duration", duration=duration_seconds))
     return finish(logs, execution_status)
 
 
@@ -1403,10 +1325,7 @@ async def render_moderation_announcement(
     content_template, extracted = extract_embed_tokens(normalized["template"])
 
     async def resolver(value: str) -> str:
-        rendered = str(value)
-        for key in MODERATION_TEMPLATE_VARIABLES:
-            rendered = rendered.replace(f"{{{key}}}", str(values.get(key, "")))
-        return rendered
+        return _TEMPLATE_FIELD_RE.sub(lambda match: str(values.get(match[1], "")), str(value))
 
     if extracted["color"] is not None:
         resolved_color = (await resolver(extracted["color"])).strip()
@@ -1501,17 +1420,40 @@ async def send_moderation_announcement(
             ai_note=ai_note,
             locale=guild_locale,
         )
-        content, embed = await render_moderation_announcement(config_value, values, locale=guild_locale)
+        try:
+            content, embed = await render_moderation_announcement(config_value, values, locale=guild_locale)
+        except ValueError:
+            if not (reported_message or report_context):
+                raise
+            # A report excerpt can appear multiple times or share a field with
+            # other values. Only retry local rendering, never a channel send.
+            for limit in (450, 180, 0):
+                shorter = dict(values)
+                for field in ("reported_message", "report_context"):
+                    text = values[field]
+                    if len(text) > limit:
+                        suffix = "…||" if text.endswith("||") else "…"
+                        shorter[field] = text[:limit - len(suffix)] + suffix if limit else ""
+                try:
+                    content, embed = await render_moderation_announcement(config_value, shorter, locale=guild_locale)
+                    break
+                except ValueError:
+                    if not limit:
+                        raise
         sent_message = await channel.send(
             content=content,
             embed=embed,
             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
         )
-        set_server_config(
+        _unsaved_cases[guild.id] = (year, sequence)
+        if set_server_config(
             guild.id,
             MODERATION_CASE_STATE_KEY,
             {"year": year, "sequence": sequence},
-        )
+        ) is False:
+            log("Could not persist the latest case number", level=logging.ERROR, module_name="Moderate", guild=guild)
+        else:
+            _unsaved_cases.pop(guild.id, None)
         return sent_message, case_id
 
 
@@ -1717,31 +1659,26 @@ class Moderate(commands.Cog):
         user_list = [u.strip() for u in re.split(r'[,\s]+', users) if u.strip()]
         target_users: list[Union[discord.Member, discord.User]] = []
         failed_users: list[str] = []  # 無法解析的用戶原始輸入
+        seen_ids = set()
         for u in user_list:
-            member = None
-            user_id = None
-            # 嘗試解析 ID
-            try:
-                user_id = int(u)
-                member = guild.get_member(user_id)
-            except ValueError:
-                pass
-            # 嘗試解析提及格式
-            if member is None and u.startswith("<@") and u.endswith(">"):
-                try:
-                    user_id = int(u[2:-1].replace("!", ""))
-                    member = guild.get_member(user_id)
-                except ValueError:
-                    pass
+            raw_id = u[2:-1].removeprefix("!") if u.startswith("<@") and u.endswith(">") else u
+            if not raw_id.isdecimal() or len(raw_id) > 20:
+                failed_users.append(t("moderate.multi.user_unresolved", input=u))
+                continue
+            user_id = int(raw_id)
+            if user_id in seen_ids:
+                continue
+            seen_ids.add(user_id)
+            member = guild.get_member(user_id)
             # 若不在伺服器內，嘗試透過 API 取得用戶
-            if member is None and user_id is not None:
+            if member is None:
                 try:
                     member = await self.bot.fetch_user(user_id)
                 except discord.NotFound:
                     log(f"multi-moderate: skipped nonexistent user {u}", module_name="Moderate", guild=guild)
                     failed_users.append(t("moderate.multi.user_not_found", input=u))
                     continue
-                except discord.HTTPException:
+                except (discord.HTTPException, OSError):
                     log(f"multi-moderate: error fetching user {u}, skipped", level=logging.WARNING, module_name="Moderate", guild=guild)
                     failed_users.append(t("moderate.multi.user_fetch_failed", input=u))
                     continue
@@ -1753,22 +1690,31 @@ class Moderate(commands.Cog):
         
         if not target_users:
             fail_note = i18n.join_list(failed_users) if failed_users else t("moderate.multi.check_input")
-            await interaction.followup.send(t("moderate.multi.no_valid_users", failed=fail_note), ephemeral=True)
+            await interaction.followup.send(t("moderate.multi.no_valid_users", failed=fail_note)[:1900], ephemeral=True)
             return
 
         await interaction.followup.send(
             t("moderate.multi.starting", count=len(target_users), eta=get_time_text(len(target_users) * 2)),
             ephemeral=True)
         
-        success_logs: list[str] = []  # (user, [logs])
-        skipped_users: list[str] = []  # 因階層不足跳過的用戶
+        success_logs: list[str] = []
         for i, user in enumerate(target_users):
-            ok, msg = check_member_hierarchy(interaction.user, user, guild.me)
-            if not ok:
-                skipped_users.append(t("moderate.multi.skipped_user", user=user.mention, reason=msg))
-                continue
-            result_logs = await do_action_str(action, guild=guild, user=user, moderator=interaction.user)
-            success_logs.append("\n".join(f"> - {r}" for r in result_logs))
+            try:
+                ok, msg = check_member_hierarchy(interaction.user, user, guild.me)
+                if not ok:
+                    failed_users.append(t("moderate.multi.skipped_user", user=user.mention, reason=msg))
+                    continue
+                result_logs, status = await do_action_str(
+                    action, guild=guild, user=user, moderator=interaction.user, return_status=True,
+                )
+                if status == "success":
+                    success_logs.append(f"{user.mention}\n" + "\n".join(f"> - {r}" for r in result_logs))
+                else:
+                    failed_users.append(t("moderate.multi.skipped_user", user=user.mention, reason="; ".join(result_logs)))
+            except Exception as error:
+                failed_users.append(t("moderate.multi.skipped_user", user=user.mention, reason=type(error).__name__))
+                log(f"Batch action failed for {user.id}: {type(error).__name__}",
+                    module_name="Moderate", level=logging.ERROR, guild=guild)
             # 避免 Discord API 429 速率限制，每處理一個用戶後短暫延遲
             if i < len(target_users) - 1:
                 await asyncio.sleep(.5)
@@ -1776,25 +1722,14 @@ class Moderate(commands.Cog):
         # 組合輸出訊息
         output_parts: list[str] = []
         output_parts.append(t("moderate.multi.summary", done=len(success_logs), total=len(target_users)))
-        if success_logs:
-            output_parts.append(success_logs[0])  # 只顯示第一位用戶的操作記錄
-        all_failed = failed_users + skipped_users
-        if all_failed:
-            output_parts.append(t("moderate.multi.failed_list") + "\n" + "\n".join(f"- {f}" for f in all_failed))
+        output_parts.extend(success_logs)
+        if failed_users:
+            output_parts.append(t("moderate.multi.failed_list") + "\n" + "\n".join(f"- {f}" for f in failed_users))
         
         # 若訊息過長則分段發送
-        async def send_chunked(parts: list[str]):
-            current = ""
-            for part in parts:
-                if len(current) + len(part) + 2 > 1900:
-                    await interaction.followup.send(current, ephemeral=True)
-                    current = part
-                else:
-                    current = current + "\n\n" + part if current else part
-            if current:
-                await interaction.followup.send(current, ephemeral=True)
-        
-        await send_chunked(output_parts)
+        text = "\n\n".join(output_parts)
+        for start in range(0, len(text), 1900):
+            await interaction.followup.send(text[start:start + 1900], ephemeral=True)
     
     
     @app_commands.command(name=app_commands.locale_str("multi-moderate-action", i18n_key="cmd.moderate.multi_moderate_action.name"), description=app_commands.locale_str("Take multiple actions on one user", i18n_key="cmd.moderate.multi_moderate_action.desc"))

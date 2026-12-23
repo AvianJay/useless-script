@@ -145,9 +145,9 @@ class MuteLeaderboard(commands.Cog):
             job = self._jobs[guild.id] = asyncio.create_task(self._backfill(guild))
             job.add_done_callback(lambda _: self._jobs.pop(guild.id, None))
         done, _ = await asyncio.wait((job,), timeout=1.25)
+        since, complete = await asyncio.to_thread(self.store.coverage, guild.id, joined)
         if not done:
-            return since, 'running'
-        since, _ = await asyncio.to_thread(self.store.coverage, guild.id, joined)
+            return since, 'complete' if complete else 'running'
         return since, job.result()
 
     @app_commands.command(name=app_commands.locale_str('mute-leaderboard', i18n_key='cmd.muteleaderboard.mute_leaderboard.name'),
@@ -162,8 +162,13 @@ class MuteLeaderboard(commands.Cog):
     async def leaderboard(self, interaction: discord.Interaction, metric: str = 'count'):
         await interaction.response.defer()
         guild = interaction.guild
-        since, status = await self.coverage(guild)
-        rows = await asyncio.to_thread(self.store.ranking, guild.id, metric, now_ms())
+        _, status = await self.coverage(guild)
+        joined = epoch(getattr(guild.me, 'joined_at', None))
+        rows, (since, complete) = await asyncio.to_thread(
+            self.store.ranking_snapshot, guild.id, metric, now_ms(), joined,
+        )
+        if complete:
+            status = 'complete'
         lines = []
         for rank, (user_id, score) in enumerate(rows, 1):
             if user_id == AUTOMOD_ACTOR:
@@ -178,7 +183,8 @@ class MuteLeaderboard(commands.Cog):
         if metric == 'duration':
             description += '\n\n' + t('muteleaderboard.duration_note')
         embed = discord.Embed(title=t(_TITLES[metric]), description=description, color=0xf1c40f)
-        embed.set_footer(text=t('muteleaderboard.footer', date=utc(since).date().isoformat(), status=t(_STATUS[status])))
+        footer = 'muteleaderboard.footer' if status == 'complete' else 'muteleaderboard.partial_footer'
+        embed.set_footer(text=t(footer, date=utc(since).date().isoformat(), status=t(_STATUS[status])))
         await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 

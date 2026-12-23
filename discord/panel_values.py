@@ -12,6 +12,34 @@ DSIZE_LIMITS = {
 REPORT_RATE_LIMIT_MAX = 2_147_483_647
 _LIMITS = {**DSIZE_LIMITS, "REPORT_RATE_LIMIT": (0, REPORT_RATE_LIMIT_MAX, 300)}
 
+MESSAGELESS_ACTION_FEATURES = frozenset({"anti_raid", "automod_detect", "anti_voice_spam", "flagged_user"})
+AUTOMOD_LIMITS = {
+    ("too_many_h1", "max_length"): (1, 4000, 20),
+    ("too_many_emojis", "max_emojis"): (1, 4000, 10),
+    ("anti_uispam", "max_count"): (1, 1000, 5),
+    ("anti_uispam", "time_window"): (1, 86400, 60),
+    ("anti_raid", "max_joins"): (1, 1000, 5),
+    ("anti_raid", "time_window"): (1, 86400, 60),
+    ("anti_spam", "max_messages"): (1, 1000, 5),
+    ("anti_spam", "time_window"): (1, 86400, 30),
+    ("anti_spam", "similarity"): (1, 100, 75),
+    ("anti_voice_spam", "max_joins"): (1, 50, 5),
+    ("anti_voice_spam", "time_window"): (5, 3600, 60),
+}
+
+
+def automod_number(feature, key, raw, *, translate=None) -> int:
+    """Fail writes on invalid input, but keep listeners usable with legacy data."""
+    bounds = AUTOMOD_LIMITS[feature, key]
+    if translate is None:
+        return _checked_integer(raw, bounds)
+    minimum, maximum, _ = bounds
+    setting = {"type": "number", "min": minimum, "max": maximum}
+    value = coerce_number(setting, raw, translate)
+    if value is None:
+        raise ValueError(translate("gettingstarted.err.invalid_integer"))
+    return value
+
 
 def number_setting(key: str) -> dict:
     minimum, maximum, default = _LIMITS[key]

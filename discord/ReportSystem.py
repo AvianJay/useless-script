@@ -1,5 +1,6 @@
 import asyncio
 import json
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
 import discord
 from discord import app_commands
@@ -49,15 +50,13 @@ REPORT_PROMPT_TEMPLATE = """
 
 請輸出 JSON，格式如下：
 {{
-  "level": 違規等級，0到5,
+  "level": 0,
   "reason": "簡短說明，若違規需指出違反哪一條規則",
-  "suggestion_actions": [
-      {{
-        "action": "ban" | "kick" | "mute", (請盡量使用 mute，極端的情況下才使用 ban)
-        "duration": 若禁言，請提供禁言時間，格式如秒數，若非封鎖則為 0 (只能為秒數),
-      }},
-  ]
+  "suggestion_actions": []
 }}
+level 為 0 到 5 的整數。無違規時不建議處置；違規最多選一項互斥處置，
+格式如 {{"action":"mute","duration":600}}。duration 必須是整數秒。
+優先 mute（1 秒至 28 天），kick 必須填 0。只有極端情況才使用 ban，填期限秒數，0 表示永久。
 """
 
 
@@ -78,7 +77,6 @@ async def check_message_with_ai(text: str, history_messages: str = "", reason: s
     
     safe_text = json.dumps(text, ensure_ascii=False)
     safe_history = json.dumps(history_messages, ensure_ascii=False) if history_messages else '""'
-    safe_reason = json.dumps(reason, ensure_ascii=False)
 
     prompt = REPORT_PROMPT_TEMPLATE.format(
         server_rules=server_rules, safe_text=safe_text, safe_history=safe_history)
@@ -125,28 +123,71 @@ def _truncate_field(value, limit: int = EMBED_FIELD_LIMIT) -> str:
     return text[:limit - 1] + "…"
 
 
+def _integer(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,11}", value.strip()):
+        return int(value)
+    return None
+
+
+def _suggestion(actions):
+    """These dispositions are mutually exclusive. Never infer a permanent ban."""
+    if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
+        return None
+    item = actions[0]
+    kind = item.get("action")
+    duration = _integer(item.get("duration", 0 if kind == "kick" else None))
+    if duration is None or duration < 0:
+        return None
+    if (kind == "kick" and duration == 0
+            or kind == "mute" and 0 < duration <= Moderate.MAX_TIMEOUT_SECONDS
+            or kind == "ban" and duration <= 999 * 365 * 86400):
+        return {"action": kind, "duration": duration}
+    return None
+
+
 def _validate_ai_response(result: dict) -> dict:
-    """驗證並修正 AI 回應格式"""
-    # 確保 level 是整數
-    result["level"] = int(result.get("level", 0))
-    result["reason"] = str(result.get("reason", ""))
-    
-    # 驗證 suggestion_actions
+    level = _integer(result.get("level")) if isinstance(result, dict) else None
+    if level is None or not 0 <= level <= 5:
+        return {"level": 0, "reason": t("reportsystem.msg.ai_parse_failed"), "suggestion_actions": []}
     actions = result.get("suggestion_actions", [])
-    if not isinstance(actions, list):
-        actions = []
-    
-    validated_actions = []
-    for action in actions:
-        if isinstance(action, dict):
-            validated_action = {
-                "action": str(action.get("action", "")),
-                "duration": int(action.get("duration", 0)) if isinstance(action.get("duration"), (int, float, str)) and str(action.get("duration", "0")).isdigit() else 0
-            }
-            validated_actions.append(validated_action)
-    
-    result["suggestion_actions"] = validated_actions
-    return result
+    action = _suggestion(actions) if level else None
+    return {
+        "level": level, "reason": _truncate_field(result.get("reason"), 400),
+        "suggestion_actions": [action] if action else [],
+    }
+
+
+def _duration(raw: str, *, maximum: int | None = None, allow_zero: bool = False) -> int:
+    text = (raw or "").strip()
+    if allow_zero and text in ("", "0"):
+        return 0
+    seconds = Moderate.timestr_to_seconds(text)
+    if seconds <= 0 or (maximum is not None and seconds > maximum):
+        raise ValueError("invalid duration")
+    return seconds
+
+
+def _text_file(text, filename):
+    return discord.File(BytesIO(text.encode("utf-8")), filename=filename)
+
+
+def _blacklist_ids(value):
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(int(role) for role in value if re.fullmatch("[0-9]{1,20}", str(role))))
+
+
+async def _send_settings(interaction, embed, role_mentions=None):
+    kwargs = {}
+    if role_mentions is not None:
+        value = ", ".join(role_mentions) or t("common.state.none")
+        if len(value) > EMBED_FIELD_LIMIT:
+            kwargs["file"] = _text_file("\n".join(role_mentions), "report-roles.txt")
+            value = t("reportsystem.msg.roles_file", count=len(role_mentions))
+        embed.add_field(name=t("reportsystem.field.blacklisted_roles"), value=value, inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True, **kwargs)
 
 
 def get_time_text(seconds: int, locale: str = None) -> str:
@@ -180,7 +221,7 @@ def get_time_text(seconds: int, locale: str = None) -> str:
     return " ".join(parts)
 
 
-async def send_moderation_message(user: discord.Member, moderator: discord.Member, actions: list, reason: str, message_content: str, is_ai: bool=False) -> str:
+async def send_moderation_message(user: discord.Member, moderator: discord.Member, actions: list, reason: str, message_content: str, is_ai: bool=False) -> bool:
     # 懲處公告發在 guild 的公告頻道，以伺服器語言渲染
     guild_loc = i18n.resolve_locale(guild_id=moderator.guild.id)
     action_texts = []
@@ -209,32 +250,54 @@ async def send_moderation_message(user: discord.Member, moderator: discord.Membe
         bl = True
     if len(message_content.splitlines()) > 1:
         message_content = message_content.split("\n")[0] + " ..."
-    message_content = "||" + message_content + "||"
     # add <> on links
     message_content = re.sub(r"(https?://[^\s]+)", r"<\1>", message_content)
-    message_content = message_content.replace("\n", "\n> ")
-    # replace user mentions with blank name to anonymize
-    message_content = re.sub(r"<@!?(\d+)>", r"<@\1>", message_content)
+    message_content = "||" + _truncate_field(message_content, 900) + "||"
     original_action_text = t("reportsystem.msg.report_context", locale=guild_loc, content=message_content) if not bl else ""
     ai_note = t("reportsystem.msg.ai_note", locale=guild_loc) if is_ai else ""
 
     # Get server-specific moderation channel
     guild_id = moderator.guild.id
     moderation_channel_id = get_server_config(guild_id, "MODERATION_MESSAGE_CHANNEL_ID")
-    if moderation_channel_id:
-        mod_channel = bot.get_channel(moderation_channel_id)
-        if mod_channel:
-            await Moderate.send_moderation_announcement(
-                moderator.guild,
-                mod_channel,
-                user,
-                moderator,
-                reason=reason,
-                action_text=action_text,
-                reported_message=message_content if not bl else "",
-                report_context=original_action_text,
-                ai_note=ai_note,
-            )
+    if not moderation_channel_id:
+        return False
+    mod_channel = bot.get_channel(moderation_channel_id)
+    if mod_channel is None:
+        raise RuntimeError("Announcement channel unavailable")
+    await Moderate.send_moderation_announcement(
+        moderator.guild, mod_channel, user, moderator, reason=reason,
+        action_text=action_text, reported_message=message_content if not bl else "",
+        report_context=original_action_text, ai_note=ai_note,
+    )
+    return True
+
+
+class RetryAnnouncement(i18n.I18nView):
+    """Only the receipt can be retried, never the underlying disposition."""
+    def __init__(self, payload):
+        super().__init__(timeout=300)
+        self.payload = payload
+        self.sending = False
+
+    @discord.ui.button(label=i18n.K("reportsystem.btn.retry_notice"), style=discord.ButtonStyle.secondary)
+    async def retry(self, interaction, button):
+        if interaction.user.id != self.payload["moderator"].id or self.sending or self.is_finished():
+            return await interaction.response.send_message(t("reportsystem.msg.handled"), ephemeral=True)
+        self.sending = True
+        try:
+            await interaction.response.defer()
+            try:
+                sent = await send_moderation_message(**self.payload)
+            except Exception as exc:
+                log(f"Report notice retry failed: {type(exc).__name__}", level=logging.WARNING, module_name="ReportSystem")
+                sent = False
+            if sent:
+                self.stop()
+                await interaction.edit_original_response(content=t("reportsystem.msg.notice_sent"), view=None)
+            else:
+                await interaction.edit_original_response(content=t("reportsystem.msg.notice_failed"), view=self)
+        finally:
+            self.sending = False
 
 
 class doModerationActions(i18n.I18nView):
@@ -242,11 +305,16 @@ class doModerationActions(i18n.I18nView):
         super().__init__(timeout=None)
         self.user = user
         self.interaction = interaction
-        self.ai_suggestions = ai_suggestions
+        self.ai_suggestions = ai_suggestions if _suggestion(ai_suggestions) else []
         self.ai_reason = ai_reason
         self.message = message
         self.message_content = message.content if message else t("reportsystem.msg.no_content")
         self.reporter = reporter
+        self.card = None
+        self.card_lock = asyncio.Lock()
+        self.busy = False
+        self.resolved = False
+        self.rights_removed = False
 
         # 如果 AI 建議為空，不顯示按鈕
         if not self.ai_suggestions:
@@ -271,217 +339,267 @@ class doModerationActions(i18n.I18nView):
         道檢查，任何能讀取檢舉頻道的一般成員都能按下封鎖／踢出／禁言，或把
         檢舉人加進黑名單身分組。管理員權限本身已涵蓋所有權限，不需另外處理。
         """
-        guild = interaction.guild
-        member = interaction.user if isinstance(interaction.user, discord.Member) else None
-        if member is None and guild is not None:
-            member = guild.get_member(interaction.user.id)
-        if guild is None or member is None:
-            await interaction.response.send_message(
-                t("common.err.no_permission"), ephemeral=True)
-            return False
-
         custom_id = (interaction.data or {}).get("custom_id")
+        return await self._has_permission(interaction, custom_id)
+
+    async def _has_permission(self, interaction, custom_id):
+        guild = interaction.guild
+        if guild is None or guild.id != self.interaction.guild.id:
+            await interaction.response.send_message(t("common.err.no_permission"), ephemeral=True)
+            return False
+        member = interaction.user
+        if not hasattr(member, "guild_permissions"):
+            member = guild.get_member(interaction.user.id)
         required = self.REQUIRED_PERMISSIONS.get(custom_id)
-        permissions = member.guild_permissions
+        permissions = getattr(member, "guild_permissions", None)
         if not required or not any(getattr(permissions, name, False) for name in required):
-            log(f"Blocked unauthorised report action {custom_id!r} by {member.id} "
+            log(f"Blocked unauthorised report action {custom_id!r} by {interaction.user.id} "
                 f"in guild {guild.id}", level=logging.WARNING, module_name="ReportSystem")
             await interaction.response.send_message(
                 t("common.err.no_permission"), ephemeral=True)
             return False
         return True
 
-    # AI 建議的處置按鈕
-    @discord.ui.button(label=i18n.K("reportsystem.btn.ai_suggestion"), style=discord.ButtonStyle.danger, custom_id="ai_suggestion_button")
-    async def ai_suggestion_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    def set_verdict(self, actions, reason):
+        # Keep the original view: even a modal opened before AI completion
+        # must share its decision state with the buttons shown afterwards.
+        if self.resolved or not _suggestion(actions):
+            return
+        self.ai_suggestions = actions
+        self.ai_reason = reason
+        if self.ai_suggestion_button not in self.children:
+            self.add_item(self.ai_suggestion_button)
+
+    async def _mark_handled(self, rights):
+        if rights:
+            self.rights_removed = True
+            self.remove_reporter_rights_button.disabled = True
+        else:
+            self.resolved = True
+            for button in (self.ban_button, self.kick_button, self.mute_button,
+                           self.ai_suggestion_button, self.reject_report_button):
+                button.disabled = True
+        if self.card is not None:
+            try:
+                async with self.card_lock:
+                    await self.card.edit(view=self)
+            except Exception as error:
+                log(f"Report card refresh failed: {type(error).__name__}", level=logging.WARNING, module_name="ReportSystem")
+
+    async def _notify_rejection(self, member, reason):
+        guild = self.interaction.guild
+        locale = i18n.resolve_locale(user_id=member.id, guild_id=guild.id)
+        key = "reportsystem.embed.report_rejected_desc"
+        available = 4096 - len(t(key, locale=locale, content="", reason=reason))
+        excerpt = _truncate_field(self.message_content, available)
+        embed = discord.Embed(
+            title=t("reportsystem.embed.report_rejected_title", locale=locale),
+            description=t(key, locale=locale, content=excerpt, reason=reason),
+            color=discord.Color.red(), timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
+        if getattr(self.message, "jump_url", None):
+            embed.add_field(name=t("reportsystem.field.message_link", locale=locale),
+                            value=t("reportsystem.msg.jump_link", locale=locale, url=self.message.jump_url))
+        kwargs = {}
+        if excerpt != self.message_content:
+            kwargs["file"] = _text_file(self.message_content, "reported-message.txt")
+        await member.send(embed=embed, **kwargs)
+
+    async def _revoke_rights(self, guild, member, reason):
+        ids = _blacklist_ids(get_server_config(guild.id, "REPORT_BLACKLIST", []))
+        roles = [role for rid in ids if (role := guild.get_role(rid)) is not None]
+        if not roles:
+            return None, t("reportsystem.msg.no_valid_roles")
+        if any(role in member.roles for role in roles):
+            return None, t("reportsystem.msg.already_restricted")
+        applied = 0
+        for role in roles:
+            try:
+                await member.add_roles(role, reason=reason)
+                applied += 1
+            except Exception as error:
+                log(f"Report role assignment failed: {type(error).__name__}", level=logging.WARNING, module_name="ReportSystem")
+        if not applied:
+            return None, t("reportsystem.msg.action_failed")
+        # A single blacklist role suffices to block reports.
+        result = t("reportsystem.msg.rights_removed", user=member.mention)
+        if applied != len(roles):
+            result += "\n" + t("reportsystem.msg.roles_partial", applied=applied, total=len(roles))
+        return member, result
+
+    async def _perform(self, interaction, action, reason):
+        guild = interaction.guild
+        kind = action["action"]
+        duration = action.get("duration", 0)
+        if kind in ("blacklist_reporter", "reject"):
+            member = guild.get_member(self.reporter.id) if self.reporter else None
+            if not member:
+                return None, t("reportsystem.msg.reporter_not_found")
+            if kind == "reject":
+                await self._notify_rejection(member, reason)
+                return member, t("reportsystem.msg.report_rejected")
+            return await self._revoke_rights(guild, member, reason)
+
+        target = self.user
+        if kind == "ban":
+            banned = await Moderate.ban_user(
+                guild, target, reason=reason, duration=duration,
+                delete_message_seconds=action.get("delete_message_seconds", 0),
+                moderator=interaction.user,
+            )
+            if not banned:
+                return None, t("reportsystem.msg.ban_failed")
+            return target, t("reportsystem.msg.banned", user=target.mention)
+        if kind == "kick":
+            await guild.kick(target, reason=reason)
+            return target, t("reportsystem.msg.kicked", user=target.mention)
+        if kind == "mute" and 0 < duration <= Moderate.MAX_TIMEOUT_SECONDS:
+            member = guild.get_member(target.id)
+            if member:
+                await tracked_timeout(member, discord.utils.utcnow() + timedelta(seconds=duration),
+                                      reason=reason, actor_id=interaction.user.id)
+                return target, t("reportsystem.msg.muted", user=target.mention, duration=get_time_text(duration))
+        return None, t("reportsystem.msg.action_failed")
+
+    async def _decide(self, interaction, action, reason, *, is_ai=False):
+        # A form can outlive a permission change. Check the actual disposition
+        # here too, including when it comes from the AI suggestion button.
+        control = {"reject": "reject_report_button", "blacklist_reporter": "remove_reporter_rights_button"}
+        if not await self._has_permission(interaction, control.get(action["action"], f"{action['action']}_button")):
+            return
+        rights = action["action"] == "blacklist_reporter"
+        if self.busy or (self.rights_removed if rights else self.resolved):
+            return await interaction.response.send_message(t("reportsystem.msg.handled"), ephemeral=True)
+        self.busy = True
         try:
-            for action in self.ai_suggestions:
-                # target_str = action.get("target")
-                target = self.user
-                if action.get("action") == "ban":
-                    await Moderate.ban_user(interaction.guild, target, reason=self.ai_reason)
-                elif action.get("action") == "kick":
-                    await interaction.guild.kick(target, reason=self.ai_reason)
-                elif action.get("action") == "mute":
-                    duration = action.get("duration", 0)
-                    # 確保 duration 是整數
-                    if isinstance(duration, list):
-                        duration = duration[0] if duration else 0
-                    duration = int(duration) if duration else 0
-                    if duration > 0:
-                        await tracked_timeout(
-                            interaction.guild.get_member(target.id), discord.utils.utcnow() + timedelta(seconds=duration),
-                            reason=self.ai_reason, actor_id=interaction.user.id,
-                        )
-                # elif action.get("action") == "blacklist_reporter":
-                #     # 封鎖檢舉人
-                #     if self.reporter:
-                #         guild_id = interaction.guild.id
-                #         report_blacklist = get_server_config(guild_id, "REPORT_BLACKLIST", [])
-                #         for role_id in report_blacklist:
-                #             role = interaction.guild.get_role(role_id)
-                #             if role and role not in self.reporter.roles:
-                #                 await self.reporter.add_roles(role, reason=self.ai_reason)
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                target, result = await self._perform(interaction, action, reason)
+            except Exception as error:
+                log(f"Report action failed: {type(error).__name__}", level=logging.ERROR, module_name="ReportSystem")
+                result = (t("reportsystem.msg.reporter_dm_failed", error=type(error).__name__)
+                          if action["action"] == "reject" else t("reportsystem.msg.action_failed"))
+                target = None
+            if target is None:
+                return await interaction.edit_original_response(content=result)
 
+            # The action is committed. No UI, announcement or receipt failure
+            # beyond this point may make it executable again.
+            await self._mark_handled(rights)
+            retry = None
+            if action["action"] != "reject":
+                payload = dict(user=target, moderator=interaction.user, actions=[action],
+                               reason=reason, message_content=self.message_content, is_ai=is_ai)
+                try:
+                    await send_moderation_message(**payload)
+                except Exception as error:
+                    log(f"Report announcement failed: {type(error).__name__}", level=logging.WARNING, module_name="ReportSystem")
+                    result += "\n" + t("reportsystem.msg.notice_failed")
+                    retry = RetryAnnouncement(payload)
+            await interaction.edit_original_response(content=result, view=retry)
+        finally:
+            self.busy = False
 
-            target = self.user
-            await send_moderation_message(target, interaction.user, self.ai_suggestions, self.ai_reason, self.message_content, is_ai=True)
-            await interaction.response.send_message(t("reportsystem.msg.ai_actions_done"), ephemeral=True)
-        except Exception as e:
-            # print(f"Error occurred: {str(e)}")
-            log(f"Error running AI-suggested actions: {str(e)}", level=logging.ERROR, module_name="ReportSystem")
-            await interaction.response.send_message(t("reportsystem.msg.error_retry", error=str(e)), ephemeral=True)
+    @discord.ui.button(label=i18n.K("reportsystem.btn.ai_suggestion"), style=discord.ButtonStyle.danger, custom_id="ai_suggestion_button")
+    async def ai_suggestion_button(self, interaction, button):
+        action = _suggestion(self.ai_suggestions)
+        if action is None:
+            return await interaction.response.send_message(t("reportsystem.msg.invalid_suggestion"), ephemeral=True)
+        await self._decide(interaction, action, self.ai_reason or t("reportsystem.msg.default_reason"), is_ai=True)
 
     @discord.ui.button(label=i18n.K("reportsystem.btn.ban"), style=discord.ButtonStyle.danger, custom_id="ban_button")
-    async def ban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        message_content = self.message_content
-        user = self.user
+    async def ban_button(self, interaction, button):
+        view = self
+
         class BanReasonModal(discord.ui.Modal, title=t("reportsystem.modal.ban_title")):
-            reason = discord.ui.TextInput(label=t("reportsystem.modal.ban_reason"), placeholder=t("reportsystem.modal.ban_reason_ph"), required=True, max_length=100)
+            reason = discord.ui.TextInput(label=t("reportsystem.modal.ban_reason"), placeholder=t("reportsystem.modal.ban_reason_ph"), max_length=100)
             delete_messages = discord.ui.TextInput(label=t("reportsystem.modal.delete_messages"), placeholder=t("reportsystem.modal.delete_messages_ph"), required=False, max_length=3, default="0")
             duration = discord.ui.TextInput(label=t("reportsystem.modal.ban_duration"), placeholder=t("reportsystem.modal.ban_duration_ph"), required=False, max_length=3, default="0")
 
-            async def on_submit(self, modal_interaction: discord.Interaction):
+            async def on_submit(self, submit):
                 try:
-                    duration = Moderate.timestr_to_seconds(self.duration.value) if self.duration.value else 0
-                    delete = Moderate.timestr_to_seconds(self.delete_messages.value) if self.delete_messages.value else 0
-                    default_reason = t("reportsystem.msg.default_reason")
-                    # duration 直接傳 0 代表永久：ban_user 內部以 `if duration > 0`
-                    # 判斷，傳 None 會在那行拋 TypeError，而且會被它自己的
-                    # except Exception 吞掉只回傳 False——結果是人沒被封鎖，
-                    # 公告卻照發。
-                    banned = await Moderate.ban_user(
-                        interaction.guild, user,
-                        reason=self.reason.value or default_reason,
-                        duration=duration,
-                        delete_message_seconds=delete if delete > 0 else 0,
-                    )
-                    if not banned:
-                        # 封鎖失敗就絕對不能發公告，否則頻道上會出現一則
-                        # 「已封鎖」但當事人其實還在伺服器裡。
-                        await modal_interaction.response.send_message(
-                            t("reportsystem.msg.ban_failed"), ephemeral=True)
-                        return
-                    await send_moderation_message(user, interaction.user, [{"action": "ban"}], self.reason.value or default_reason, message_content)
-                    await modal_interaction.response.send_message(
-                        t("reportsystem.msg.banned", user=user.mention), ephemeral=True)
-                except Exception as e:
-                    # print(f"Error occurred: {str(e)}")
-                    log(f"Error banning user: {str(e)}", level=logging.ERROR, module_name="ReportSystem")
-                    await modal_interaction.response.send_message(t("reportsystem.msg.error_retry", error=str(e)), ephemeral=True)
+                    duration = _duration(self.duration.value, allow_zero=True)
+                    delete = _duration(self.delete_messages.value, allow_zero=True, maximum=7 * 86400)
+                except ValueError:
+                    return await submit.response.send_message(t("reportsystem.msg.invalid_duration"), ephemeral=True)
+                await view._decide(submit, {"action": "ban", "duration": duration, "delete_message_seconds": delete},
+                                   self.reason.value or t("reportsystem.msg.default_reason"))
+
         await interaction.response.send_modal(BanReasonModal())
 
     @discord.ui.button(label=i18n.K("reportsystem.btn.kick"), style=discord.ButtonStyle.primary, custom_id="kick_button")
-    async def kick_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        message_content = self.message_content
-        user = self.user
-        class KickReasonModal(discord.ui.Modal, title=t("reportsystem.modal.kick_title")):
-            reason = discord.ui.TextInput(label=t("reportsystem.modal.kick_reason"), placeholder=t("reportsystem.modal.kick_reason_ph"), required=True, max_length=100)
-
-            async def on_submit(self, modal_interaction: discord.Interaction):
-                try:
-                    default_reason = t("reportsystem.msg.default_reason")
-                    await interaction.guild.kick(user, reason=self.reason.value or default_reason)
-                    await send_moderation_message(user, interaction.user, [{"action": "kick"}], self.reason.value or default_reason, message_content)
-                except Exception as e:
-                    print(f"Error occurred: {str(e)}")
-                    await modal_interaction.response.send_message(t("reportsystem.msg.error_retry", error=str(e)), ephemeral=True)
-        await interaction.response.send_modal(KickReasonModal())
+    async def kick_button(self, interaction, button):
+        await self._reason_modal(interaction, "kick", "kick_title", "kick_reason", "kick_reason_ph")
 
     @discord.ui.button(label=i18n.K("reportsystem.btn.mute"), style=discord.ButtonStyle.secondary, custom_id="mute_button")
-    async def mute_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        parent_user = self.user  # 先存外部 self.user
-        message_content = self.message_content
+    async def mute_button(self, interaction, button):
+        view = self
 
         class MuteModal(discord.ui.Modal, title=t("reportsystem.modal.mute_title")):
             duration_input = discord.ui.TextInput(label=t("reportsystem.modal.mute_duration"), placeholder=t("reportsystem.modal.mute_duration_ph"), required=True)
             reason = discord.ui.TextInput(label=t("reportsystem.modal.mute_reason"), placeholder=t("reportsystem.modal.mute_reason_ph"), required=True, max_length=100)
 
-            async def on_submit(self, modal_interaction: discord.Interaction):
+            async def on_submit(self, submit):
                 try:
-                    mute_duration = Moderate.timestr_to_seconds(self.duration_input.value)
-                    if not isinstance(mute_duration, int) or mute_duration <= 0:
-                        await modal_interaction.response.send_message(t("reportsystem.msg.invalid_duration"), ephemeral=True)
-                        return
-                    default_reason = t("reportsystem.msg.default_reason")
-                    await tracked_timeout(
-                        interaction.guild.get_member(parent_user.id), discord.utils.utcnow() + timedelta(seconds=mute_duration),
-                        reason=self.reason.value or default_reason, actor_id=modal_interaction.user.id,
-                    )
-                    await send_moderation_message(parent_user, interaction.user, [{"action": "mute", "duration": mute_duration}], self.reason.value or default_reason, message_content)
-                    await modal_interaction.response.send_message(t("reportsystem.msg.muted", user=parent_user.mention, duration=get_time_text(mute_duration)), ephemeral=True)
-                except Exception as e:
-                    # print(f"Error occurred: {str(e)}")
-                    log(f"Error muting user: {str(e)}", level=logging.ERROR, module_name="ReportSystem")
-                    await modal_interaction.response.send_message(t("reportsystem.msg.error_retry", error=str(e)), ephemeral=True)
+                    duration = _duration(self.duration_input.value, maximum=Moderate.MAX_TIMEOUT_SECONDS)
+                except ValueError:
+                    return await submit.response.send_message(t("reportsystem.msg.invalid_duration"), ephemeral=True)
+                await view._decide(submit, {"action": "mute", "duration": duration},
+                                   self.reason.value or t("reportsystem.msg.default_reason"))
 
         await interaction.response.send_modal(MuteModal())
-    
+
     @discord.ui.button(label=i18n.K("reportsystem.btn.view_messages"), style=discord.ButtonStyle.secondary, custom_id="view_messages_button")
-    async def view_messages_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def view_messages_button(self, interaction, button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         messages = []
-        async for msg in self.interaction.channel.history(limit=100, before=self.message):
-            if msg.author == self.message.author:
-                messages.append(f"{msg.created_at.strftime('%Y-%m-%d %H:%M:%S')} - {msg.content}")
-            if len(messages) >= 10:
-                break
-        if messages:
-            await interaction.response.send_message(t("reportsystem.msg.recent_messages") + "\n" + "\n".join(messages), ephemeral=True)
-        else:
-            await interaction.response.send_message(t("reportsystem.msg.no_messages_found"), ephemeral=True)
-    
+        try:
+            async for msg in self.interaction.channel.history(limit=100, before=self.message):
+                if msg.author == self.message.author:
+                    messages.append(f"{msg.created_at:%Y-%m-%d %H:%M:%S} - {msg.content}")
+                if len(messages) >= 10:
+                    break
+        except discord.HTTPException:
+            return await interaction.edit_original_response(content=t("common.err.generic"))
+        if not messages:
+            return await interaction.edit_original_response(content=t("reportsystem.msg.no_messages_found"))
+        title = t("reportsystem.msg.recent_messages")
+        body = "\n".join(messages)
+        if len(title) + len(body) + 1 > 2000:
+            return await interaction.edit_original_response(
+                content=title, attachments=[_text_file(body, "report-history.txt")],
+            )
+        await interaction.edit_original_response(
+            content=title + "\n" + body, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _reason_modal(self, interaction, kind, title, label, placeholder):
+        view = self
+
+        class ReasonModal(discord.ui.Modal, title=t(f"reportsystem.modal.{title}")):
+            reason = discord.ui.TextInput(label=t(f"reportsystem.modal.{label}"),
+                                          placeholder=t(f"reportsystem.modal.{placeholder}"),
+                                          max_length=200 if kind == "reject" else 100)
+
+            async def on_submit(self, submit):
+                await view._decide(submit, {"action": kind}, self.reason.value)
+
+        await interaction.response.send_modal(ReasonModal())
+
     @discord.ui.button(label=i18n.K("reportsystem.btn.remove_reporter_rights"), style=discord.ButtonStyle.danger, custom_id="remove_reporter_rights_button")
-    async def remove_reporter_rights_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        member = interaction.guild.get_member(self.reporter.id) if self.reporter else None
-        class ReasonModal(discord.ui.Modal, title=t("reportsystem.modal.remove_rights_title")):
-            reason = discord.ui.TextInput(label=t("reportsystem.modal.reason"), placeholder=t("reportsystem.modal.reason_ph"), required=True, max_length=100)
+    async def remove_reporter_rights_button(self, interaction, button):
+        await self._reason_modal(interaction, "blacklist_reporter", "remove_rights_title", "reason", "reason_ph")
 
-            async def on_submit(self, modal_interaction: discord.Interaction):
-                await self.handle_remove(modal_interaction, reason=self.reason.value)
-        
-            async def handle_remove(self, modal_interaction: discord.Interaction, reason: str):
-                if not member:
-                    await modal_interaction.response.send_message(t("reportsystem.msg.reporter_not_found"), ephemeral=True)
-                    return
-                guild_id = interaction.guild.id
-                report_blacklist = get_server_config(guild_id, "REPORT_BLACKLIST", [])
-                for role_id in report_blacklist:
-                    role = interaction.guild.get_role(role_id)
-                    if role and role not in member.roles:
-                        await member.add_roles(role, reason=reason or t("reportsystem.msg.abuse_reason"))
-                await modal_interaction.response.send_message(t("reportsystem.msg.rights_removed", user=member.mention), ephemeral=True)
-                await send_moderation_message(member, interaction.user, [{"action": "blacklist_reporter"}], reason or t("reportsystem.msg.abuse_reason"), t("reportsystem.msg.no_content"))
-        await interaction.response.send_modal(ReasonModal())
-    
     @discord.ui.button(label=i18n.K("reportsystem.btn.reject_report"), style=discord.ButtonStyle.secondary, custom_id="reject_report_button")
-    async def reject_report_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        member = interaction.guild.get_member(self.reporter.id) if self.reporter else None
-        origself = self
-        class ReasonModal(discord.ui.Modal, title=t("reportsystem.modal.reject_title")):
-            reason = discord.ui.TextInput(label=t("reportsystem.modal.reason"), placeholder=t("reportsystem.modal.reject_reason_ph"), required=True, max_length=200)
-
-            async def on_submit(self, modal_interaction: discord.Interaction):
-                loc = i18n.resolve_locale(user_id=member.id, guild_id=interaction.guild.id) if member else i18n.SOURCE_LOCALE
-                embed = discord.Embed(
-                    title=t("reportsystem.embed.report_rejected_title", locale=loc),
-                    description=t("reportsystem.embed.report_rejected_desc", locale=loc, content=origself.message_content, reason=self.reason.value),
-                    color=discord.Color.red()
-                )
-                embed.set_footer(text=interaction.guild.name, icon_url=interaction.guild.icon.url if interaction.guild.icon else None)
-                embed.timestamp = datetime.utcnow()
-                if member:
-                    try:
-                        await member.send(embed=embed)
-                    except Exception as e:
-                        await modal_interaction.response.send_message(t("reportsystem.msg.reporter_dm_failed", error=e), ephemeral=True)
-                await modal_interaction.response.send_message(t("reportsystem.msg.report_rejected"), ephemeral=True)
-        await interaction.response.send_modal(ReasonModal())
+    async def reject_report_button(self, interaction, button):
+        await self._reason_modal(interaction, "reject", "reject_title", "reason", "reject_reason_ph")
 
 
 def _report_blocker(interaction, message_id: int) -> str | None:
     guild_id, user = interaction.guild.id, interaction.user
     key = (guild_id, user.id)
-    denied = get_server_config(guild_id, "REPORT_BLACKLIST", [])
+    denied = _blacklist_ids(get_server_config(guild_id, "REPORT_BLACKLIST", []))
     if any(role.id in denied for role in user.roles):
         return t("reportsystem.msg.cannot_report")
     if message_id in reported_messages:
@@ -521,8 +639,9 @@ async def _send_report(channel, interaction, message, reason):
 
     with i18n.use_locale(guild_loc):
         actions_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
-    sent_msg = await channel.send(report_message_mention, embed=embed, view=actions_view)
-    return sent_msg, embed, report_message_mention, guild_loc
+    sent_msg = await channel.send(_truncate_field(report_message_mention, 2000), embed=embed, view=actions_view)
+    actions_view.card = sent_msg
+    return sent_msg, embed, actions_view, guild_loc
 
 
 async def _submit_report(interaction, message, reason):
@@ -545,7 +664,7 @@ async def _submit_report(interaction, message, reason):
     if limited:
         _pending_reporters.add(key)
     try:
-        sent_msg, embed, report_message_mention, guild_loc = await _send_report(channel, interaction, message, reason)
+        sent_msg, embed, actions_view, guild_loc = await _send_report(channel, interaction, message, reason)
     except Exception as error:
         log(f"Report delivery failed: {type(error).__name__}", level=logging.ERROR, module_name="ReportSystem", guild=interaction.guild)
         await interaction.edit_original_response(content=t("reportsystem.msg.delivery_failed"))
@@ -562,7 +681,7 @@ async def _submit_report(interaction, message, reason):
     log(f"Report delivered for message {message.id}", module_name="ReportSystem", user=interaction.user, guild=interaction.guild)
     receipt = get_server_config_i18n(guild_id, "REPORTED_MESSAGE", "panel.reportsystem.reported_message.default")
     try:
-        await interaction.edit_original_response(content=receipt)
+        await interaction.edit_original_response(content=_truncate_field(receipt, 2000))
     except discord.HTTPException:
         log("Report receipt unavailable", level=logging.WARNING, module_name="ReportSystem")
 
@@ -581,28 +700,26 @@ async def _submit_report(interaction, message, reason):
 
         verdict_text = t("reportsystem.msg.verdict", locale=guild_loc, level=verdict.get('level', 0), reason=verdict.get('reason') or t("common.state.none", locale=guild_loc))
         actions = verdict.get('suggestion_actions', [])
-        if actions:
+        action = _suggestion(actions)
+        if action:
+            duration = get_time_text(action["duration"], locale=guild_loc)
+            kind = action["action"]
+            if kind == "ban":
+                kind = "temp_ban" if action["duration"] else "perma_ban"
             verdict_text += "\n" + t("reportsystem.msg.suggested_actions", locale=guild_loc)
-            action_texts = []
-            for action in actions:
-                action_desc = f"{action.get('action', 'N/A')}"
-                if action.get('action') == 'mute':
-                    action_desc += f" ({get_time_text(action.get('duration', 0))})"
-                action_desc += f" ({action.get('target', 'N/A')})"
-                action_texts.append(action_desc)
-            verdict_text += ", ".join(action_texts)
-
-        # 更新嵌入訊息
-        embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=_truncate_field(verdict_text), inline=False)
-        with i18n.use_locale(guild_loc):
-            updated_view = doModerationActions(message.author, interaction, actions, message=message, ai_reason=verdict.get('reason', ''), reporter=interaction.user)
-        await sent_msg.edit(content=report_message_mention, embed=embed, view=updated_view)
+            verdict_text += t(f"reportsystem.action.{kind}", locale=guild_loc, duration=duration)
+        ai_reason = verdict.get("reason", "")
     except Exception as e:
-        embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc), value=t("reportsystem.msg.ai_error", locale=guild_loc, error=type(e).__name__), inline=False)
-        with i18n.use_locale(guild_loc):
-            fallback_view = doModerationActions(message.author, interaction, [], message=message, reporter=interaction.user)
-        await sent_msg.edit(content=report_message_mention, embed=embed, view=fallback_view)
-        return
+        verdict_text = t("reportsystem.msg.ai_error", locale=guild_loc, error=type(e).__name__)
+        actions, ai_reason = [], ""
+    async with actions_view.card_lock:
+        actions_view.set_verdict(actions, ai_reason)
+        embed.set_field_at(4, name=t("reportsystem.field.ai_verdict", locale=guild_loc),
+                           value=_truncate_field(verdict_text), inline=False)
+        try:
+            await sent_msg.edit(embed=embed, view=actions_view)
+        except discord.HTTPException:
+            log("Could not update the report verdict", level=logging.WARNING, module_name="ReportSystem")
 
 
 @bot.tree.context_menu(name=app_commands.locale_str("Report Message", i18n_key="cmd.reportsystem.ctx.report_message.name"))
@@ -678,7 +795,7 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
             )
             embed.add_field(
                 name=t("reportsystem.setting.reported_message"),
-                value=get_server_config_i18n(guild_id, "REPORTED_MESSAGE", "panel.reportsystem.reported_message.default"),
+                value=_truncate_field(get_server_config_i18n(guild_id, "REPORTED_MESSAGE", "panel.reportsystem.reported_message.default")),
                 inline=False
             )
             embed.add_field(
@@ -688,25 +805,15 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
             )
             embed.add_field(
                 name=t("reportsystem.setting.report_message"), 
-                value=config.get("REPORT_MESSAGE", "@Admin"), 
+                value=_truncate_field(config.get("REPORT_MESSAGE") or t("common.state.unset")),
                 inline=False
             )
             
-            blacklist_roles = config.get("REPORT_BLACKLIST", [])
-            if blacklist_roles:
-                role_mentions = []
-                for role_id in blacklist_roles:
-                    role = interaction.guild.get_role(role_id)
-                    if role:
-                        role_mentions.append(role.mention)
-                embed.add_field(
-                    name=t("reportsystem.setting.blacklist_roles"), 
-                    value=", ".join(role_mentions) if role_mentions else t("common.state.none"), 
-                    inline=False
-                )
+            blacklist_roles = _blacklist_ids(config.get("REPORT_BLACKLIST", []))
+            role_mentions = [role.mention for rid in blacklist_roles if (role := interaction.guild.get_role(rid))]
             
             embed.set_footer(text=t("reportsystem.footer.settings_hint"))
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await _send_settings(interaction, embed, role_mentions if blacklist_roles else None)
             return
         
         # Handle different setting types
@@ -798,7 +905,7 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
             return
 
         guild_id = interaction.guild.id
-        current_blacklist = get_server_config(guild_id, "REPORT_BLACKLIST", [])
+        current_blacklist = _blacklist_ids(get_server_config(guild_id, "REPORT_BLACKLIST", []))
         
         if action == "view":
             if not current_blacklist:
@@ -812,8 +919,7 @@ class ReportSettings(commands.GroupCog, name=app_commands.locale_str("report", i
                     role_mentions.append(role_obj.mention)
             
             embed = discord.Embed(title=t("reportsystem.embed.blacklist_title"), color=discord.Color.orange())
-            embed.add_field(name=t("reportsystem.field.blacklisted_roles"), value=", ".join(role_mentions) if role_mentions else t("common.state.none"), inline=False)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await _send_settings(interaction, embed, role_mentions)
             return
         
         if not role:

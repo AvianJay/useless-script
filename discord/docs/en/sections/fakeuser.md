@@ -22,8 +22,8 @@ The feature is off by default. It only turns on once someone sets a log channel 
 
 - One use every 30 seconds per person (across all servers). The cooldown starts even if your message gets blocked.
 - Type `\n` in the message for a line break.
-- Use `{t}` or `{t:seconds}` to split it into several messages sent in order, e.g. `wait{t:1}look{t:1.5}behind you`. Up to 2 delay markers (3 messages total), 0–2 seconds each, and every marker must be followed by some text.
-- Regular @user mentions ping people as usual.
+- Use `{t}` or `{t:seconds}` to split messages, e.g. `wait{t:1}look{t:1.5}behind you`. Use at most 2 markers (3 messages total), 0–2 seconds each. Each message must be 1–2,000 characters and not just whitespace. `{t1}` is ordinary text; `{t:abc}` is an error.
+- Regular @user mentions normally ping people. Choosing “without mentions” disables all mention notifications in that message.
 - If the message contains `@everyone`, `@here` or a role mention: when both you and I have "Mention Everyone" in that channel (plus "Manage Server" for you if the server has AntiBeast on), I'll ask whether to send with mentions, send without mentions, or go back and edit — no answer in 30 seconds cancels it. If those conditions aren't met, the message is sent but nobody actually gets pinged.
 
 ## Blacklist

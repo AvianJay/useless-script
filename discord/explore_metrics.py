@@ -209,8 +209,28 @@ class MetricsBuffer:
         self._pending: dict[tuple[str, str, str, str], int] = {}
         self._last_flush = time.monotonic()
         self._flushing = False
+        # Opaque per-navigation nonces only. Never persisted or exposed in reports.
+        self._recent_visits: dict[str, float] = {}
+
+    def remember_visit(self, visit_id) -> bool:
+        """Return False on a reconnect to the same visit; older clients have no nonce."""
+        if not isinstance(visit_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", visit_id):
+            return True
+        with self._lock:
+            now = time.monotonic()
+            while self._recent_visits:
+                oldest = next(iter(self._recent_visits))
+                if self._recent_visits[oldest] > now:
+                    break
+                self._recent_visits.pop(oldest)
+            first = self._recent_visits.pop(visit_id, None) is None
+            if len(self._recent_visits) >= 8192:
+                self._recent_visits.pop(next(iter(self._recent_visits)))
+            self._recent_visits[visit_id] = now + 900
+            return first
 
     def incr(self, metric: str, dim: str = "", bucket: str = "", amount: int = 1, *,
+             day: str | None = None,
              snapshot: tuple[sqlite3.Connection, str] | None = None) -> None:
         amount = int(amount)
         if snapshot is not None:
@@ -220,7 +240,7 @@ class MetricsBuffer:
             return
         if amount <= 0:
             return
-        key = (today_key(), str(metric), str(dim), str(bucket))
+        key = (day or today_key(), str(metric), str(dim), str(bucket))
         with self._lock:
             self._pending[key] = self._pending.get(key, 0) + amount
             due = (
@@ -270,12 +290,13 @@ class MetricsBuffer:
         return len(pending)
 
 
-def record_session_start(buffer: MetricsBuffer, platform: str, last_seen_day: str | None) -> str:
-    """記錄一次連線開始與回訪分桶，回傳今天的日期字串（供呼叫端更新最後活躍日）。"""
-    today = today_key()
+def record_session_start(buffer: MetricsBuffer, platform: str, last_seen_day: str | None, *,
+                         day: str | None = None) -> str:
+    """Use a single date for both counters, even when the DB worker crosses midnight."""
+    today = day or today_key()
     platform = normalize_platform(platform)
-    buffer.incr("session_start", platform, "all")
-    buffer.incr("return_gap", platform, bucket_return_gap(last_seen_day, today))
+    buffer.incr("session_start", platform, "all", day=today)
+    buffer.incr("return_gap", platform, bucket_return_gap(last_seen_day, today), day=today)
     return today
 
 
@@ -429,6 +450,10 @@ def format_summary(rows: list[tuple[str, str, str, str, str, int]]) -> str:
         buckets[bucket] = buckets.get(bucket, 0) + count
     lines = []
     for (metric, dim, build), buckets in sorted(grouped.items()):
+        if metric == "map_dwell":
+            lines.append(f"{metric} [{dim}] build={build}: visits={buckets.get('visits', 0)}, "
+                         f"seconds={buckets.get('seconds', 0)}")
+            continue
         total = sum(buckets.values())
         parts = ", ".join(f"{name}={count}" for name, count in sorted(buckets.items()))
         lines.append(f"{metric} [{dim}] build={build} total={total}: {parts}")

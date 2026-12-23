@@ -6,7 +6,7 @@ from logger import log
 import i18n
 from automod_invites import INVITE_ALLOW_FLAGS, parse_allowed_server_ids
 from i18n import t
-from panel_values import coerce_number, number_setting
+from panel_values import AUTOMOD_LIMITS, MESSAGELESS_ACTION_FEATURES, automod_number, coerce_number, number_setting
 
 if "Website" not in modules:
     raise ImportError("Website module is required for GuildPanel")
@@ -54,8 +54,7 @@ AUTOMOD_BOOLEAN_KEYS = (*INVITE_ALLOW_FLAGS, "log_into_voice_channel")
 def _analyze_automod_action(feature_name, action, guild_id):
     from Moderate import analyze_action_string, analyze_member_join_action
 
-    # flagged_user 與 anti_voice_spam 的處置都在沒有觸發訊息的情境執行
-    analyzer = analyze_member_join_action if feature_name in ("flagged_user", "anti_voice_spam") else analyze_action_string
+    analyzer = analyze_member_join_action if feature_name in MESSAGELESS_ACTION_FEATURES else analyze_action_string
     return analyzer(action, guild_id)
 
 
@@ -1012,6 +1011,9 @@ def _serialize(value, stype, guild_id=None):
 # ============= Value coercion =============
 
 def _coerce(value, stype, guild_id=None, *, setting=None):
+    if setting and setting.get("database_key") == "custom_prefix":
+        # The literal string "none" is a valid prefix, not a select sentinel.
+        return str(value) if value is not None and str(value).strip() else None
     if stype in ("number", "float"):
         return coerce_number(setting or {"type": stype}, value, t)
     if stype == "moderation_announcement_config" and not isinstance(value, dict):
@@ -1095,9 +1097,16 @@ def _coerce(value, stype, guild_id=None, *, setting=None):
             if not isinstance(data, dict):
                 out[feat] = {"enabled": False}
                 continue
-            row = {"enabled": bool(data.get("enabled", False))}
+            row = {"enabled": _coerce_bool(data.get("enabled"), default=False)}
             for k, v in data.items():
                 if k == "enabled":
+                    continue
+                if (feat, k) in AUTOMOD_LIMITS:
+                    row[k] = str(automod_number(feat, k, v, translate=t))
+                    continue
+                if feat == "escape_punish" and k == "duration":
+                    _moderate_module().escape_ban_seconds(v)
+                    row[k] = str(v).strip()
                     continue
                 if v is None:
                     continue
@@ -1117,6 +1126,8 @@ def _coerce(value, stype, guild_id=None, *, setting=None):
                         row[k] = [int(ch) for ch in re.findall(r"\d+", str(v))]
                     continue
                 row[k] = str(v) if not isinstance(v, str) else v
+            if feat == "escape_punish" and row["enabled"] and "duration" not in row:
+                raise ValueError(t("automoderate.err.escape_duration"))
             if feat == "scamtrap" and "channel_id" in row:
                 row["channel_id"] = str(row["channel_id"])
             if feat in ("automod_detect", "flagged_user") and "log_channel" in row:

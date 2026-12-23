@@ -1,5 +1,6 @@
 {
     "err": {
+        "reply_unavailable": "無法讀取你回覆的訊息，請直接指定使用者。",
         "generation_failed": "生成 PetPet GIF 時發生錯誤：{error}"
     }
 }

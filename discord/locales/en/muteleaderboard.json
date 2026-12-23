@@ -7,6 +7,7 @@
     "duration_note": "Mutes whose expiry could not be recovered are not included in the total time.",
     "empty": "This server has no recorded mutes for this ranking yet.",
     "footer": "Records since {date} (UTC) | {status}",
+    "partial_footer": "Partial records since {date} (UTC) | {status}",
     "status": {
         "complete": "History import complete",
         "no_permission": "History unavailable: the bot needs View Audit Log",

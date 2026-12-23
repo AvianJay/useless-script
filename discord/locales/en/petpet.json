@@ -1,5 +1,6 @@
 {
     "err": {
+        "reply_unavailable": "I couldn't read the message you replied to. Please specify a user instead.",
         "generation_failed": "An error occurred while generating the PetPet GIF: {error}"
     }
 }

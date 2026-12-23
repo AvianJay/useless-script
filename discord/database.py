@@ -52,6 +52,20 @@ def _decode_value(raw: str, *, legacy_scalars: bool = True) -> Any:
             return raw
 
 
+def _server_value(key: str, raw: str, default=None):
+    if key != "custom_prefix":
+        return _decode_value(raw)
+    # Prefixes are text, including "007", "null" and "false". Older rows
+    # contained unquoted text (or the Python spelling of None after a reset).
+    if raw == "None" or not raw.strip():
+        return default
+    if raw.startswith('"'):
+        value = _decode_value(raw)
+        if isinstance(value, str):
+            return value if value.strip() else default
+    return raw
+
+
 class Database:
     def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
@@ -110,7 +124,7 @@ class Database:
             result = cursor.fetchone()
             
             if result:
-                return _decode_value(result[0])
+                return _server_value(key, result[0], default)
             
             return default if default is not None else DEFAULT_SERVER_CONFIG.get(key)
     
@@ -120,7 +134,17 @@ class Database:
             with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 
-                json_value = _encode_value(value)
+                if key == "custom_prefix":
+                    if value is None or not str(value).strip():
+                        cursor.execute(
+                            "DELETE FROM server_configs WHERE guild_id = ? AND config_key = ?",
+                            (guild_id, key),
+                        )
+                        conn.commit()
+                        return True
+                    json_value = json.dumps(str(value), ensure_ascii=False)
+                else:
+                    json_value = _encode_value(value)
                 
                 cursor.execute('''
                     INSERT OR REPLACE INTO server_configs (guild_id, config_key, config_value)
@@ -146,7 +170,7 @@ class Database:
             results = cursor.fetchall()
             
             for key, value in results:
-                config[key] = _decode_value(value)
+                config[key] = _server_value(key, value)
         
         return config
     
@@ -163,7 +187,7 @@ class Database:
             results = cursor.fetchall()
             
             for guild_id, value in results:
-                configs[guild_id] = _decode_value(value)
+                configs[guild_id] = _server_value(key, value)
         
         return configs
     

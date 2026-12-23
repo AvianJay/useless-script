@@ -57,6 +57,24 @@ class ReducerTests(unittest.TestCase):
         events = [event(), event('b', 15, 0, 30, actor=13)]
         self.assertEqual(reduce_target(events, START+31*MIN)[:1], (2,))
 
+    def test_reapplied_same_deadline_after_missed_release_counts_new_actor(self):
+        events = [event(), event('b', 15, 0, 60, actor=13)]
+        self.assertEqual(reduce_target(events, START + 65*MIN), (2, 60*MIN, {11: 1, 13: 1}))
+
+    def test_two_native_actions_pair_with_two_changes_in_the_same_window(self):
+        first = replace(event(), actor=99, issuer=99)
+        second = replace(event('b', before=60, after=90), actor=99, issuer=99, at=START+8000)
+        for delays in ((200, 200), (5000, 8000)):
+            native = [replace(e, ref='native:'+e.ref, channel='auto_audit', actor=AUTOMOD_ACTOR,
+                              before=UNKNOWN, after=UNKNOWN, at=e.at+delay)
+                      for e, delay in zip((first, second), delays)]
+            for events in itertools.permutations((first, second, *native)):
+                self.assertEqual(reduce_target(events, START+120*MIN), (2, 90*MIN, {AUTOMOD_ACTOR: 2}))
+
+    def test_unknown_native_expiry_does_not_clear_known_interval(self):
+        native = event('b', at=30, before=UNKNOWN, after=UNKNOWN, channel='auto_audit', actor=AUTOMOD_ACTOR)
+        self.assertEqual(reduce_target([event(), native], START+90*MIN), (2, 60*MIN, {11: 1, AUTOMOD_ACTOR: 1}))
+
     def test_quick_release_and_reapply_same_expiry(self):
         a = event()
         b = replace(event('b', before=60, after=0), at=START+400)
@@ -118,6 +136,14 @@ class StoreTests(StoreCase, unittest.TestCase):
         self.assertEqual(self.store.ranking(1, 'count', START+MIN), [(2, 1)])
         self.assertEqual(self.store.ranking(1, 'actor', START+MIN), [(22, 1)])
 
+    def test_partial_history_footer_includes_already_imported_events(self):
+        since, _ = self.store.coverage(1)
+        at = since - 7 * 86400000
+        self.store.begin(1, since)
+        self.store.page(1, 'audit', [replace(event(), at=at, after=at + MIN)], 1, False)
+        self.assertEqual(self.store.ranking(1, 'count', since), [(2, 1)])
+        self.assertEqual(self.store.coverage(1), (at, False))
+
     def test_backfill_resumes_per_action(self):
         self.assertEqual(len(self.store.begin(1, START)), 2)
         self.store.page(1, 'audit', [event()], 70, False)
@@ -161,6 +187,26 @@ class CogTests(StoreCase, unittest.IsolatedAsyncioTestCase):
         self.guild = NS(id=1, me=NS(joined_at=None, guild_permissions=NS(view_audit_log=False)),
                         get_member=lambda _: None)
         self.cog = lb.MuteLeaderboard(NS(user=NS(id=99)), self.store)
+
+    async def test_running_job_first_page_is_included_in_public_footer(self):
+        since, _ = self.store.coverage(1)
+        at = since - 7 * 86400000
+        self.guild.me.guild_permissions.view_audit_log = True
+        self.store.begin(1, since)
+        running = asyncio.get_running_loop().create_future()
+        self.cog._jobs[1] = running
+
+        async def wait_for_page(*args, **kwargs):
+            self.store.page(1, 'audit', [replace(event(), at=at, after=at + MIN)], 1, False)
+            return set(), {running}
+
+        it = NS(guild=self.guild, response=NS(defer=AsyncMock()), followup=NS(send=AsyncMock()))
+        with patch.object(lb.asyncio, "wait", side_effect=wait_for_page):
+            await self.cog.leaderboard.callback(self.cog, it)
+        running.cancel()
+        card = it.followup.send.await_args.kwargs['embed']
+        self.assertIn(lb.utc(at).date().isoformat(), card.footer.text)
+        self.assertIn(i18n.t('muteleaderboard.status.running'), card.footer.text)
 
     async def test_permission_restored_single_job_and_public_command(self):
         calls = []

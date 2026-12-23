@@ -31,6 +31,7 @@
         "unknown_rule": "未知のルール"
     },
     "err": {
+        "escape_duration": "タイムアウト逃れのBAN期間が無効です。`escape_punish-duration` に `7d` などの期間を指定してください。永久BANには `0` を明示してください。",
         "action_source_invalid": "`action_source` は、ローカル / API / 両方のみを受け入れます。",
         "invalid_server_ids": "招待リンクではなくサーバー ID を入力してください。複数の ID はカンマ、スペース、改行で区切り、`clear` でリストを空にできます。",
         "server_ids_too_long": "サーバー ID のリストはカンマ区切りで 4000 文字以内にしてください。",

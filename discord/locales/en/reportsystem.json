@@ -7,6 +7,7 @@
         "blacklist_reporter": "Report permission revoked"
     },
     "btn": {
+        "retry_notice": "Resend notice only",
         "ai_suggestion": "Apply AI-suggested actions",
         "ban": "Ban",
         "kick": "Kick",
@@ -69,6 +70,19 @@
         "settings_hint": "Use /report settings to change these"
     },
     "msg": {
+        "handled": "This action is in progress or has already been handled.",
+        "action_failed": "The action could not be completed. Check the member and permissions.",
+        "notice_failed": "The action succeeded but the notice was not delivered. Resending only retries the notice.",
+        "notice_sent": "The moderation notice has been resent.",
+        "kicked": "Kicked {user}.",
+        "invalid_suggestion": "Invalid AI suggestion. Use a manual action instead.",
+        "no_valid_roles": "No valid report blacklist roles. Configure one first.",
+        "already_restricted": "The reporter already has a blacklist role.",
+        "roles_partial": "Assigned {applied}/{total} roles. Check permissions for the remaining roles.",
+        "roles_file": {
+            "one": "{count} role. See the attached list.",
+            "other": "{count} roles. See the attached list."
+        },
         "abuse_reason": "Report abuse",
         "ai_actions_done": "AI-suggested actions applied.",
         "ai_error": "Error:\n{error}",

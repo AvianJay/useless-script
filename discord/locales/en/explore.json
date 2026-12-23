@@ -32,7 +32,8 @@
         "skin_is_free": "This skin is free, no need to buy it",
         "skin_not_owned": "You don't own this skin yet",
         "status_needs_enabled": "Enable this server's Explore space first.",
-        "status_send_failed": "I couldn't send a message in {channel}. Please check the channel permissions.",
+        "save_failed": "I couldn't save the setting. Please try again later.",
+        "status_send_failed": "I couldn't post or save the status message in {channel}. Check the channel permissions and try again later.",
         "unknown_quest": "Unknown quest"
     },
     "msg": {

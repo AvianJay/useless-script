@@ -20,20 +20,17 @@ def _ping_flavor(stage: int) -> list[str]:
             for i in range(1, PING_FLAVOR_COUNTS[stage] + 1)]
 
 usercache = ExpiringDict(180)
+_pending_tips = set()
 
 def get_prefix(guild: Optional[discord.Guild]) -> str:
+    default = str(config("prefix", "!") or "!")
     if guild is None:
-        return config("prefix", "!")
-    guild_id = str(guild.id)
-    return get_server_config(guild_id, "custom_prefix", config("prefix", "!"))
+        return default
+    value = get_server_config(str(guild.id), "custom_prefix", default)
+    return str(value) if value is not None and str(value).strip() else default
 
 async def determine_prefix(bot, message):
-    guild = message.guild
-    if guild:
-        guild_id = str(guild.id)
-        prefix = get_server_config(guild_id, "custom_prefix", config("prefix", "!"))
-        return str(prefix)
-    return str(config("prefix", "!"))
+    return get_prefix(message.guild)
 
 class DontRemindMeProfixView(i18n.I18nView):
     def __init__(self):
@@ -41,13 +38,15 @@ class DontRemindMeProfixView(i18n.I18nView):
 
     @discord.ui.button(label=i18n.K("customprefix.btn.dont_remind"), style=discord.ButtonStyle.secondary, custom_id="dont_remind_prefix")
     async def dont_remind_prefix(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not set_user_data(interaction.guild.id if interaction.guild else 0, interaction.user.id, "dont_remind_prefix", True):
+            await interaction.response.send_message(t("common.err.generic"), ephemeral=True)
+            return
         embed = discord.Embed(
             title=t("customprefix.remind_off.title"),
             description=t("customprefix.remind_off.desc"),
             color=discord.Color.green()
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
-        set_user_data(interaction.guild.id if interaction.guild else 0, interaction.user.id, "dont_remind_prefix", True)
 
 
 class CustomPrefix(commands.Cog):
@@ -74,12 +73,15 @@ class CustomPrefix(commands.Cog):
         """
         await asyncio.sleep(.5)  # wait for on_message to finish
         guild_id = str(ctx.guild.id)
+        if prefix is not None and not prefix.strip():
+            prefix = None
+        if not set_server_config(guild_id, "custom_prefix", prefix):
+            await ctx.send(t("common.err.generic"))
+            return
         if prefix is None:
-            set_server_config(guild_id, "custom_prefix", config("prefix", "!"))
-            await ctx.send(t("customprefix.msg.reset", prefix=config("prefix", "!")))
+            await ctx.send(t("customprefix.msg.reset", prefix=get_prefix(None)))
             log(f"Reset prefix for guild {ctx.guild} ({guild_id}) to the default", module_name="CustomPrefix", user=ctx.author, guild=ctx.guild)
         else:
-            set_server_config(guild_id, "custom_prefix", prefix)
             await ctx.send(t("customprefix.msg.set", prefix=prefix))
             log(f"Set prefix for guild {ctx.guild} ({guild_id}) to `{prefix}`", module_name="CustomPrefix", user=ctx.author, guild=ctx.guild)
     
@@ -93,25 +95,28 @@ class CustomPrefix(commands.Cog):
             await self._on_message_impl(message)
 
     async def _on_message_impl(self, message):
-        prefix = get_server_config(str(message.guild.id), "custom_prefix", config("prefix", "!"))
-        curr_prefix = config("prefix", "!")
-        if message.content.startswith(curr_prefix) and prefix != curr_prefix and prefix:
-            # tip user about custom prefix, but rate-limit per user to avoid spam
+        prefix = get_prefix(message.guild)
+        if message.content.startswith(get_prefix(None)) and not message.content.startswith(prefix):
+            cache_key = ("prefix_tip", message.guild.id, message.author.id)
+            if cache_key in _pending_tips:
+                return
             if get_user_data(message.guild.id, message.author.id, "dont_remind_prefix", False):
                 return
-            cache_key = ("prefix_tip", message.author.id)
             try:
                 _ = usercache[cache_key]
             except KeyError:
-                await message.channel.send(t("customprefix.msg.tip", prefix=prefix), view=DontRemindMeProfixView())
-                usercache[cache_key] = 0
+                _pending_tips.add(cache_key)
+                try:
+                    await message.channel.send(t("customprefix.msg.tip", prefix=prefix), view=DontRemindMeProfixView())
+                    usercache[cache_key] = 0
+                finally:
+                    _pending_tips.discard(cache_key)
         if message.content == bot.user.mention:
             try:
                 pingcount = usercache[message.author.id]
             except KeyError:
                 pingcount = 0
             if pingcount < 3:
-                prefix = await determine_prefix(self.bot, message)
                 await message.channel.send(t("customprefix.msg.mention_reply", prefix=prefix))
             elif pingcount in PING_FLAVOR_COUNTS:
                 msgs = _ping_flavor(pingcount)

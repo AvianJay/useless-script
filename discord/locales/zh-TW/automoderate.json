@@ -31,6 +31,7 @@
         "unknown_rule": "未知規則"
     },
     "err": {
+        "escape_duration": "逃避禁言的封禁時長無效。請先設定 `escape_punish-duration`，例如 `7d`；只有明確填入 `0` 才會永久封禁。",
         "action_source_invalid": "`action_source` 只接受 local / api / both。",
         "automod_detect_needs_channel": "AutoMod 偵測請先選擇通知頻道。",
         "boolean_expected": "`{setting}` 只接受是／否（true/false）。",

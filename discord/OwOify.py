@@ -2,6 +2,7 @@ from globalenv import bot
 import discord
 from discord import app_commands
 from discord.ext import commands
+import io
 import re
 import random
 from owoify import owoify
@@ -75,10 +76,9 @@ def owoify_chinese(text):
             "醬"
         ]
     }
-    for old, candidates in replacements.items():
-        if old in text:
-            # 這裡我們用正則或簡單 replace，隨機選一個
-            text = text.replace(old, random.choice(candidates))
+    # 長詞優先，替換結果不再重新交給短詞規則。
+    phrases = "|".join(map(re.escape, sorted(replacements, key=len, reverse=True)))
+    text = re.sub(phrases, lambda match: random.choice(replacements[match[0]]), text)
 
     # 口吃邏輯 (針對中文，split() 可能會切不開，建議直接對字串處理)
     if random.random() < 0.20:
@@ -92,6 +92,19 @@ def owoify_chinese(text):
         text = f"{text} {random.choice(suffixes)}"
     return text
 # i18n: skip-end
+
+
+def _reply_payload(author, text, *, english=False, footer=False):
+    converted = owoify(text) if english else owoify_chinese(text)
+    embed = discord.Embed(color=0xffc0cb)
+    embed.set_author(name=author.display_name, icon_url=author.display_avatar.url)
+    if footer:
+        embed.set_footer(text="owoify")
+    if len(converted) > 4096:
+        file = discord.File(io.BytesIO(converted.encode("utf-8")), filename="owoify.txt")
+        return {"embed": embed, "file": file}
+    embed.description = converted
+    return {"embed": embed}
 
 
 class OwOify(commands.Cog):
@@ -108,13 +121,7 @@ class OwOify(commands.Cog):
     @app_commands.command(name=app_commands.locale_str("owoify", i18n_key="cmd.owoify.owoify.name"), description=app_commands.locale_str("Make text cute!", i18n_key="cmd.owoify.owoify.desc"))
     @app_commands.describe(text=app_commands.locale_str("The text to cutify", i18n_key="cmd.owoify.owoify.param.text"), english=app_commands.locale_str("English version?", i18n_key="cmd.owoify.owoify.param.english"))
     async def owoify(self, interaction: discord.Interaction, text: str, english: bool = False):
-        if english:
-            owoified_text = owoify(text)
-        else:
-            owoified_text = owoify_chinese(text)
-        embed = discord.Embed(description=owoified_text, color=0xffc0cb)
-        embed.set_author(name=f"{interaction.user.display_name}", icon_url=interaction.user.display_avatar.url)
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(**_reply_payload(interaction.user, text, english=english))
     
     @commands.command(name="owoify", help="文字也能變可愛！", aliases=["owo"])  # i18n: skip (help= 在 import 期求值，待 PrettyHelpCommand 在地化)
     async def owoify_command(self, ctx: commands.Context, *, text: str = ""):
@@ -124,10 +131,9 @@ class OwOify(commands.Cog):
         --english: 使用英文版 owoify
         """
         author = ctx.author
-        english = False
-        if "--english" in text:
-            text = text.replace("--english", "").strip()
-            english = True
+        flag = re.match(r"^\s*--english(?:\s+|$)", text)
+        if flag:
+            text = text[flag.end():]
         if not text:
             if not ctx.message.reference:
                 await ctx.reply(t("owoify.err.no_text_provided"))
@@ -142,14 +148,7 @@ class OwOify(commands.Cog):
         if not text:
             await ctx.reply(t("owoify.err.reply_empty"))
             return
-        if english:
-            owoified_text = owoify(text)
-        else:
-            owoified_text = owoify_chinese(text)
-        embed = discord.Embed(description=owoified_text, color=0xffc0cb)
-        embed.set_author(name=f"{author.display_name}", icon_url=author.display_avatar.url)
-        embed.set_footer(text="owoify")
-        await ctx.reply(embed=embed)
+        await ctx.reply(**_reply_payload(author, text, english=bool(flag), footer=True))
         
     # content menu
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -158,10 +157,6 @@ class OwOify(commands.Cog):
         if not message.content:
             await interaction.response.send_message(t("owoify.err.message_empty"), ephemeral=True)
             return
-        owoified_text = owoify_chinese(message.content)
-        embed = discord.Embed(description=owoified_text, color=0xffc0cb)
-        embed.set_author(name=f"{message.author.display_name}", icon_url=message.author.display_avatar.url)
-        embed.set_footer(text="owoify")
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(**_reply_payload(message.author, message.content, footer=True))
 
 asyncio.run(bot.add_cog(OwOify(bot)))

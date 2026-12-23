@@ -167,7 +167,7 @@ Result: {action}}
 
 The default format is `{roc_year}{sequence:04d}` (Taiwan's ROC year plus a 4-digit sequence, e.g. `1150001`). Available fields are `{year}`, `{roc_year}` and `{sequence}`; `{sequence}` can be zero-padded with `:02d` to `:09d`, e.g. `CASE-{year}-{sequence:04d}`. The format must contain `{sequence}`. The sequence restarts at 1 every year (Taipei time).
 
-To pick the next number, I read up to 1000 recent messages in the notice channel, newest first, checking plain text plus embed titles, descriptions, fields, authors and footers. I match the current format first and also understand the legacy `裁判字號：1150001` style; a message containing several conflicting case IDs is skipped. It doesn't matter who posted the message, so other bots using the same format continue the sequence seamlessly. Only if nothing is found, I lack history permission, or the format doesn't match do I fall back to my own saved counter for the server.
+I check up to 1000 recent messages in the notice channel, newest first, including plain text and embed titles, descriptions, fields, authors and footers. I recognize the current format and the legacy `裁判字號：1150001` style regardless of who posted the notice. Messages with conflicting IDs are skipped. For the current year I take the higher of the latest readable sequence and my saved server counter, then add one. This prevents a deleted notice from rolling back the counter. If history is unavailable, I use the saved counter alone.
 
 > **Heads up:** different bots don't share a lock, so if several bots post notices at almost the same moment they can still read the same previous number and collide. If you truly need zero collisions, all bots have to share one database or lock service.
 

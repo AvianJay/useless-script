@@ -1076,7 +1076,7 @@ const AUTOMOD_FEATURES = [
     ]},
     { id: 'escape_punish', label: '🏃 ' + t('web.js.automod.escape'), desc: t('web.js.automod.escape_desc'), fields: [
         { key: 'punishment', label: t('web.js.automod.f_punishment'), type: 'select', options: [{ value: 'ban', label: t('web.js.automod.f_ban') }], default: 'ban' },
-        { key: 'duration', label: t('web.js.automod.f_duration'), type: 'string', default: '0' },
+        { key: 'duration', label: t('web.js.automod.f_duration'), type: 'string', default: '', placeholder: '7d' },
     ]},
     { id: 'too_many_h1', label: '📢 ' + t('web.js.automod.h1'), desc: t('web.js.automod.h1_desc'), fields: [
         { key: 'max_length', label: t('web.js.automod.f_max_length'), type: 'number', default: '20', min: 1 },
@@ -1378,6 +1378,8 @@ function buildAutomodConfigEditor(mod, s, value, channels) {
                 const datalist = document.createElement('datalist');
                 datalist.id = listId;
                 for (const suggestion of ACTION_INPUT_SUGGESTIONS) {
+                    if (['anti_raid', 'automod_detect', 'flagged_user', 'anti_voice_spam'].includes(feat.id)
+                            && !/^(ban|kick|mute|timeout|to|force_verify|send_mod_message|smm)\b/i.test(suggestion.value)) continue;
                     const option = document.createElement('option');
                     option.value = suggestion.value;
                     option.label = suggestion.label;

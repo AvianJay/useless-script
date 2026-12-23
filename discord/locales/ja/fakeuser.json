@@ -11,7 +11,9 @@
         "log_title": "偽ユーザーのアクションログ"
     },
     "err": {
-        "delay_needs_content": "遅延マーカーの後には、送信するメッセージ コンテンツを続ける必要があります。",
+        "audit_failed": "履歴またはログを一部保存できませんでした。メッセージを再送しないでください。",
+        "chunk_too_long": "各メッセージは 2,000 文字以内にしてください。",
+        "delay_needs_content": "遅延マーカーの前後に本文が必要です。",
         "delay_out_of_range": "遅延秒数は 0 ～ 2 である必要があります。",
         "empty_content": "メッセージの内容を空にすることはできません。",
         "filter_already_exists": "そのフィルターはすでに存在します。",
@@ -29,6 +31,7 @@
         "too_many_delays": "最大 2 つの遅延マーカー (合計 3 つのメッセージ) を使用できます。"
     },
     "msg": {
+        "incomplete": "送信が中断されました。全 {total} 通のうち {delivered} 通を確認しました。再送前にチャンネルを確認してください。",
         "blacklist_everyone_toggled": "誰もがあなたの偽ユーザー ブラックリストに {action} されています。",
         "blacklist_toggled": "{user} は、偽ユーザーのブラックリスト {action} になりました。",
         "confirm_mentions_prompt": "メッセージにはメンションが含まれており、多くの人に通知される可能性があります。本当に送信してもよろしいですか?",

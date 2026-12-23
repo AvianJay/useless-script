@@ -21,7 +21,7 @@
 每個偵測器的 `action` 都是一段動作字串，格式和「管理工具」的「動作指令字串」完全一樣（`delete`、`warn`、`mute 10m 原因`、`kick`、`ban 0 0 原因`、`smm`、`force_verify`……，用逗號串接最多 5 個）。不想背語法就用 `/automod action-builder` 拼，存之前先丟 `/automod check-action` 預覽。
 
 - 動作由我本人執行，所以我的身分組要比對象高，也要有對應的踢出、封禁、禁言、管理訊息權限。
-- 「標記用戶加入」和「語音房抽插」沒有訊息可刪，只能用 `ban`、`kick`、`mute`（`timeout`／`to`）、`force_verify`、`send_mod_message`（`smm`）。
+- 「標記用戶加入」、「語音房抽插」、「防突襲」和「原生 AutoMod 額外處分」沒有觸發訊息，只能用 `ban`、`kick`、`mute`（`timeout`／`to`）、`force_verify`、`send_mod_message`（`smm`）。
 - 沒設定 `action` 的偵測器會用下方表格寫的預設動作。
 
 ## 訊息類偵測器
@@ -30,7 +30,7 @@
 
 | 偵測器 | 抓什麼 | 主要設定（預設值） |
 | --- | --- | --- |
-| 防刷頻 `anti_spam` | 同一人在 `time_window` 秒內發的訊息裡，最新一則和前面至少 `max_messages - 1` 則一模一樣或相似度達標，也就是湊滿 `max_messages` 則就觸發，觸發後計數歸零 | `max_messages`（5）、`time_window`（30）、`similarity` 相似度門檻 0–100（75）；預設動作：禁言 10 分鐘並刪訊息警告 |
+| 防刷頻 `anti_spam` | 同一人在 `time_window` 秒內發的訊息裡，最新一則和前面至少 `max_messages - 1` 則一模一樣或相似度達標，也就是湊滿 `max_messages` 則就觸發，觸發後計數歸零 | `max_messages`（5）、`time_window`（30）、`similarity` 相似度門檻 1–100（75）；預設動作：禁言 10 分鐘並刪訊息警告 |
 | 表情符號過多 `too_many_emojis` | 一則訊息的表情（自訂表情＋Unicode emoji）超過上限 | `max_emojis`（10）；預設動作：`warn` |
 | 標題過多 `too_many_h1` | 所有 `# ` 開頭的大標題行，字數加總超過上限；自訂表情算 1 個字，`##` 以下的標題不算 | `max_length`（20）；預設動作：`warn` |
 | 邀請連結 `anti_invite_link` | 訊息含 `discord.gg/…`、`discord.com/invite/…` 或 `discordapp.com/invite/…` | 可分別允許本伺服器 `allow_current_server`（否）、其他指定伺服器 `allowed_server_ids`（空）及 Discord Activity 邀請 `allow_activity_invites`（否）。只要有一個邀請未獲允許或查不到，就會觸發處置；預設刪訊息並警告 |
@@ -54,7 +54,7 @@
 
 語音房抽插的 `detect_mode` 有兩種：`same_channel`（預設）只算同一個頻道的重複進入，正常換房不會中；`any_channel` 把全伺服器的語音進入合併計算，跨房跳也抓。管理員、機器人、「動態語音」的入口房和臨時房、伺服器的 AFK 頻道都不列入計算。`log_into_voice_channel` 開著時，處置成功後我會在那個語音頻道的文字聊天室貼一則通知，讓房裡的人知道剛剛發生什麼事。
 
-> **小提醒：**逃避責任懲處靠我看到的禁言紀錄判斷，我離線期間發生的禁言抓不到。
+> **小提醒：**啟用前請先明確設定封禁時長。逃避責任懲處需要「檢視稽核紀錄」權限，且本次入會的禁言紀錄必須和離開時的狀態相符。若查到管理員移除、無法查核或時長無效，就不會自動封禁。離線期間發生的禁言無法補判。
 
 ## AutoMod 偵測 automod_detect
 

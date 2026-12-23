@@ -237,13 +237,19 @@ def _flush_metrics_at_exit() -> None:
 atexit.register(_flush_metrics_at_exit)
 
 
-def _metrics_session_start(user_id: int, platform: str) -> None:
+def _metrics_session_start(user_id: int, platform: str, connected_at: float | None = None) -> None:
     """Runs off the event loop: counts a session start and updates the last-active day."""
     try:
-        last_seen = get_user_data(0, user_id, explore_metrics.LAST_SEEN_DAY_KEY, None)
-        today = explore_metrics.record_session_start(_metrics, platform, last_seen)
-        if last_seen != today:
-            set_user_data(0, user_id, explore_metrics.LAST_SEEN_DAY_KEY, today)
+        at = datetime.datetime.fromtimestamp(connected_at, datetime.timezone.utc) if connected_at is not None else None
+        day = explore_metrics.today_key(at)
+        key = explore_metrics.LAST_SEEN_DAY_KEY
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            last_seen = read_user_value(conn, 0, user_id, key)
+            # A delayed connection from yesterday must never move the date backwards.
+            if explore_metrics.bucket_return_gap(last_seen, day) != "same_day":
+                write_user_value(conn, 0, user_id, key, day)
+        explore_metrics.record_session_start(_metrics, platform, last_seen, day=day)
     except Exception as exc:
         log(f"Explore metrics session_start failed: {exc}", level=logging.DEBUG, module_name="Explore")
 
@@ -267,7 +273,7 @@ def _metrics_switch_map(sess: dict | None, map_id) -> None:
     if previous_map == map_id:
         return
     since = sess.get("metrics_map_since")
-    if previous_map is not None and since:
+    if previous_map is not None and since is not None:
         explore_metrics.record_map_dwell(_metrics, previous_map, now - since)
     sess["metrics_map_id"] = map_id
     sess["metrics_map_since"] = now if map_id is not None else None
@@ -278,6 +284,9 @@ def _metrics_session_end(sess: dict | None) -> None:
         return
     try:
         _metrics_switch_map(sess, None)
+        # Extend deduplication from disconnect, including after long visits.
+        if sess.get("metrics_visit_id"):
+            _metrics.remember_visit(sess["metrics_visit_id"])
         connected_at = sess.get("connected_at")
         if connected_at:
             explore_metrics.record_session_end(_metrics, sess.get("platform"), time.time() - connected_at)
@@ -1059,6 +1068,10 @@ async def _evict_from_space(sid: str, guild_id: str, error: dict) -> bool:
         sess = socket_sessions.get(sid)
         if not sess or str(sess.get("guild_id") or "") != str(guild_id):
             return False
+        if sess.get("join_target") == guild_id:
+            sess["navigation"] += 1
+            sess["join_target"] = None
+        _metrics_switch_map(sess, None)
         sess["guild_id"] = None
         uid = str(sess.get("user_id"))
         in_music_room = str(sess.get("music_guild_id") or "") == str(guild_id)
@@ -4940,6 +4953,7 @@ async def connect(sid, environ, auth):
         return False
 
     platform = explore_metrics.normalize_platform(auth.get("platform") if isinstance(auth, dict) else None)
+    connected_at = time.time()
     with _session_lock:
         socket_sessions[sid] = {
             "user_id": str(entry["user_id"]),
@@ -4950,11 +4964,12 @@ async def connect(sid, environ, auth):
             "guild_ids": [str(x) for x in (entry.get("guild_ids") or [])],
             "instance_id": entry.get("instance_id"),
             "platform": platform,
-            "connected_at": time.time(),
+            "connected_at": connected_at,
         }
     try:
-        # Two small SQLite calls; keep them off the event loop and never block the handshake.
-        asyncio.get_running_loop().run_in_executor(None, _metrics_session_start, int(entry["user_id"]), platform)
+        asyncio.get_running_loop().run_in_executor(
+            None, _metrics_session_start, int(entry["user_id"]), platform, connected_at,
+        )
     except Exception:
         pass
     _ensure_background_tasks()
@@ -4981,6 +4996,20 @@ async def disconnect(sid):
         log(f"User {sess.get('username','Unknown')} ({uid}) disconnected (sid={sid})", module_name="Explore")
 
 
+def _begin_navigation(sess, target):
+    # Stamp the intent before the first await. Slow membership lookups run in
+    # parallel, but only the latest intent may commit a room transition.
+    sess["navigation"] = sess.get("navigation", 0) + 1
+    sess["join_target"] = target
+    if "navigation_lock" not in sess:
+        sess["navigation_lock"] = asyncio.Lock()
+    return sess["navigation"]
+
+
+def _current_navigation(sid, sess, revision):
+    return _get_socket_session(sid) is sess and sess["navigation"] == revision
+
+
 @sio.on("join")
 async def on_join(sid, data=None):
     sess = _get_socket_session(sid)
@@ -4990,18 +5019,23 @@ async def on_join(sid, data=None):
 
     payload = data or {}
     guild_id = str(payload.get("guild_id") or "world")
-    map_id = _parse_optional_int(payload.get("map_id"))
-    x = _parse_optional_int(payload.get("x"))
-    y = _parse_optional_int(payload.get("y"))
-    direction = _parse_optional_int(payload.get("direction"))
-    move_speed = payload.get("moveSpeed")
-    move_frequency = payload.get("moveFrequency")
+    revision = _begin_navigation(sess, guild_id)
+    try:
+        await _prepare_join(sid, sess, revision, guild_id, payload)
+    finally:
+        if sess.get("navigation") == revision:
+            sess["join_target"] = None
 
+
+async def _prepare_join(sid, sess, revision, guild_id, payload):
     home_owner = home_owner_id(guild_id)
     allowed: set = set()
     if home_owner is not None:
         # 個人房間：主人，或和主人在同一個 Activity 裡的人（登入時向 Discord 確認過）
-        if not await asyncio.to_thread(can_enter_home, home_owner, sess["user_id"], sess.get("instance_id")):
+        can_enter = await asyncio.to_thread(can_enter_home, home_owner, sess["user_id"], sess.get("instance_id"))
+        if not _current_navigation(sid, sess, revision):
+            return
+        if not can_enter:
             await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
             return
     elif guild_id != "world":
@@ -5010,21 +5044,19 @@ async def on_join(sid, data=None):
         except Exception:
             server = None
         if not server or not server.get("enabled"):
-            await sio.emit("error", {"message": "Server not enabled"}, to=sid)
+            await sio.emit("error", {"message": "Server not enabled", "guild_id": guild_id}, to=sid)
             return
 
         # Refreshing membership calls the Discord API with a blocking HTTP client; run it in a
         # worker thread so one slow request cannot freeze the bot's event loop.
         allowed, verified = await asyncio.to_thread(_refresh_socket_membership, sid)
-        sess = _get_socket_session(sid)
-        if not sess:
-            return  # disconnected while the membership check was in flight
+        if not _current_navigation(sid, sess, revision):
+            return
         if not verified and (server.get("require_join") or not server.get("is_public")):
             # 查不到最新的伺服器清單時，舊清單可能已經過時（例如已經退出伺服器）。
             # 受限的空間改由 bot 查成員；還是查不出來就不放行。
             is_member, _member = await _lookup_guild_member(guild_id, sess["user_id"])
-            sess = _get_socket_session(sid)
-            if not sess:
+            if not _current_navigation(sid, sess, revision):
                 return
             if is_member is None:
                 await sio.emit("error", {"message": "Forbidden", "guild_id": guild_id}, to=sid)
@@ -5047,10 +5079,29 @@ async def on_join(sid, data=None):
         if str(guild_id) in allowed and _get_chat_bridge_channel(guild_id) is not None:
             # 有橋接頻道時先把成員放進快取：之後每則橋接訊息都用快取算玩家在頻道的權限
             await _lookup_guild_member(guild_id, sess["user_id"])
-            sess = _get_socket_session(sid)
-            if not sess:
+            if not _current_navigation(sid, sess, revision):
                 return
 
+    async with sess["navigation_lock"]:
+        if not _current_navigation(sid, sess, revision):
+            return
+        if not await _commit_join(sid, sess, revision, guild_id, payload, home_owner, allowed):
+            return
+
+    # Don't delay the next navigation on optional music/voice synchronization.
+    if _current_navigation(sid, sess, revision):
+        await _sync_space_music(guild_id, sid=sid, force=True)
+    if _current_navigation(sid, sess, revision):
+        await _sync_space_voice_safely(guild_id, sid=sid, force=True)
+
+
+async def _commit_join(sid, sess, revision, guild_id, payload, home_owner, allowed):
+    map_id = _parse_optional_int(payload.get("map_id"))
+    x = _parse_optional_int(payload.get("x"))
+    y = _parse_optional_int(payload.get("y"))
+    direction = _parse_optional_int(payload.get("direction"))
+    move_speed = payload.get("moveSpeed")
+    move_frequency = payload.get("moveFrequency")
     uid = sess["user_id"]
     username = sess.get("username", "Unknown")
     skin_id = get_user_skin(int(uid))
@@ -5062,22 +5113,24 @@ async def on_join(sid, data=None):
         with _session_lock:
             if socket_sessions.get(sid) is not sess or sess.get("guild_id") != previous_guild_id:
                 return
+            _metrics_switch_map(sess, None)
             sess["guild_id"] = None
         if _remove_user_from_space(previous_guild_id, uid):
             await sio.emit("user_left", {"guild_id": previous_guild_id, "user_id": uid}, room=previous_guild_id, skip_sid=sid)
             await _touch_visit_later(previous_guild_id, uid)
 
-    with _session_lock:
-        if socket_sessions.get(sid) is not sess or sess.get("guild_id") not in (None, guild_id):
-            return
+    if not _current_navigation(sid, sess, revision):
+        return
+    await sio.enter_room(sid, guild_id)
+    if not _current_navigation(sid, sess, revision):
+        if previous_guild_id != guild_id and _get_socket_session(sid) is sess:
+            await sio.leave_room(sid, guild_id)
+        return
+    with _session_lock, _presence_lock:
+        if socket_sessions.get(sid) is not sess:
+            return  # disconnected or left while enter_room was in flight
         sess["guild_id"] = guild_id
         _metrics_switch_map(sess, map_id)
-
-    await sio.enter_room(sid, guild_id)
-
-    with _session_lock, _presence_lock:
-        if socket_sessions.get(sid) is not sess or sess.get("guild_id") != guild_id:
-            return  # disconnected or left while enter_room was in flight
         space_presence.setdefault(guild_id, set()).add(uid)
         players = space_players.setdefault(guild_id, {})
         previous_state = players.get(uid, {})
@@ -5105,6 +5158,16 @@ async def on_join(sid, data=None):
         # Copy under the lock: a concurrent disconnect may delete players[uid] during the awaits below.
         me = dict(players[uid])
 
+    # Count a navigation once even if transport reconnects with a new sid.
+    visit_id = payload.get("visit_id")
+    first_visit = _metrics.remember_visit(visit_id)
+    sess["metrics_visit_id"] = visit_id if isinstance(visit_id, str) and len(visit_id) <= 64 else None
+    if first_visit and previous_guild_id != guild_id:
+        if home_owner is not None:
+            explore_metrics.record_home(_metrics, "enter_own" if str(uid) == home_owner else "enter_other")
+        elif guild_id != "world" and guild_id not in allowed:
+            explore_metrics.record_street(_metrics, "visit_other")
+
     await sio.emit("joined", {"guild_id": guild_id, "user_id": uid, "name": username, "skin_id": skin_id, "level": level, "map_id": map_id}, to=sid)
     await sio.emit("room_state", {"guild_id": guild_id, "players": snapshot_players}, to=sid)
     await sio.emit(
@@ -5131,27 +5194,16 @@ async def on_join(sid, data=None):
     # An empty list also clears messages that are no longer visible after reconnect.
     await sio.emit("chat_history", {"guild_id": guild_id, "messages": history}, to=sid)
 
-    # 自動風琴：每次進空間都告訴他現在的狀態（大廳不算，_sync_space_music 會略過）
-    await _sync_space_music(guild_id, sid=sid, force=True)
-    # 語音看板：有擺看板的空間，進來時告訴他現在誰在語音頻道
-    await _sync_space_voice_safely(guild_id, sid=sid, force=True)
-
-    if home_owner is not None:
-        # 個人房間：只記匿名的次數（自己的、別人的），不記誰來過
-        if previous_guild_id != guild_id:
-            explore_metrics.record_home(_metrics, "enter_own" if str(uid) == home_owner else "enter_other")
-    elif guild_id != "world":
+    if home_owner is None and guild_id != "world":
         # 最近來過的人：成員記名字，其他伺服器的訪客只記有來過（選擇不被列出的人不記）
         try:
             await asyncio.to_thread(record_space_visit, guild_id, uid, username, str(guild_id) in allowed)
         except Exception as exc:
             log(f"Explore visit record failed: {exc}", level=logging.WARNING, module_name="Explore")
-        # 跨伺服器拜訪的次數（匿名的每日計數；重連回同一個空間不算）
-        if str(guild_id) not in allowed and previous_guild_id != guild_id:
-            explore_metrics.record_street(_metrics, "visit_other")
         # 第一次去別的伺服器作客：旅人路標（已經有了就什麼都不做）
         if str(guild_id) not in allowed:
             await _award_souvenir(uid, SOUVENIR_TRAVELER)
+    return True
 
 
 @sio.on("leave")
@@ -5161,20 +5213,29 @@ async def on_leave(sid, data=None):
         await sio.emit("error", {"message": "Unauthorized"}, to=sid)
         return
 
-    guild_id = str((data or {}).get("guild_id") or sess.get("guild_id") or "world")
-    uid = sess.get("user_id")
-
-    await sio.leave_room(sid, guild_id)
-    with _session_lock:
-        if socket_sessions.get(sid) is not sess or sess.get("guild_id") != guild_id:
+    target = (data or {}).get("guild_id")
+    if target and str(target) != (sess.get("join_target") or sess.get("guild_id")):
+        # A leave for the previously displayed room cannot cancel a newer join.
+        return
+    revision = _begin_navigation(sess, None)
+    async with sess["navigation_lock"]:
+        if not _current_navigation(sid, sess, revision):
             return
-        sess["guild_id"] = None
-    removed = _remove_user_from_space(guild_id, str(uid))
-
-    await sio.emit("left", {"guild_id": guild_id, "user_id": uid}, to=sid)
-    if removed:
-        await sio.emit("user_left", {"guild_id": guild_id, "user_id": uid}, room=guild_id, skip_sid=sid)
-        await _touch_visit_later(guild_id, uid)
+        guild_id = _socket_room(sess)
+        if not guild_id or (target and str(target) != guild_id):
+            return
+        uid = sess.get("user_id")
+        await sio.leave_room(sid, guild_id)
+        with _session_lock:
+            if socket_sessions.get(sid) is not sess or sess.get("guild_id") != guild_id:
+                return
+            _metrics_switch_map(sess, None)
+            sess["guild_id"] = None
+        removed = _remove_user_from_space(guild_id, str(uid))
+        await sio.emit("left", {"guild_id": guild_id, "user_id": uid}, to=sid)
+        if removed:
+            await sio.emit("user_left", {"guild_id": guild_id, "user_id": uid}, room=guild_id, skip_sid=sid)
+            await _touch_visit_later(guild_id, uid)
 
 
 # Largest RMMZ map is 256x256; anything far outside is a broken or hostile client.
@@ -6166,6 +6227,22 @@ STATUS_MESSAGE_LIST_LIMIT = 15
 STATUS_MESSAGE_COLOR = 0x5CA9FF
 _status_message_targets: dict[str, dict] | None = None  # guild_id -> 設定；None 代表還沒從資料庫讀
 _status_message_load_lock = threading.Lock()
+_announcement_locks = WeakValueDictionary()
+
+
+def _announcement_lock(guild_id, key: str) -> asyncio.Lock:
+    return _announcement_locks.setdefault((str(guild_id), key), asyncio.Lock())
+
+
+async def _save_announcement_config(guild_id, key, entry) -> bool:
+    try:
+        if await asyncio.to_thread(set_server_config, int(guild_id), key, entry):
+            return True
+    except Exception as error:
+        log(f"Explore {key} write failed: {type(error).__name__}", level=logging.WARNING, module_name="Explore")
+        return False
+    log(f"Explore {key} write failed", level=logging.WARNING, module_name="Explore")
+    return False
 
 
 def _load_status_message_targets() -> dict[str, dict]:
@@ -6364,54 +6441,80 @@ async def _status_message_render(guild) -> tuple[dict, discord.Embed, StatusMess
         return snapshot, _status_message_embed(snapshot), StatusMessageView()
 
 
-async def _save_status_message_target(guild_id, entry: dict | None) -> None:
+async def _save_status_message_target(guild_id, entry: dict | None) -> bool:
     gid = str(guild_id)
     targets = await asyncio.to_thread(_load_status_message_targets)
+    if not await _save_announcement_config(gid, STATUS_MESSAGE_CONFIG_KEY, entry):
+        return False
     if entry is None:
         targets.pop(gid, None)
     else:
         targets[gid] = dict(entry)
-    await asyncio.to_thread(set_server_config, int(gid), STATUS_MESSAGE_CONFIG_KEY, dict(entry) if entry else None)
+    return True
 
 
-async def _delete_status_message(guild_id) -> None:
-    """刪掉目前的狀態訊息並關掉（找不到訊息也沒關係）。"""
-    gid = str(guild_id)
-    targets = await asyncio.to_thread(_load_status_message_targets)
-    entry = targets.get(gid)
-    if entry is None:
-        return
-    await _save_status_message_target(gid, None)
-    channel = bot.get_channel(int(entry["channel_id"]))
+async def _remove_status_post(gid, entry, channel=None) -> None:
+    if channel is None:
+        channel = bot.get_channel(int(entry["channel_id"]))
     if channel is None:
         return
     try:
         await channel.get_partial_message(int(entry["message_id"])).delete()
     except discord.NotFound:
         pass
-    except (discord.Forbidden, discord.HTTPException) as e:
-        log(f"Explore status message delete failed for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+    except (discord.HTTPException, OSError) as e:
+        log(f"Explore status delete failed for guild {gid}: {type(e).__name__}", level=logging.WARNING, module_name="Explore")
+
+
+async def _delete_status_message(guild_id) -> bool:
+    """Only retire the old post after its removal from storage has committed."""
+    gid = str(guild_id)
+    async with _announcement_lock(gid, STATUS_MESSAGE_CONFIG_KEY):
+        targets = await asyncio.to_thread(_load_status_message_targets)
+        entry = targets.get(gid)
+        if entry is None:
+            return True
+        if not await _save_status_message_target(gid, None):
+            return False
+        await _remove_status_post(gid, entry)
+        return True
 
 
 async def post_status_message(guild, channel) -> bool:
-    """在頻道貼一則新的狀態訊息（原本那則會先刪掉）。失敗時回傳 False，設定不變。"""
+    """Keep the previous destination until the new post is durably tracked."""
+    async with _announcement_lock(guild.id, STATUS_MESSAGE_CONFIG_KEY):
+        return await _post_status_message_locked(guild, channel)
+
+
+async def _post_status_message_locked(guild, channel) -> bool:
+    targets = await asyncio.to_thread(_load_status_message_targets)
+    previous = targets.get(str(guild.id))
     snapshot, embed, view = await _status_message_render(guild)
     try:
         message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
     except (discord.Forbidden, discord.HTTPException) as e:
         log(f"Explore status message send failed for guild {guild.id}: {e}", level=logging.WARNING, module_name="Explore")
         return False
-    await _delete_status_message(guild.id)
-    await _save_status_message_target(guild.id, {
+    entry = {
         "channel_id": str(channel.id),
         "message_id": str(message.id),
         "digest": _status_message_digest(snapshot),
-    })
+    }
+    if not await _save_status_message_target(guild.id, entry):
+        await _remove_status_post(guild.id, entry, channel)
+        return False
+    if previous:
+        await _remove_status_post(guild.id, previous)
     return True
 
 
 async def refresh_status_message(guild_id, force: bool = False) -> None:
     """內容變了就編輯那則狀態訊息。訊息或頻道不見了就關掉；沒有權限時等內容再變才重試。"""
+    async with _announcement_lock(guild_id, STATUS_MESSAGE_CONFIG_KEY):
+        await _refresh_status_message_locked(guild_id, force)
+
+
+async def _refresh_status_message_locked(guild_id, force: bool) -> None:
     gid = str(guild_id)
     targets = await asyncio.to_thread(_load_status_message_targets)
     entry = targets.get(gid)
@@ -6650,29 +6753,42 @@ async def run_weekly_recap(guild_id, entry: dict, now: float | None = None) -> s
     guild = bot.get_guild(int(gid))
     if guild is None:
         return "missing"  # bot 不在這個伺服器（或還沒載入）：設定先留著
-    result = due
+    # Render outside the lock: a slow snapshot must not prevent an admin from
+    # disabling the recap or switching its channel before the post goes out.
     if due == "send":
         stored, embed = await _weekly_recap_render(guild, entry, now)
-        channel = guild.get_channel(int(entry["channel_id"]))
-        if channel is None:
-            log(f"Explore weekly recap channel for guild {gid} is gone; turning it off", module_name="Explore")
-            await asyncio.to_thread(set_server_config, int(gid), WEEKLY_RECAP_CONFIG_KEY, None)
-            explore_metrics.record_weekly_recap(_metrics, "gone")
-            return "gone"
-        if not stored["enabled"]:
-            result = "disabled"
-        elif weekly_recap_is_empty(stored):
-            result = "empty"
-        else:
+        baseline = stored["baseline"]
+    else:
+        baseline = await asyncio.to_thread(_weekly_recap_baseline, gid, now)
+
+    async with _announcement_lock(gid, WEEKLY_RECAP_CONFIG_KEY):
+        current = await asyncio.to_thread(get_server_config, int(gid), WEEKLY_RECAP_CONFIG_KEY, None)
+        if current != entry:
+            return "wait"
+        result = due
+        if due == "send":
+            channel = guild.get_channel(int(entry["channel_id"]))
+            if channel is None:
+                log(f"Explore weekly recap channel for guild {gid} is gone; turning it off", module_name="Explore")
+                result = "gone"
+            elif not stored["enabled"]:
+                result = "disabled"
+            elif weekly_recap_is_empty(stored):
+                result = "empty"
+
+        # The existing policy is one attempt per week even on delivery failure.
+        # Commit its boundary before sending: a failed write can be retried by the
+        # next tick, and there's no second write after sending that could replay it.
+        next_entry = None if result == "gone" else {"channel_id": str(entry["channel_id"]), **baseline}
+        if not await _save_announcement_config(gid, WEEKLY_RECAP_CONFIG_KEY, next_entry):
+            return "failed"
+        if result == "send":
             try:
                 await channel.send(embed=embed, view=StatusMessageView(), allowed_mentions=discord.AllowedMentions.none())
                 result = "sent"
-            except (discord.Forbidden, discord.HTTPException) as e:
-                log(f"Explore weekly recap send failed for guild {gid}: {e}", level=logging.WARNING, module_name="Explore")
+            except (discord.HTTPException, OSError) as e:
+                log(f"Explore weekly recap send failed for guild {gid}: {type(e).__name__}", level=logging.WARNING, module_name="Explore")
                 result = "failed"
-    # 不論有沒有貼，下一週都從現在算起（同一週不會重貼，也不會把兩週加在一起）
-    baseline = await asyncio.to_thread(_weekly_recap_baseline, gid, now)
-    await asyncio.to_thread(set_server_config, int(gid), WEEKLY_RECAP_CONFIG_KEY, {"channel_id": str(entry["channel_id"]), **baseline})
     explore_metrics.record_weekly_recap(_metrics, result)
     return result
 
@@ -6868,7 +6984,9 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
 
         if channel is None:
             await interaction.response.defer()
-            await _delete_status_message(guild.id)
+            if not await _delete_status_message(guild.id):
+                await interaction.followup.send(t("explore.err.save_failed"), ephemeral=True)
+                return
             await interaction.followup.send(t("explore.msg.status_message_disabled"))
             return
 
@@ -6906,25 +7024,19 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
             await interaction.response.send_message(t("explore.err.guild_only"), ephemeral=True)
             return
         guild = interaction.guild
-        current = await asyncio.to_thread(get_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
-        current = current if isinstance(current, dict) else {}
-
         if preview:
             # 只給下指令的人看（用伺服器的語言，和貼出去的一樣）；不改設定
             await interaction.response.defer(ephemeral=True)
+            current = await asyncio.to_thread(get_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
+            current = current if isinstance(current, dict) else {}
             _stored, embed = await _weekly_recap_render(guild, current, time.time())
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        if channel is None:
-            await asyncio.to_thread(set_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
-            await interaction.response.send_message(t("explore.msg.weekly_recap_disabled"))
-            return
-
-        if not get_explore_server(guild.id).get("enabled"):
+        if channel is not None and not get_explore_server(guild.id).get("enabled"):
             await interaction.response.send_message(t("explore.err.status_needs_enabled"), ephemeral=True)
             return
-        bot_member = _get_explore_bot_member(guild)
+        bot_member = _get_explore_bot_member(guild) if channel is not None else None
         if bot_member is not None:
             perms = channel.permissions_for(bot_member)
             if not (perms.view_channel and perms.send_messages and perms.embed_links):
@@ -6934,14 +7046,25 @@ class ExplorerCommands(commands.GroupCog, name=app_commands.locale_str("explore-
                 )
                 return
 
-        now = time.time()
-        if current.get("channel_id"):
-            entry = {**current, "channel_id": str(channel.id)}  # 只換頻道：這一週照樣從上次算起
-        else:
-            entry = {"channel_id": str(channel.id), **await asyncio.to_thread(_weekly_recap_baseline, guild.id, now)}
-        await asyncio.to_thread(set_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, entry)
+        await interaction.response.defer()
+        async with _announcement_lock(guild.id, WEEKLY_RECAP_CONFIG_KEY):
+            now = time.time()
+            entry = None
+            if channel is not None:
+                current = await asyncio.to_thread(get_server_config, guild.id, WEEKLY_RECAP_CONFIG_KEY, None)
+                if isinstance(current, dict) and current.get("channel_id"):
+                    entry = {**current, "channel_id": str(channel.id)}
+                else:
+                    entry = {"channel_id": str(channel.id), **await asyncio.to_thread(_weekly_recap_baseline, guild.id, now)}
+            saved = await _save_announcement_config(guild.id, WEEKLY_RECAP_CONFIG_KEY, entry)
+        if not saved:
+            await interaction.followup.send(t("explore.err.save_failed"), ephemeral=True)
+            return
+        if channel is None:
+            await interaction.followup.send(t("explore.msg.weekly_recap_disabled"))
+            return
         next_at = weekly_recap_boundary(now) + WEEKLY_RECAP_PERIOD_SECONDS
-        await interaction.response.send_message(
+        await interaction.followup.send(
             t("explore.msg.weekly_recap_set", channel=channel.mention, time=f"<t:{int(next_at)}:F>")
         )
 

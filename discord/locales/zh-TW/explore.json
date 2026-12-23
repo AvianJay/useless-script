@@ -32,7 +32,8 @@
         "skin_is_free": "這個皮膚是免費的,不用買",
         "skin_not_owned": "你還沒擁有這個皮膚",
         "status_needs_enabled": "請先啟用本伺服器的探索空間。",
-        "status_send_failed": "沒辦法在 {channel} 發送訊息，請確認頻道權限。",
+        "save_failed": "無法儲存設定，請稍後再試。",
+        "status_send_failed": "無法在 {channel} 建立或儲存狀態訊息。請確認頻道權限，稍後再試。",
         "unknown_quest": "未知的任務"
     },
     "msg": {

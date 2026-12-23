@@ -46,7 +46,7 @@ The AI only reads text. Images and attachments aren't analyzed, just listed as U
 
 | Button | Permission needed | Description |
 | --- | --- | --- |
-| Apply AI-suggested actions | Ban Members | Runs every action the AI suggested and posts a punishment notice marked as AI-suggested. Hidden if the AI had no suggestions |
+| Apply AI-suggested actions | Ban Members and the permission required for the action | Applies one valid suggestion and posts a notice only after success. Use manual actions for missing, invalid or multiple suggestions |
 | Ban | Ban Members | Enter a reason, how much message history to delete, and a ban duration (empty = permanent) |
 | Kick | Kick Members | Kick after entering a reason |
 | Mute | Timeout Members | Enter a duration (e.g. `30m`, `1h`, `1d`) and a reason |
@@ -55,5 +55,7 @@ The AI only reads text. Images and attachments aren't analyzed, just listed as U
 | Reject report | Manage Messages | DMs the reporter that their report was rejected, with your reason |
 
 Even if someone can see the report channel, pressing a button without the matching permission just gets them refused. Ban, kick, mute and revoking rights all post a punishment notice to the moderation notice channel, including the first line of the reported message under a spoiler. For the notice format and case IDs, see "Moderation Tools".
+
+Each card can be resolved once by a punishment or rejection. Revoking report rights is separate. If only the notice failed, use **Resend notice only** rather than repeating the punishment. Long histories and role lists are attached as text files.
 
 > **Heads up:** after I restart, the buttons on old report cards stop working. Handle those by hand with `/ban`, `/timeout` and friends.

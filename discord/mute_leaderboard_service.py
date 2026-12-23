@@ -70,7 +70,8 @@ def transitions(observations):
         bucket = event.at // MATCH_MS
         matches = [g for k in (bucket - 1, bucket, bucket + 1) for g in buckets.get(k, ())
                    if _compatible(g, event)]
-        if len(matches) > 1 and UNKNOWN not in (event.before, event.after):
+        native = event.channel in ('auto_audit', 'auto_live')
+        if len(matches) > 1 and (native or UNKNOWN not in (event.before, event.after)):
             # 同一期限快速解除又重設時，單看一筆會有兩個候選；兩邊都有完整、等長的
             # 狀態序列才依各自順序一對一配對，不讓較晚到達的 gateway 事件改寫實際時間。
             matches.sort(key=lambda g: (g[0].at, g[0].ref))
@@ -80,10 +81,18 @@ def transitions(observations):
                 e = ordered[i]
                 if e.channel != event.channel or e.at > latest:
                     break
-                if (e.before, e.after) == (event.before, event.after):
+                if native and e.issuer == event.issuer:
+                    series.append(e)
+                    if len(series) == len(matches):
+                        break
+                elif not native and (e.before, e.after) == (event.before, event.after):
                     series.append(e)
             if len(series) == len(matches) and all(_compatible(g, e) for g, e in zip(matches, series)):
                 matches = matches[:1]
+            elif native:
+                # No complete sequence to align. Pair the closest compatible
+                # observation once instead of double-counting an unknown expiry.
+                matches = [min(matches, key=lambda g: abs(g[0].at - event.at))]
         if len(matches) == 1:
             matches[0].append(event)
         else:
@@ -123,13 +132,21 @@ def reduce_target(events, as_of):
         last = at
         active = until > at
         previous = before if observed_before or not active else until
-        if after == UNKNOWN:  # 原生 AutoMod 審核只確認執行，不證明時長
-            new = True
-            included = False
+        if after == UNKNOWN:  # 原生 AutoMod 審核只確認執行，不證明時長或解除
+            if not excluded:
+                count += 1
+                if actor is not None:
+                    actors[actor] += 1
+            # It must not truncate a separately verified interval.
+            continue
         elif after <= at:
             new = included = False
         else:
-            new = (not active or after != until) and (previous <= at or after > previous)
+            # An explicit clear -> timeout is a fresh start, even if a missed
+            # release left us replaying exactly the same expiry.
+            new = (observed_before and before == CLEAR) or (
+                (not active or after != until) and (previous <= at or after > previous)
+            )
             if excluded:
                 included = False
             elif new:
@@ -170,6 +187,7 @@ class MuteStore:
                     at INTEGER NOT NULL, prior INTEGER NOT NULL, expiry INTEGER NOT NULL,
                     channel TEXT NOT NULL, actor INTEGER, issuer INTEGER, source TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS mute_by_target ON mute_observations(guild, target, at);
+                CREATE INDEX IF NOT EXISTS mute_by_time ON mute_observations(guild, at);
                 CREATE TABLE IF NOT EXISTS mute_install (
                     id INTEGER PRIMARY KEY CHECK (id=1), since INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS mute_backfill (
@@ -185,10 +203,18 @@ class MuteStore:
 
     def coverage(self, guild, joined_at=0):
         with closing(self.connect()) as conn:
-            since = max(conn.execute('SELECT since FROM mute_install WHERE id=1').fetchone()[0], joined_at)
-            row = conn.execute('SELECT MIN(since), SUM(done) FROM mute_backfill WHERE guild=?', (guild,)).fetchone()
-            complete = row[1] == 2
-            return min(since, row[0]) if complete else since, complete
+            return self._coverage_in(conn, guild, joined_at)
+
+    @staticmethod
+    def _coverage_in(conn, guild, joined_at):
+        since = max(conn.execute('SELECT since FROM mute_install WHERE id=1').fetchone()[0], joined_at)
+        row = conn.execute('SELECT MIN(since), SUM(done) FROM mute_backfill WHERE guild=?', (guild,)).fetchone()
+        if row[1] == 2:
+            return min(since, row[0]), True
+        earliest = conn.execute(
+            'SELECT MIN(at) FROM mute_observations WHERE guild=?', (guild,)
+        ).fetchone()[0]
+        return (min(since, earliest) if earliest is not None else since), False
 
     def begin(self, guild, at):
         with closing(self.connect()) as conn, conn:
@@ -204,8 +230,14 @@ class MuteStore:
                          (cursor, int(done), guild, stream))
 
     def ranking(self, guild, metric, as_of):
+        return self.ranking_snapshot(guild, metric, as_of)[0]
+
+    def ranking_snapshot(self, guild, metric, as_of, joined_at=0):
+        """Use the same read snapshot for the footer and partially imported rows."""
         scores = Counter()
         with closing(self.connect()) as conn:
+            conn.execute('BEGIN')
+            coverage = self._coverage_in(conn, guild, joined_at)
             rows = conn.execute('''SELECT ref,guild,target,at,prior,expiry,channel,actor,issuer,source
                                    FROM mute_observations WHERE guild=? ORDER BY target,at''', (guild,))
             for target, observations in groupby((Observation(*r) for r in rows), key=lambda e: e.target):
@@ -216,4 +248,4 @@ class MuteStore:
                     score = duration if metric == 'duration' else count
                     if score:
                         scores[target] = score
-        return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:10]
+        return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:10], coverage

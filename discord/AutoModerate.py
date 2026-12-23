@@ -20,6 +20,7 @@ from contextlib import closing
 import i18n
 from automod_invites import INVITE_ALLOW_FLAGS, AllowedServerIdsModal, format_allowed_server_ids, parse_allowed_server_ids
 from i18n import t, t_enum
+from panel_values import AUTOMOD_LIMITS, MESSAGELESS_ACTION_FEATURES, automod_number
 
 
 BLACKLIST_API_URL = "https://kurokusa.nkhost.dev/api/v1/blacklist?status=1"
@@ -32,6 +33,7 @@ ANTI_VOICE_SPAM_DETECT_MODES = {"same_channel", "any_channel"}
 if "Moderate" in modules:
     import Moderate
 else:
+    Moderate = None
     log("Moderate module not found", level=logging.ERROR, module_name="AutoModerate")
 
 
@@ -154,8 +156,6 @@ AUTOMOD_IGNORE_CHANNEL_TYPES = {
 AUTOMOD_MAX_WIZARD_SELECTS = 4
 # 需要以布林值儲存的設定欄位（而非字串）
 AUTOMOD_BOOLEAN_SETTINGS = {*INVITE_ALLOW_FLAGS, "log_into_voice_channel"}
-# 處置在「沒有觸發訊息」的情境下執行的功能，必須用 analyze_member_join_action 驗證
-MESSAGELESS_ACTION_FEATURES = {"flagged_user", "anti_voice_spam"}
 
 # 舊版詐騙陷阱預設動作寫成 `ban {user} 5s 12h ...`：{user} 落在時長位置，
 # 解析後變成「永久封禁、不刪訊息」。快速設定精靈曾把這個預設值存進伺服器設定，
@@ -295,20 +295,25 @@ def _load_local_flagged_records(
     if match_mode == "active":
         query += " AND f.flagged_role = 1"
 
+    ids = sorted(user_ids) if user_ids is not None else None
+    if ids == []:
+        return {}
     records: dict[int, list[dict]] = {}
     with closing(sqlite3.connect(database_file)) as conn:
         conn.row_factory = sqlite3.Row
-        with closing(conn.execute(query, params)) as cursor:
-            for row in cursor:
-                user_id = int(row["user_id"])
-                if user_ids is not None and user_id not in user_ids:
-                    continue
-                records.setdefault(user_id, []).append({
-                    "guild_id": row["guild_id"],
-                    "guild_name": row["name"] or t("automoderate.unknown_guild"),
-                    "flagged_at": str(row["flagged_at"]),
-                    "flagged_role": bool(row["flagged_role"]),
-                })
+        # Keep each query below the bind-variable limit. The composite
+        # (user_id, guild_id) index now also serves a single member join.
+        for offset in range(0, len(ids) if ids is not None else 1, 500):
+            chunk = ids[offset:offset + 500] if ids is not None else []
+            clause = f" AND f.user_id IN ({','.join('?' for _ in chunk)})" if chunk else ""
+            with closing(conn.execute(query + clause, [*params, *chunk])) as cursor:
+                for row in cursor:
+                    records.setdefault(int(row["user_id"]), []).append({
+                        "guild_id": row["guild_id"],
+                        "guild_name": row["name"] or t("automoderate.unknown_guild"),
+                        "flagged_at": str(row["flagged_at"]),
+                        "flagged_role": bool(row["flagged_role"]),
+                    })
     return records
 
 
@@ -394,17 +399,11 @@ def _is_ignored_channel(feature_config: dict, channel_id: int) -> bool:
     return channel_id in _normalize_channel_id_list(feature_config.get("ignore_channels"))
 
 
-def _automod_int(feature_config: dict, key: str, default: int, *, minimum: int = 1) -> int:
-    """讀取數值設定；設定值可能是管理員手打的字串，壞值一律退回預設。
-
-    這是必要的防禦：語音事件頻率極高，若讓 int() 拋 ValueError，
-    一個打錯的設定值會在每一個語音事件上重複爆炸。
-    """
-    try:
-        value = int(str(feature_config.get(key, default)).strip())
-    except (TypeError, ValueError):
-        return default
-    return value if value >= minimum else default
+async def _save_settings(interaction, guild_id, settings):
+    if set_server_config(guild_id, "automod", settings) is False:
+        await interaction.response.send_message(t("gettingstarted.err.save_failed"), ephemeral=True)
+        return False
+    return True
 
 
 def _dynamic_voice_channel_ids(guild_id: int) -> set[int]:
@@ -600,9 +599,20 @@ def build_action_preview_embed(analysis: dict, *, title: str | None = None, save
 
 async def do_action_str(action: str, guild: Optional[discord.Guild] = None, user: Optional[discord.Member] = None, message: Optional[discord.Message] = None):
     """AutoModerate wrapper：以機器人身份執行動作，委派給 Moderate.do_action_str。"""
-    # 以 bot 本身作為 moderator，讓 send_mod_message 能在自動處置中正常運作
+    if Moderate is None:
+        raise RuntimeError("Moderate unavailable")
+    if user is not None and message is None:
+        analysis = Moderate.analyze_member_join_action(action, guild.id)
+        if not analysis["valid"] or analysis["requires_confirmation"]:
+            raise ValueError("Invalid action without a triggering message")
     moderator = guild.me if guild else None
-    return await Moderate.do_action_str(action, guild=guild, user=user, message=message, moderator=moderator)
+    lines, status = await Moderate.do_action_str(
+        action, guild=guild, user=user, message=message, moderator=moderator, return_status=True,
+    )
+    # Existing listeners issue a success notice only on normal completion.
+    if user is not None and status != "success":
+        raise RuntimeError(f"Automod action {status}: {'; '.join(lines)}")
+    return lines
 
 
 def _action_presets() -> list[tuple[str, str]]:
@@ -949,7 +959,7 @@ class QuickSetupView(discord.ui.View):
             "anti_raid": {"max_joins": "5", "time_window": "60"},
             "anti_spam": {"max_messages": "5", "time_window": "30", "similarity": "75"},
             "anti_voice_spam": {"max_joins": "5", "time_window": "60", "detect_mode": "same_channel", "log_into_voice_channel": True},
-            "escape_punish": {"punishment": "ban", "duration": "0"},
+            "escape_punish": {"punishment": "ban"},
             "automod_detect": {},
             "flagged_user": {"action_source": "both", "local_match_mode": "active"},
         }
@@ -1088,6 +1098,9 @@ class QuickSetupView(discord.ui.View):
             await interaction.response.send_message(t("automoderate.err.pick_action"), ephemeral=True)
             return
 
+        if self.feature == "escape_punish" and "duration" not in self.config:
+            await interaction.response.send_message(t("automoderate.err.escape_duration"), ephemeral=True)
+            return
         automod_settings = get_server_config(self.guild_id, "automod", {})
         automod_settings.setdefault(self.feature, {})
         automod_settings[self.feature]["enabled"] = True
@@ -1101,7 +1114,8 @@ class QuickSetupView(discord.ui.View):
                     automod_settings[self.feature][k] = _is_truthy(v)
                 else:
                     automod_settings[self.feature][k] = str(v)
-        set_server_config(self.guild_id, "automod", automod_settings)
+        if not await _save_settings(interaction, self.guild_id, automod_settings):
+            return
 
         feature_name = t_enum("automoderate.feature_name", self.feature, default=self.feature)
         self.stop()
@@ -1153,7 +1167,8 @@ class SaveActionConfirmationView(i18n.I18nView):
         else:
             feature_settings = automod_settings.setdefault(self.feature, {})
         feature_settings["action"] = self.analysis["normalized"]
-        set_server_config(self.guild_id, "automod", automod_settings)
+        if not await _save_settings(interaction, self.guild_id, automod_settings):
+            return
         self.stop()
         await interaction.response.edit_message(
             embed=build_action_preview_embed(self.analysis, title=t("automoderate.action_setup_done_title"), saved=True),
@@ -1325,7 +1340,16 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         else:
             feature_settings = automod_settings.setdefault(setting, {})
         feature_settings["enabled"] = (enable == "True")
-        set_server_config(guild_id, "automod", automod_settings)
+        if setting == "escape_punish" and feature_settings["enabled"]:
+            try:
+                if Moderate is None:
+                    raise ValueError(t("common.err.generic"))
+                Moderate.escape_ban_seconds(feature_settings.get("duration"))
+            except ValueError as error:
+                await interaction.response.send_message(str(error), ephemeral=True)
+                return
+        if not await _save_settings(interaction, guild_id, automod_settings):
+            return
         await interaction.response.send_message(
             t("automoderate.msg.toggled", setting=setting,
               status=t("common.state.enabled" if enable == "True" else "common.state.disabled")))
@@ -1381,8 +1405,23 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         automod_settings = get_server_config(guild_id, "automod", {})
         if not isinstance(automod_settings, dict):
             automod_settings = {}
-        setting_base = setting.split("-")[0]
-        setting_key = setting.split("-")[1] if len(setting.split("-")) > 1 else None
+        if setting not in all_settings:
+            await interaction.response.send_message(t("automoderate.err.invalid_feature"), ephemeral=True)
+            return
+        setting_base, setting_key = setting.split("-", 1)
+        try:
+            if (setting_base, setting_key) in AUTOMOD_LIMITS:
+                value = str(automod_number(setting_base, setting_key, value, translate=t))
+            if setting == "escape_punish-duration":
+                if Moderate is None:
+                    raise ValueError(t("common.err.generic"))
+                Moderate.escape_ban_seconds(value)
+                value = value.strip()
+            if setting == "escape_punish-punishment" and value != "ban":
+                raise ValueError(t("automoderate.err.invalid_feature"))
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
         if setting_base == "anti_invite_link" and setting_key == "allowed_server_ids":
             try:
                 value = parse_allowed_server_ids(value)
@@ -1502,7 +1541,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                 await interaction.response.send_message(t("automoderate.err.channel_no_perms", channel=channel_obj.mention), ephemeral=True)
                 return
         automod_settings[setting_base][setting_key] = value
-        set_server_config(guild_id, "automod", automod_settings)
+        if not await _save_settings(interaction, guild_id, automod_settings):
+            return
         if action_analysis is not None:
             await interaction.response.send_message(
                 embed=build_action_preview_embed(action_analysis, title=t("automoderate.action_setup_done_title"), saved=True),
@@ -1620,7 +1660,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         feature_config = _normalize_flagged_user_config(interaction.guild.id)
         member_ids = {user.id} if user else {member.id for member in interaction.guild.members}
         try:
-            local_records = _load_local_flagged_records(
+            local_records = await asyncio.to_thread(
+                _load_local_flagged_records,
                 member_ids,
                 match_mode=feature_config["local_match_mode"],
             )
@@ -1685,7 +1726,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
             "action_source": str(flagged_user.get("action_source", "both") or "both"),
             "local_match_mode": str(flagged_user.get("local_match_mode", "active") or "active"),
         })
-        set_server_config(interaction.guild.id, "automod", automod_settings)
+        if not await _save_settings(interaction, interaction.guild.id, automod_settings):
+            return
         await interaction.response.send_message(t("automoderate.msg.alert_channel_set", channel=channel.mention))
     
     @app_commands.command(name=app_commands.locale_str("info", i18n_key="cmd.automoderate.automod.info.name"), description=app_commands.locale_str("View an introduction to auto-moderation features", i18n_key="cmd.automoderate.automod.info.desc"))
@@ -1846,8 +1888,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         # 防突襲檢查
         automod_settings = get_server_config(guild_id, "automod", {})
         if automod_settings.get("anti_raid", {}).get("enabled", False):
-            max_joins = int(automod_settings["anti_raid"].get("max_joins", 5))
-            time_window = int(automod_settings["anti_raid"].get("time_window", 60))
+            max_joins = automod_number("anti_raid", "max_joins", automod_settings["anti_raid"].get("max_joins"))
+            time_window = automod_number("anti_raid", "time_window", automod_settings["anti_raid"].get("time_window"))
             action = automod_settings["anti_raid"].get("action") or ("kick " + t("automoderate.default_reason.raid"))
             
             now = datetime.now(timezone.utc)
@@ -1860,6 +1902,7 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
             if len(join_list) >= max_joins:
                 # 觸發 raid 偵測，對所有在時間窗口內加入的用戶執行動作
                 raid_members = [m for m, t in join_list]
+                _raid_tracker.pop(guild_id, None)
                 log(f"Raid detected! {len(raid_members)} users joined within {time_window}s; starting to handle them.", module_name="AutoModerate", guild=member.guild)
                 for raid_member in raid_members:
                     try:
@@ -1867,17 +1910,16 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                         log(f"Raid user {raid_member} handled: {action}", module_name="AutoModerate", user=raid_member, guild=member.guild)
                     except Exception as e:
                         log(f"Failed to handle raid user {raid_member}: {e}", level=logging.ERROR, module_name="AutoModerate", user=raid_member, guild=member.guild)
-                # 重置追蹤器避免重複處罰
-                join_list.clear()
 
         flagged_config = _normalize_flagged_user_config(guild_id)
         if not flagged_config["enabled"]:
             return
         try:
-            local_results = _load_local_flagged_records(
+            local_results = (await asyncio.to_thread(
+                _load_local_flagged_records,
                 {member.id},
                 match_mode=flagged_config["local_match_mode"],
-            ).get(member.id, [])
+            )).get(member.id, [])
         except (sqlite3.Error, OSError) as error:
             local_results = []
             log(
@@ -2032,8 +2074,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         ):
             return
 
-        max_joins = _automod_int(settings, "max_joins", 5)
-        time_window = _automod_int(settings, "time_window", 60, minimum=5)
+        max_joins = automod_number("anti_voice_spam", "max_joins", settings.get("max_joins"))
+        time_window = automod_number("anti_voice_spam", "time_window", settings.get("time_window"))
         detect_mode = str(settings.get("detect_mode", "same_channel") or "same_channel").strip().lower()
         if detect_mode not in ANTI_VOICE_SPAM_DETECT_MODES:
             detect_mode = "same_channel"
@@ -2127,11 +2169,14 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        if not after.guild:
+        if not after.guild or before.timed_out_until == after.timed_out_until:
             return
-        if not after.timed_out_until:
-            return
-        set_user_data(guild_id=after.guild.id, user_id=after.id, key="communication_disabled_until", value=after.timed_out_until.isoformat() if after.timed_out_until else None)
+        # A record from an earlier membership is never evidence of evasion.
+        joined = getattr(after, "joined_at", None)
+        record = None
+        if after.timed_out_until and joined:
+            record = {"until": after.timed_out_until.isoformat(), "joined": joined.isoformat()}
+        set_user_data(guild_id=after.guild.id, user_id=after.id, key="communication_disabled_until", value=record)
         
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
@@ -2141,28 +2186,60 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
             await self._on_member_remove_impl(member)
 
     async def _on_member_remove_impl(self, member: discord.Member):
-        server_config = get_server_config(member.guild.id, "automod", {})
-        if not server_config.get("escape_punish", {}).get("enabled", False):
+        guild = member.guild
+        until = getattr(member, "timed_out_until", None)
+        joined = getattr(member, "joined_at", None)
+        now = datetime.now(timezone.utc)
+        if not until or not joined or not until.tzinfo or not joined.tzinfo or until <= now:
             return
-        communication_disabled_until = get_user_data(guild_id=member.guild.id, user_id=member.id, key="communication_disabled_until")
-        if communication_disabled_until:
-            communication_disabled_until = datetime.fromisoformat(communication_disabled_until)
-            if communication_disabled_until > datetime.now(timezone.utc):
-                # 用戶在禁言期間離開，進行懲處
-                punishment = server_config["escape_punish"].get("punishment", "ban")
-                duration = server_config["escape_punish"].get("duration", "0")
-                duration_seconds = Moderate.timestr_to_seconds(duration) if Moderate else 0
-                try:
-                    if punishment == "ban":
-                        if Moderate:
-                            await Moderate.ban_user(member.guild, member, reason=t("automoderate.default_reason.escape_punish"), duration=duration_seconds if duration_seconds > 0 else 0)
-                        else:
-                            print("[!] Moderate module not loaded, cannot ban user.")
-                            raise Exception("Moderate module not loaded")
-                    # 好像也就只有 ban 可以用了，我在做什麼呀
-                    print(f"[+] {member} was {punishment}ed for evading a timeout")
-                except Exception as e:
-                    print(f"[!] Failed to punish {member}: {e}")
+        def current_policy():
+            settings = get_server_config(guild.id, "automod", {})
+            return settings.get("escape_punish") if isinstance(settings, dict) else None
+
+        def timeout_matches():
+            record = get_user_data(guild_id=guild.id, user_id=member.id, key="communication_disabled_until")
+            return record == {"until": until.isoformat(), "joined": joined.isoformat()}
+
+        policy = current_policy()
+        if (not isinstance(policy, dict) or not _is_truthy(policy.get("enabled"))
+                or policy.get("punishment", "ban") != "ban" or not timeout_matches() or Moderate is None):
+            return
+        try:
+            seconds = Moderate.escape_ban_seconds(policy.get("duration"))
+        except ValueError:
+            log(t("automoderate.err.escape_duration"), level=logging.ERROR, module_name="AutoModerate", guild=guild)
+            return
+        # Discord sends the same member-remove event for a leave, kick, prune
+        # and ban. Do not escalate if the audit log is unavailable or incomplete.
+        if not guild.me or not guild.me.guild_permissions.view_audit_log:
+            log("Skipping timeout evasion: audit log unavailable", level=logging.WARNING,
+                module_name="AutoModerate", guild=guild)
+            return
+        await asyncio.sleep(2)
+        try:
+            count = 0
+            async for entry in guild.audit_logs(limit=100, after=max(joined, now - timedelta(seconds=30)), oldest_first=False):
+                count += 1
+                if entry.action == discord.AuditLogAction.member_prune:
+                    return
+                if entry.action in (discord.AuditLogAction.ban, discord.AuditLogAction.kick):
+                    if getattr(entry.target, "id", None) in (None, member.id):
+                        return
+            if count >= 100:
+                return
+        except (discord.HTTPException, OSError) as error:
+            log(f"Skipping timeout evasion: audit failed ({type(error).__name__})",
+                level=logging.WARNING, module_name="AutoModerate", guild=guild)
+            return
+        if (guild.get_member(member.id) is not None or datetime.now(timezone.utc) >= until
+                or current_policy() != policy or not timeout_matches()):
+            return
+        # Consume before yielding. Concurrent duplicate departures must not ban twice.
+        if set_user_data(guild_id=guild.id, user_id=member.id, key="communication_disabled_until", value=None) is False:
+            return
+        await Moderate.ban_user(
+            guild, member, reason=t("automoderate.default_reason.escape_punish"), duration=seconds,
+        )
         
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -2188,8 +2265,8 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
             triggering_user = message.interaction_metadata.user
             member = message.guild.get_member(triggering_user.id)
             if member and not member.guild_permissions.administrator and not _is_ignored_channel(anti_uispam_settings, message_channel_id):
-                max_count = int(anti_uispam_settings.get("max_count", 5))
-                time_window = int(anti_uispam_settings.get("time_window", 60))
+                max_count = automod_number("anti_uispam", "max_count", anti_uispam_settings.get("max_count"))
+                time_window = automod_number("anti_uispam", "time_window", anti_uispam_settings.get("time_window"))
                 action = anti_uispam_settings.get("action") or t("automoderate.default_action.uispam")
                 
                 now = datetime.now(timezone.utc)
@@ -2203,12 +2280,11 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                 user_timestamps.append(now)
                 
                 if len(user_timestamps) > max_count:
+                    guild_tracker.pop(triggering_user.id, None)
                     try:
                         target_member = member or triggering_user
                         await do_action_str(action, guild=message.guild, user=target_member, message=message)
                         log(f"{triggering_user} was handled for user-install app abuse ({len(user_timestamps)} triggers within {time_window}s): {action}", module_name="AutoModerate", user=triggering_user, guild=message.guild)
-                        # 重置計數器避免重複處罰
-                        user_timestamps.clear()
                     except Exception as e:
                         log(f"Failed to handle user-install app abuse for {triggering_user}: {e}", level=logging.ERROR, module_name="AutoModerate", user=triggering_user, guild=message.guild)
         
@@ -2284,7 +2360,7 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         # 標題過多檢查
         too_many_h1_settings = automod_settings.get("too_many_h1", {})
         if too_many_h1_settings.get("enabled", False) and not _is_ignored_channel(too_many_h1_settings, message_channel_id):
-            max_length = int(too_many_h1_settings.get("max_length", 20))
+            max_length = automod_number("too_many_h1", "max_length", too_many_h1_settings.get("max_length"))
             action = too_many_h1_settings.get("action", "warn")
             h1_count = 0
             split_lines = message.content.split("\n")
@@ -2307,7 +2383,7 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         # 表情符號過多檢查
         too_many_emojis_settings = automod_settings.get("too_many_emojis", {})
         if too_many_emojis_settings.get("enabled", False) and not _is_ignored_channel(too_many_emojis_settings, message_channel_id):
-            max_emojis = int(too_many_emojis_settings.get("max_emojis", 10))
+            max_emojis = automod_number("too_many_emojis", "max_emojis", too_many_emojis_settings.get("max_emojis"))
             action = too_many_emojis_settings.get("action", "warn")
             emoji_count = len(re.findall(r'<a?:\w+:\d+>', message.content))
             emoji_count += len([c for c in message.content if emoji.is_emoji(c)])
@@ -2321,9 +2397,9 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         # 刷頻偵測檢查
         anti_spam_settings = automod_settings.get("anti_spam", {})
         if anti_spam_settings.get("enabled", False) and not _is_ignored_channel(anti_spam_settings, message_channel_id):
-            max_messages = int(anti_spam_settings.get("max_messages", 5))
-            time_window = int(anti_spam_settings.get("time_window", 30))
-            similarity_threshold = int(anti_spam_settings.get("similarity", 75)) / 100.0
+            max_messages = automod_number("anti_spam", "max_messages", anti_spam_settings.get("max_messages"))
+            time_window = automod_number("anti_spam", "time_window", anti_spam_settings.get("time_window"))
+            similarity_threshold = automod_number("anti_spam", "similarity", anti_spam_settings.get("similarity")) / 100.0
             action = anti_spam_settings.get("action") or t("automoderate.default_action.spam")
             
             now = datetime.now(timezone.utc)
@@ -2347,11 +2423,10 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                 
                 # 如果相似訊息數 >= max_messages - 1（加上自身就是 >= max_messages）
                 if similar_count >= max_messages - 1:
+                    guild_spam.pop(message.author.id, None)
                     try:
                         await do_action_str(action, guild=message.guild, user=message.author, message=message)
                         log(f"{message.author} was handled for spamming ({similar_count + 1} similar messages within {time_window}s): {action}", module_name="AutoModerate", user=message.author, guild=message.guild)
-                        # 重置計數器避免重複處罰
-                        user_history.clear()
                     except Exception as e:
                         log(f"Failed to run the anti-spam action on {message.author}: {e}", level=logging.ERROR, module_name="AutoModerate", user=message.author, guild=message.guild)
 

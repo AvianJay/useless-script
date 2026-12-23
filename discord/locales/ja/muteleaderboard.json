@@ -6,6 +6,7 @@
     "duration_note": "記録から終了予定時刻を確認できないミュートは、合計時間に含まれません。",
     "empty": "このサーバーには、このランキングの対象となるミュート記録がまだありません。",
     "footer": "集計開始日：{date}（UTC）｜{status}",
+    "partial_footer": "一部の記録のみ：{date}（UTC）から｜{status}",
     "status": {
         "complete": "履歴の取り込み完了",
         "no_permission": "履歴を取り込めません：Bot に「監査ログを表示」権限がありません",

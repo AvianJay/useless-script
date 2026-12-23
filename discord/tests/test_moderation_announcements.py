@@ -79,6 +79,14 @@ def fake_guild(channel=None):
 
 
 class ModerationTemplateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_user_text_is_substituted_once_even_in_embed_fields(self):
+        content, embed = await Moderate.render_moderation_announcement(
+            {"template": "{reason}{embedfield:result:{reported_message}}"},
+            {"reason": "manual {action}", "action": "mute", "reported_message": "{case_id}", "case_id": "123"},
+        )
+        self.assertEqual(content, "manual {action}")
+        self.assertEqual(embed.fields[0].value, "{case_id}")
+
     async def test_shared_embed_helper_preserves_autoreply_output(self):
         cog = AutoReplyModule.AutoReply(SimpleNamespace())
         template = (
@@ -223,6 +231,49 @@ class ModerationTemplateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CrossBotCaseIdTests(unittest.IsolatedAsyncioTestCase):
+    def test_case_id_round_trip_for_large_and_repeated_sequences(self):
+        for fmt in (Moderate.DEFAULT_MODERATION_CASE_ID_FORMAT, "{year}-{sequence}-{sequence:04d}",
+                    "{sequence:04d}.{sequence}", "{roc_year}{sequence:02d}{sequence:03d}"):
+            for seq in (6, 42, 10000, 100023):
+                with self.subTest(fmt=fmt, seq=seq):
+                    case = Moderate.format_case_id(fmt, 2026, seq)
+                    embed = discord.Embed().add_field(name="case", value=case)
+                    actual = Moderate._case_candidates_from_message(fake_message(embeds=[embed]), fmt)
+                    self.assertEqual(actual, {(2026, seq)})
+        self.assertFalse(Moderate._case_candidates_from_message(
+            fake_message("2026-6-0007"), "{year}-{sequence}-{sequence:04d}",
+        ))
+
+    async def test_deleted_or_delayed_announcements_cannot_roll_back_same_year(self):
+        guild = fake_guild()
+        with (
+            patch.object(Moderate, "_taipei_now", return_value=datetime(2026, 6, 1, tzinfo=Moderate.TAIPEI_TIMEZONE)),
+            patch.object(Moderate, "get_server_config", return_value={"year": 2026, "sequence": 7}),
+        ):
+            for visible, expected in (("1150006", 8), ("1150009", 10), ("11510000", 10001)):
+                channel = FakeChannel([fake_message(visible)])
+                self.assertEqual(await Moderate._next_case_components(
+                    guild, channel, case_id_format=Moderate.DEFAULT_MODERATION_CASE_ID_FORMAT,
+                ), (2026, expected))
+
+    async def test_long_report_only_retries_render_not_delivery(self):
+        channel = FakeChannel()
+        guild = fake_guild(channel)
+        config = {"template": "{embedfield:note:{reported_message} {report_context}}", "case_id_format": "{sequence}"}
+        with (
+            patch.object(Moderate, "get_moderation_announcement_config", return_value=config),
+            patch.object(Moderate, "_next_case_components", new=AsyncMock(return_value=(2026, 1))),
+            patch.object(Moderate, "set_server_config") as save,
+        ):
+            await Moderate.send_moderation_announcement(
+                guild, channel, fake_entity(2, "user"), fake_entity(3, "mod"),
+                reason="fixture", action_text="mute",
+                reported_message="||" + "a" * 850 + "||", report_context="b" * 900,
+            )
+        self.assertEqual(len(channel.sent), 1)
+        self.assertIn("…||", channel.sent[0]["embed"].fields[0].value)
+        save.assert_called_once()
+
     async def test_latest_recognizable_message_from_another_bot_is_used(self):
         channel = FakeChannel([
             fake_message("一般聊天內容", author_id=111),

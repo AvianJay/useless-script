@@ -21,7 +21,7 @@ A whole security team in one module: spam, raids, invite drops, scam traps, voic
 Every detector's `action` is an action string, exactly the same format as the "Action strings" section in "Moderation Tools" (`delete`, `warn`, `mute 10m reason`, `kick`, `ban 0 0 reason`, `smm`, `force_verify`…, up to 5 chained with commas). Don't want to memorize the syntax? Build it with `/automod action-builder` and preview it with `/automod check-action` before saving.
 
 - I run the actions myself, so my role must be above the target and I need the matching kick, ban, timeout or manage-messages permissions.
-- "Flagged user joins" and "Voice-join spam" have no message to delete, so they only accept `ban`, `kick`, `mute` (`timeout` / `to`), `force_verify` and `send_mod_message` (`smm`).
+- Flagged user joins, voice-join spam, anti-raid and native AutoMod extra actions have no triggering message. They accept only `ban`, `kick`, `mute` (`timeout` / `to`), `force_verify` and `send_mod_message` (`smm`).
 - Detectors without an `action` fall back to the defaults listed in the tables below.
 
 ## Message detectors
@@ -30,7 +30,7 @@ These skip members with the "Administrator" permission and ignore messages sent 
 
 | Detector | What it catches | Key settings (defaults) |
 | --- | --- | --- |
-| Anti-spam `anti_spam` | Within `time_window` seconds, a user's newest message is identical or similar enough to at least `max_messages - 1` earlier ones, i.e. `max_messages` near-duplicates in total. The counter resets after it fires | `max_messages` (5), `time_window` (30), `similarity` threshold 0–100 (75); default action: 10-minute timeout plus delete with a warning |
+| Anti-spam `anti_spam` | Within `time_window` seconds, a user's newest message is identical or similar enough to at least `max_messages - 1` earlier ones, i.e. `max_messages` near-duplicates in total. The counter resets after it fires | `max_messages` (5), `time_window` (30), `similarity` threshold 1–100 (75); default action: 10-minute timeout plus delete with a warning |
 | Too many emojis `too_many_emojis` | A message with more emojis (custom + Unicode) than the limit | `max_emojis` (10); default action: `warn` |
 | Too many headings `too_many_h1` | The combined length of all lines starting with `# ` exceeds the limit. A custom emoji counts as 1 character; `##` and smaller headings don't count | `max_length` (20); default action: `warn` |
 | Invite links `anti_invite_link` | Messages containing `discord.gg/…`, `discord.com/invite/…` or `discordapp.com/invite/…` | Independently allow this server with `allow_current_server` (no), other servers with `allowed_server_ids` (empty), or Discord Activity invites with `allow_activity_invites` (no). A single disallowed or unresolved invite triggers the action. Default: delete with a warning |
@@ -54,7 +54,7 @@ Make a honeypot channel (`channel_id`) and write "do NOT talk here" in its name 
 
 Voice-join spam has two `detect_mode`s: `same_channel` (default) only counts repeat joins into the same channel, so normal channel switching is fine; `any_channel` counts joins across the whole server, so channel-hopping gets caught too. Admins, bots, the "Dynamic Voice" lobby and its temporary channels, and the server's AFK channel are never counted. With `log_into_voice_channel` on, I post a notice in that voice channel's text chat after a successful action so the people inside know what just happened.
 
-> **Heads up:** punishment evasion relies on timeouts I actually saw happen. Timeouts handed out while I was offline won't be caught.
+> **Heads up:** choose a ban duration before enabling punishment evasion. I need View Audit Log and a matching active timeout observed since the member last joined. I skip the ban if the duration is invalid, I cannot check the audit log, or I find a removal by a moderator. Timeouts issued while I was offline won't be caught.
 
 ## AutoMod detection `automod_detect`
 

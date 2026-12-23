@@ -31,6 +31,7 @@
         "unknown_rule": "unknown rule"
     },
     "err": {
+        "escape_duration": "Invalid ban duration for timeout evasion. Set `escape_punish-duration` to a duration such as `7d`, or explicitly use `0` for a permanent ban.",
         "action_source_invalid": "`action_source` only accepts local / api / both.",
         "invalid_server_ids": "Enter server IDs, not invite links. Separate IDs with commas, spaces, or new lines. Use `clear` to empty the list.",
         "server_ids_too_long": "The comma-separated list of server IDs cannot exceed 4,000 characters.",

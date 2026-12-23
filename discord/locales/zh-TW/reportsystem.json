@@ -7,6 +7,7 @@
         "blacklist_reporter": "拔除檢舉權限"
     },
     "btn": {
+        "retry_notice": "只補送公告",
         "ai_suggestion": "執行 AI 建議處置",
         "ban": "封鎖",
         "kick": "踢出",
@@ -69,6 +70,16 @@
         "settings_hint": "使用 /report settings 來修改設定"
     },
     "msg": {
+        "handled": "這項操作正在處理或已完成，請勿重複執行。",
+        "action_failed": "未能完成處置，請確認成員與權限。",
+        "notice_failed": "處置已完成，但公告未送達。可只補送公告，不會重複處置。",
+        "notice_sent": "已補送處分公告。",
+        "kicked": "已踢出 {user}。",
+        "invalid_suggestion": "AI 建議無效，請改用手動處置。",
+        "no_valid_roles": "尚無可用的檢舉黑名單身分組，請先設定。",
+        "already_restricted": "檢舉人已具有黑名單身分組。",
+        "roles_partial": "已套用 {applied}/{total} 個身分組，請檢查其餘身分組的權限。",
+        "roles_file": "共 {count} 個身分組，完整清單見附件。",
         "abuse_reason": "惡意檢舉",
         "ai_actions_done": "已執行 AI 建議處置。",
         "ai_error": "錯誤：\n{error}",

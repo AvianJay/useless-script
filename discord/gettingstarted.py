@@ -31,7 +31,7 @@ from logger import log
 import i18n
 from automod_invites import AllowedServerIdsModal, format_allowed_server_ids
 from i18n import t
-from panel_values import coerce_number
+from panel_values import AUTOMOD_LIMITS, automod_number, coerce_number
 
 
 if "Moderate" in modules:
@@ -213,6 +213,8 @@ def format_setting_value(guild: discord.Guild, setting: dict, value: Any) -> str
 
 def coerce_scalar_setting_value(setting: dict, raw: str) -> Any:
     stype = setting.get("type", "string")
+    if setting.get("database_key") == "custom_prefix":
+        return raw if raw.strip() else None
     if stype in ("number", "float"):
         return coerce_number(setting, raw, t)
     if stype == "moderation_announcement_config":
@@ -2437,7 +2439,7 @@ def automod_feature_schemas(*, locale: str | None = None) -> list[dict]:
                     "default": "ban",
                     "options": [{"label": tt("gettingstarted.automod.action.ban"), "value": "ban"}],
                 },
-                {"key": "duration", "label": tt("gettingstarted.automod.feature.escape_punish.field.duration"), "type": "string", "default": "0"},
+                {"key": "duration", "label": tt("gettingstarted.automod.feature.escape_punish.field.duration"), "type": "string", "required": True},
             ],
         },
         {
@@ -2502,7 +2504,7 @@ def automod_feature_schemas(*, locale: str | None = None) -> list[dict]:
             "fields": [
                 {"key": "max_joins", "label": tt("gettingstarted.automod.feature.anti_raid.field.max_joins"), "type": "number", "default": "5", "min": 1},
                 {"key": "time_window", "label": tt("gettingstarted.automod.field.time_window"), "type": "number", "default": "60", "min": 1},
-                {"key": "action", "label": tt("gettingstarted.automod.field.action"), "type": "string", "default": tt("gettingstarted.automod.feature.anti_raid.field.action.default"), "required": True},
+                {"key": "action", "label": tt("gettingstarted.automod.field.action"), "type": "string", "default": tt("gettingstarted.automod.feature.anti_raid.field.action.default"), "required": True, "action_context": "member_join"},
             ],
         },
         {
@@ -2559,7 +2561,7 @@ def automod_feature_schemas(*, locale: str | None = None) -> list[dict]:
             "description": tt("gettingstarted.automod.feature.automod_detect.desc"),
             "fields": [
                 {"key": "log_channel", "label": tt("gettingstarted.automod.field.notify_channel"), "type": "channel", "required": True},
-                {"key": "action", "label": tt("gettingstarted.automod.feature.automod_detect.field.action"), "type": "string", "default": ""},
+                {"key": "action", "label": tt("gettingstarted.automod.feature.automod_detect.field.action"), "type": "string", "default": "", "action_context": "member_join"},
                 {"key": "filter_rule", "label": tt("gettingstarted.automod.feature.automod_detect.field.filter_rule"), "type": "string", "default": ""},
                 {"key": "filter_action_type", "label": tt("gettingstarted.automod.feature.automod_detect.field.filter_action_type"), "type": "string", "default": ""},
             ],
@@ -2637,6 +2639,15 @@ async def save_automod_feature(
     feature_id: str,
     feature_data: dict,
 ) -> bool:
+    try:
+        for key, raw in feature_data.items():
+            if (feature_id, key) in AUTOMOD_LIMITS:
+                feature_data[key] = str(automod_number(feature_id, key, raw, translate=t))
+        if feature_id == "escape_punish" and (feature_data.get("enabled") or "duration" in feature_data):
+            get_moderate_module().escape_ban_seconds(feature_data.get("duration"))
+    except ValueError as error:
+        await interaction.response.send_message(str(error), ephemeral=True)
+        return False
     automod = get_automod_config(session.guild.id)
     automod[feature_id] = feature_data
     return await session.save(

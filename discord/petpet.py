@@ -3,13 +3,14 @@ import io
 import discord
 from discord.ext import commands
 from discord import app_commands
-from globalenv import bot, set_user_data, get_user_data, start_bot
+from globalenv import bot, start_bot
+from database import db
 from logger import log
 import asyncio
 import logging
-import traceback
 import aiohttp
-import os
+from contextlib import closing
+from pathlib import Path
 from typing import Tuple, List, Union
 from collections import defaultdict
 from random import randrange
@@ -22,7 +23,10 @@ from i18n import t as t_
 
 frames = 10
 resolution = (128, 128)
-delay = 20
+_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "petpet"
+_MAX_AVATAR_BYTES = 8 * 1024 * 1024
+_AVATAR_TIMEOUT = aiohttp.ClientTimeout(total=10, connect=4, sock_read=5)
+_render_slots = asyncio.Semaphore(2)
 
 class TransparentAnimatedGifConverter(object):
     _PALETTE_SLOTSET = set(range(256))
@@ -173,7 +177,8 @@ def make(source, dest):
     :return: None
     """
     images = []
-    base = Image.open(source).convert('RGBA').resize(resolution)
+    with Image.open(source) as avatar:
+        base = avatar.convert('RGBA').resize(resolution)
 
     for i in range(frames):
         squeeze = i if i < frames/2 else frames - i
@@ -184,11 +189,81 @@ def make(source, dest):
 
         canvas = Image.new('RGBA', size=resolution, color=(0, 0, 0, 0))
         canvas.paste(base.resize((round(width * resolution[0]), round(height * resolution[1]))), (round(offsetX * resolution[0]), round(offsetY * resolution[1])))
-        pet = Image.open(os.path.join("assets", "petpet", f"pet{i}.gif")).convert('RGBA').resize(resolution)
+        with Image.open(_ASSET_DIR / f"pet{i}.gif") as frame:
+            pet = frame.convert('RGBA').resize(resolution)
         canvas.paste(pet, mask=pet)
         images.append(canvas)
 
     save_transparent_gif(images, durations=20, save_file=dest)
+
+
+async def _download_avatar(url):
+    async with aiohttp.ClientSession(timeout=_AVATAR_TIMEOUT) as session:
+        async with session.get(url) as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                if len(data) + len(chunk) > _MAX_AVATAR_BYTES:
+                    raise ValueError("Avatar download too large")
+                data.extend(chunk)
+    return io.BytesIO(data)
+
+
+async def _petpet_file(user):
+    async with _render_slots:
+        source = await _download_avatar(user.display_avatar.with_size(128).with_static_format("png").url)
+        output = io.BytesIO()
+        await asyncio.to_thread(make, source, output)
+        output.seek(0)
+        return discord.File(fp=output, filename="petpet.gif")
+
+
+def _record_counts(sender_id, target_id):
+    """Increment both global counters in the same transaction, even for self-pets."""
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            """INSERT INTO user_data (user_id, guild_id, data_key, data_value)
+               VALUES (?, 0, ?, '1')
+               ON CONFLICT(user_id, guild_id, data_key)
+               DO UPDATE SET data_value = CAST(data_value AS INTEGER) + 1""",
+            [(sender_id, "petpet_count"), (target_id, "get_petpet_count")],
+        )
+
+
+async def _deliver(send, sender, target, guild):
+    try:
+        file = await _petpet_file(target)
+    except Exception as error:
+        log(f"PetPet render failed: {type(error).__name__}", module_name="petpet",
+            level=logging.ERROR, user=sender, guild=guild)
+        await send(t_("petpet.err.generation_failed", error=type(error).__name__))
+        return
+
+    await send(file=file)
+    try:
+        await asyncio.to_thread(_record_counts, sender.id, target.id)
+    except Exception as error:
+        log(f"PetPet delivered, but statistics failed: {type(error).__name__}",
+            module_name="petpet", level=logging.ERROR, user=sender, guild=guild)
+
+
+async def _reply_author(ctx):
+    ref = ctx.message.reference
+    if ref is None:
+        return ctx.author
+    author = getattr(ref.resolved, "author", None)
+    if author is not None or ref.message_id is None:
+        return author
+    channel_id = getattr(ref, "channel_id", None)
+    channel = ctx.channel if channel_id is None or channel_id == ctx.channel.id else bot.get_channel(channel_id)
+    if channel is None:
+        return None
+    try:
+        return (await channel.fetch_message(ref.message_id)).author
+    except (discord.HTTPException, OSError):
+        return None
+
 
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -206,100 +281,24 @@ class PetPetCommand(commands.Cog):
     @app_commands.command(name=app_commands.locale_str("petpet", i18n_key="cmd.petpet.petpet.name"), description=app_commands.locale_str("Generate a PetPet GIF", i18n_key="cmd.petpet.petpet.desc"))
     @app_commands.describe(user=app_commands.locale_str("The user to pet (default: yourself)", i18n_key="cmd.petpet.petpet.param.user"))
     async def petpet(self, interaction: discord.Interaction, user: Union[discord.Member, discord.User] = None):
-        try:
-            await interaction.response.defer()
-            if user is None:
-                user = interaction.user
+        await interaction.response.defer()
+        await _deliver(interaction.followup.send, interaction.user, user or interaction.user, interaction.guild)
 
-            log(f"Generating petpet GIF for {user}", module_name="petpet", user=interaction.user, guild=interaction.guild)
-            avatar_url = user.display_avatar.with_size(128).with_static_format("png").url
-            async with aiohttp.ClientSession() as session:
-                async with session.get(avatar_url) as resp:
-                    avatar = io.BytesIO(await resp.read())
-            gif_bytes = io.BytesIO()
-            make(avatar, gif_bytes)
-            gif_bytes.seek(0)
-
-            file = discord.File(fp=gif_bytes, filename="petpet.gif")
-            await interaction.followup.send(file=file)
-            t = get_user_data(0, interaction.user.id, "petpet_count", 0)
-            set_user_data(0, interaction.user.id, "petpet_count", t + 1)
-            ut = get_user_data(0, user.id, "get_petpet_count", 0)
-            set_user_data(0, user.id, "get_petpet_count", ut + 1)
-        except Exception as e:
-            await interaction.followup.send(t_("petpet.err.generation_failed", error=str(e)))
-            log(f"Error generating PetPet GIF: {e}", module_name="petpet", level=logging.ERROR, user=interaction.user, guild=interaction.guild)
-            traceback.print_exc()
-    
     @commands.command(name="petpet", help="生成 PetPet GIF", aliases=["撫摸", "pet", "pp"])  # i18n: skip (help= 在 import 期求值，待 PrettyHelpCommand 在地化；別名為輸入語法)
     async def petpet_command(self, ctx: commands.Context, user: Union[discord.Member, discord.User] = None):
         async with ctx.typing():
-            try:
+            if user is None:
+                user = await _reply_author(ctx)
                 if user is None:
-                    if ctx.message.reference and ctx.message.reference.resolved:
-                        user = ctx.message.reference.resolved.author
-                    else:
-                        user = ctx.author
+                    await ctx.reply(t_("petpet.err.reply_unavailable"))
+                    return
+            await _deliver(ctx.reply, ctx.author, user, ctx.guild)
 
-                log(f"Generating petpet GIF for {user}", module_name="petpet", user=ctx.author, guild=ctx.guild)
-                avatar_url = user.display_avatar.with_size(128).with_static_format("png").url
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(avatar_url) as resp:
-                        avatar = io.BytesIO(await resp.read())
-
-                gif_bytes = io.BytesIO()
-                make(avatar, gif_bytes)
-                gif_bytes.seek(0)
-
-                file = discord.File(fp=gif_bytes, filename="petpet.gif")
-                await ctx.reply(file=file)
-                t = get_user_data(0, ctx.author.id, "petpet_count", 0)
-                set_user_data(0, ctx.author.id, "petpet_count", t + 1)
-                ut = get_user_data(0, user.id, "get_petpet_count", 0)
-                set_user_data(0, user.id, "get_petpet_count", ut + 1)
-            except Exception as e:
-                await ctx.reply(t_("petpet.err.generation_failed", error=str(e)))
-                log(f"Error generating PetPet GIF: {e}", module_name="petpet", level=logging.ERROR, user=ctx.author, guild=ctx.guild)
-                traceback.print_exc()
-    
-    # @app_commands.command(name="petpet-stats", description="查看你使用 petpet 指令的次數")
-    # async def petpet_stats(self, interaction: discord.Interaction):
-    #     petpet_count = get_user_data(None, interaction.user.id, "petpet_count", 0)
-    #     get_petpet_count = get_user_data(None, interaction.user.id, "get_petpet_count", 0)
-
-    #     embed = discord.Embed(title="PetPet 統計", color=0x00ff00)
-    #     embed.add_field(name="你 PetPet 了多少次？", value=str(petpet_count), inline=False)
-    #     embed.add_field(name="被別人 PetPet 了多少次？", value=str(get_petpet_count), inline=False)
-
-    #     await interaction.response.send_message(embed=embed)
-    
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def petpet_context_menu(self, interaction: discord.Interaction, user: Union[discord.User, discord.Member]):
-        try:
-            await interaction.response.defer()
-            if user is None:
-                user = interaction.user
-
-            log(f"Generating petpet GIF for {user}", module_name="petpet", user=interaction.user, guild=interaction.guild)
-            avatar_url = user.display_avatar.with_size(128).with_static_format("png").url
-            async with aiohttp.ClientSession() as session:
-                async with session.get(avatar_url) as resp:
-                    avatar = io.BytesIO(await resp.read())
-            gif_bytes = io.BytesIO()
-            make(avatar, gif_bytes)
-            gif_bytes.seek(0)
-
-            file = discord.File(fp=gif_bytes, filename="petpet.gif")
-            await interaction.followup.send(file=file)
-            t = get_user_data(0, interaction.user.id, "petpet_count", 0)
-            set_user_data(0, interaction.user.id, "petpet_count", t + 1)
-            ut = get_user_data(0, user.id, "get_petpet_count", 0)
-            set_user_data(0, user.id, "get_petpet_count", ut + 1)
-        except Exception as e:
-            await interaction.followup.send(t_("petpet.err.generation_failed", error=str(e)))
-            log(f"Error generating PetPet GIF: {e}", module_name="petpet", level=logging.ERROR, user=interaction.user, guild=interaction.guild)
-            traceback.print_exc()
+        await interaction.response.defer()
+        await _deliver(interaction.followup.send, interaction.user, user or interaction.user, interaction.guild)
 
 asyncio.run(bot.add_cog(PetPetCommand(bot)))
 

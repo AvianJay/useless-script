@@ -11,7 +11,9 @@
         "log_title": "Fake-User Action Log"
     },
     "err": {
-        "delay_needs_content": "A delay marker must be followed by message content to send.",
+        "audit_failed": "Some audit records could not be saved. Do not resend the messages.",
+        "chunk_too_long": "Each message must be at most 2,000 characters.",
+        "delay_needs_content": "Each delay marker must have message content on both sides.",
         "delay_out_of_range": "The delay in seconds must be between 0 and 2.",
         "empty_content": "The message content can't be empty.",
         "filter_already_exists": "That filter already exists.",
@@ -29,6 +31,7 @@
         "too_many_delays": "You can use at most 2 delay markers (3 messages total)."
     },
     "msg": {
+        "incomplete": "Delivery interrupted. Confirmed {delivered} of {total} messages. Check the channel before retrying.",
         "blacklist_everyone_toggled": "Everyone has been {action} your fake-user blacklist.",
         "blacklist_toggled": "{user} has been {action} your fake-user blacklist.",
         "confirm_mentions_prompt": "Your message contains mentions, which could notify a lot of people. Are you sure you want to send it?",

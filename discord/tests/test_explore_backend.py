@@ -241,6 +241,88 @@ class RoomScopeTests(ExploreBackendTestCase):
 class JoinTests(ExploreBackendTestCase):
     SERVER = {"enabled": True, "require_join": False, "is_public": True, "invite_link": None}
 
+    async def test_leave_or_newer_join_supersedes_slow_membership_lookup(self):
+        for next_room in (None, "world"):
+            with self.subTest(next_room=next_room):
+                sid = self.add_session(room=None)
+                self.emit.reset_mock()
+                started, resume = threading.Event(), threading.Event()
+
+                def refresh(_sid):
+                    started.set()
+                    resume.wait(5)
+                    return {"111"}, True
+
+                with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                        patch.object(Explore, "_refresh_socket_membership", side_effect=refresh):
+                    pending = asyncio.create_task(Explore.on_join(sid, {"guild_id": "111", "map_id": 2}))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        if next_room:
+                            await Explore.on_join(sid, {"guild_id": next_room, "map_id": 1})
+                        else:
+                            await Explore.on_leave(sid, {"guild_id": "111"})
+                    finally:
+                        resume.set()
+                        await pending
+                self.assertEqual(Explore.socket_sessions[sid]["guild_id"], next_room)
+                self.assertNotIn("111", Explore.space_presence)
+                self.assertEqual([c.args[1]["guild_id"] for c in self.emitted("joined")],
+                                 [next_room] if next_room else [])
+
+    async def test_leave_during_room_entry_cleans_subscription(self):
+        sid = self.add_session(room=None)
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def enter(_sid, _room):
+            started.set()
+            await resume.wait()
+
+        Explore.sio.enter_room.side_effect = enter
+        pending = asyncio.create_task(Explore.on_join(sid, {"guild_id": "world"}))
+        await asyncio.wait_for(started.wait(), 2)
+        leave = asyncio.create_task(Explore.on_leave(sid, {"guild_id": "world"}))
+        await asyncio.sleep(0)
+        resume.set()
+        await asyncio.gather(pending, leave)
+        self.assertIsNone(Explore.socket_sessions[sid]["guild_id"])
+        self.assertFalse(self.emitted("joined"))
+        Explore.sio.leave_room.assert_awaited_once_with(sid, "world")
+
+    async def test_late_leave_for_previous_room_cannot_cancel_new_join(self):
+        sid = self.add_session(room="world")
+        started, resume = threading.Event(), threading.Event()
+
+        def refresh(_sid):
+            started.set()
+            resume.wait(5)
+            return {"111"}, True
+
+        with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                patch.object(Explore, "_refresh_socket_membership", side_effect=refresh):
+            task = asyncio.create_task(Explore.on_join(sid, {"guild_id": "111", "map_id": 2}))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                await Explore.on_leave(sid, {"guild_id": "world"})
+            finally:
+                resume.set()
+                await task
+        self.assertEqual(Explore.socket_sessions[sid]["guild_id"], "111")
+        self.assertEqual(len(self.emitted("joined")), 1)
+
+    async def test_visit_nonce_survives_transport_reconnect_but_not_new_navigation(self):
+        with patch.object(Explore, "get_explore_server", return_value=self.SERVER), \
+                patch.object(Explore, "_refresh_socket_membership", return_value=(set(), True)), \
+                patch.object(Explore, "_award_souvenir", new_callable=AsyncMock):
+            for sid, visit, expected in (("first", "launch-1", 1), ("reconnect", "launch-1", 1),
+                                         ("return", "launch-2", 2)):
+                self.add_session(sid, "42", room=None)
+                await Explore.on_join(sid, {"guild_id": "111", "map_id": 2, "visit_id": visit})
+                await Explore.disconnect(sid)
+                rows = self.metric_rows()
+                self.assertEqual(rows["street", "visit_other", "all"], expected)
+                self.assertNotIn(visit, str(rows))
+
     async def test_membership_refresh_runs_off_the_event_loop(self):
         sid = self.add_session(room=None)
         loop_thread = threading.get_ident()
@@ -1585,6 +1667,56 @@ class MetricsTests(ExploreBackendTestCase):
             explore_metrics.today_key(),
         )
 
+    async def test_concurrent_arrivals_count_one_first_visit_on_connection_day(self):
+        at = datetime(2026, 12, 18, 15, 59, 59, tzinfo=timezone.utc).timestamp()
+        start = threading.Barrier(2)
+
+        def connect():
+            start.wait(timeout=3)
+            Explore._metrics_session_start(42, "mobile", at)
+
+        await asyncio.gather(asyncio.to_thread(connect), asyncio.to_thread(connect))
+        self.assertEqual(Explore.get_user_data(0, 42, explore_metrics.LAST_SEEN_DAY_KEY), "2026-12-18")
+        self.assertEqual({key[0] for key in self.metrics._pending}, {"2026-12-18"})
+        rows = self.metric_rows()
+        self.assertEqual(rows["session_start", "mobile", "all"], 2)
+        self.assertEqual(rows["return_gap", "mobile", "new"], 1)
+        self.assertEqual(rows["return_gap", "mobile", "same_day"], 1)
+        Explore._metrics_session_start(42, "mobile", at - 86400)
+        self.assertEqual(Explore.get_user_data(0, 42, explore_metrics.LAST_SEEN_DAY_KEY), "2026-12-18")
+
+    async def test_session_counter_does_not_commit_an_unsaved_first_visit(self):
+        with patch.object(Explore, "write_user_value", side_effect=sqlite3.OperationalError("busy")), \
+                patch.object(Explore, "log"):
+            Explore._metrics_session_start(42, "desktop")
+        self.assertFalse(self.metric_rows())
+        Explore._metrics_session_start(42, "desktop")
+        self.assertEqual(self.metric_rows()["return_gap", "desktop", "new"], 1)
+
+    async def test_dwell_ends_on_leave_and_eviction_and_summary_keeps_units_separate(self):
+        sid = self.add_session(room="111")
+        sess = Explore.socket_sessions[sid]
+        with patch.object(Explore.time, "time", return_value=1000) as now:
+            Explore._metrics_switch_map(sess, 2)
+            now.return_value = 1010
+            await Explore.on_leave(sid)
+            now.return_value = 1200
+            sess["guild_id"] = "111"
+            Explore._metrics_switch_map(sess, 2)
+            now.return_value = 1220
+            await Explore._evict_from_space(sid, "111", {"message": "Forbidden"})
+            now.return_value = 1500
+            Explore._metrics_session_end(sess)
+        rows = self.metric_rows()
+        self.assertEqual(rows["map_dwell", "2", "seconds"], 30)
+        self.assertEqual(rows["map_dwell", "2", "visits"], 2)
+        text = explore_metrics.format_summary([
+            ("2026-12-18", "build", *key, n) for key, n in rows.items() if key[0] == "map_dwell"
+        ])
+        self.assertIn("visits=2", text)
+        self.assertIn("seconds=30", text)
+        self.assertNotIn("total=", text)
+
     async def test_map_dwell_and_session_length(self):
         sess = {"platform": "desktop", "connected_at": 1000.0}
         with patch.object(Explore.time, "time", return_value=1000.0):
@@ -1704,7 +1836,7 @@ class MetricsTests(ExploreBackendTestCase):
 
         self.assertNotIn("sid-x", Explore.socket_sessions)
         self.assertEqual(Explore.socket_sessions["sid-y"]["platform"], "mobile")
-        started.assert_called_once_with(42, "mobile")
+        started.assert_called_once_with(42, "mobile", Explore.socket_sessions["sid-y"]["connected_at"])
 
 
 if __name__ == "__main__":
@@ -3521,6 +3653,18 @@ class StatusMessageTests(ExploreBackendTestCase):
             self.assertFalse(await Explore.post_status_message(self.guild, self.channel))
         self.assertIsNone(self.stored_entry())
 
+    async def test_failed_target_change_retracts_only_new_post_and_preserves_cached_setting(self):
+        self.assertTrue(await Explore.post_status_message(self.guild, self.channel))
+        original = self.stored_entry()
+        with patch.object(Explore, "set_server_config", return_value=False), patch.object(Explore, "log"):
+            self.assertFalse(await Explore.post_status_message(self.guild, self.other_channel))
+            self.assertFalse(await Explore._delete_status_message(self.GUILD))
+            self.assertEqual(Explore._load_status_message_targets()[self.GUILD], original)
+        self.assertEqual(self.channel.kinds(), ["send"])
+        self.assertEqual(self.other_channel.kinds(), ["send", "delete"])
+        Explore._status_message_targets = None
+        self.assertEqual(Explore._load_status_message_targets()[self.GUILD], original)
+
     def interaction(self, guild):
         return SimpleNamespace(
             guild=guild,
@@ -3600,6 +3744,11 @@ class WeeklyRecapTests(ExploreBackendTestCase):
     def stored_entry(self):
         return Explore.get_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, None)
 
+    def scheduled_entry(self):
+        entry = self.entry()
+        self.assertTrue(Explore.set_server_config(int(self.GUILD), Explore.WEEKLY_RECAP_CONFIG_KEY, entry))
+        return entry
+
     def fill_the_week(self):
         """兩位成員和一位其他伺服器的訪客來過、選擇不被列出的人也來過；一起待了 3 小時，吉祥物被摸、長大；一件新家具（留言簿）、一則留言。"""
         Explore.record_space_visit(self.GUILD, 1, "Alice", True)
@@ -3675,7 +3824,7 @@ class WeeklyRecapTests(ExploreBackendTestCase):
 
     async def test_sends_once_then_counts_the_next_week_from_now(self):
         self.fill_the_week()
-        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "sent")
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.scheduled_entry(), self.NOW), "sent")
         self.assertEqual(self.channel.kinds(), ["send"])
         stored = self.stored_entry()
         self.assertEqual((stored["channel_id"], stored["since"], stored["minutes"]), ("900", self.NOW, 180))
@@ -3683,22 +3832,79 @@ class WeeklyRecapTests(ExploreBackendTestCase):
         self.assertEqual(self.channel.kinds(), ["send"])
         self.assertEqual(self.metric_rows()[("weekly_recap", "sent", "all")], 1)
 
+    async def test_admin_disable_while_rendering_supersedes_the_scheduled_post(self):
+        self.fill_the_week()
+        entry = self.scheduled_entry()
+        render = Explore._weekly_recap_render
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_render(*args):
+            snapshot = await render(*args)
+            started.set()
+            await resume.wait()
+            return snapshot
+
+        with patch.object(Explore, "_weekly_recap_render", side_effect=slow_render):
+            task = asyncio.create_task(Explore.run_weekly_recap(self.GUILD, entry, self.NOW))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                await asyncio.wait_for(Explore.ExplorerCommands.weekly_recap.callback(
+                    Explore.ExplorerCommands(Explore.bot), self.interaction(), None,
+                ), 3)
+            finally:
+                resume.set()
+            self.assertEqual(await task, "wait")
+        self.assertIsNone(self.stored_entry())
+        self.assertFalse(self.channel.kinds())
+
+    async def test_failed_schedule_write_does_not_post_or_advance_then_retry_only_once(self):
+        self.fill_the_week()
+        entry = self.scheduled_entry()
+        with patch.object(Explore, "set_server_config", return_value=False), patch.object(Explore, "log"):
+            for offset in (0, 300):
+                self.assertEqual(await Explore.run_weekly_recap(self.GUILD, entry, self.NOW + offset), "failed")
+            interaction = self.interaction()
+            await Explore.ExplorerCommands.weekly_recap.callback(Explore.ExplorerCommands(Explore.bot), interaction)
+            self.assertTrue(interaction.followup.send.await_args.kwargs.get("ephemeral"))
+        self.assertEqual(self.stored_entry(), entry)
+        self.assertFalse(self.channel.kinds())
+        outcomes = await asyncio.gather(*(
+            Explore.run_weekly_recap(self.GUILD, entry, self.NOW + 600) for _ in range(2)
+        ))
+        self.assertCountEqual(outcomes, ["sent", "wait"])
+        self.assertEqual(self.channel.kinds(), ["send"])
+
+    async def test_recap_uses_rendered_baseline_not_growth_during_delivery(self):
+        entry = self.scheduled_entry()
+        Explore.add_space_growth({self.GUILD: 8})
+        send = self.channel.send
+
+        async def grow(**kwargs):
+            self.assertEqual(self.stored_entry()["since"], self.NOW)
+            Explore.add_space_growth({self.GUILD: 2})
+            return await send(**kwargs)
+
+        self.channel.send = grow
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, entry, self.NOW), "sent")
+        self.assertEqual(self.stored_entry()["minutes"], 8)
+        self.assertEqual(Explore._weekly_recap_stored(self.GUILD, self.stored_entry(), self.NOW + 300)["minutes"], 2)
+
     async def test_a_quiet_week_is_not_posted(self):
-        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "empty")
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.scheduled_entry(), self.NOW), "empty")
         self.assertEqual(self.channel.kinds(), [])
         self.assertEqual(self.stored_entry()["since"], self.NOW)  # 下週從現在算
 
     async def test_too_late_skips_the_week(self):
         self.fill_the_week()
         late = self.NOW + 25 * 3600
-        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), late), "late")
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.scheduled_entry(), late), "late")
         self.assertEqual(self.channel.kinds(), [])
         self.assertEqual(self.stored_entry()["since"], late)
 
     async def test_a_closed_space_is_not_posted(self):
         self.fill_the_week()
         Explore._update_explore_server_config(int(self.GUILD), enabled=False)
-        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "disabled")
+        self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.scheduled_entry(), self.NOW), "disabled")
         self.assertEqual(self.channel.kinds(), [])
 
     async def test_a_deleted_channel_turns_it_off(self):
@@ -3714,7 +3920,7 @@ class WeeklyRecapTests(ExploreBackendTestCase):
         self.fill_the_week()
         self.channel.send = AsyncMock(side_effect=Explore.discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access"))
         with patch.object(Explore, "log"):
-            self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.entry(), self.NOW), "failed")
+            self.assertEqual(await Explore.run_weekly_recap(self.GUILD, self.scheduled_entry(), self.NOW), "failed")
         self.assertEqual((self.stored_entry()["channel_id"], self.stored_entry()["since"]), ("900", self.NOW))
 
     async def test_a_server_the_bot_left_keeps_its_setting(self):
@@ -3754,7 +3960,7 @@ class WeeklyRecapTests(ExploreBackendTestCase):
             Explore.add_space_growth({self.GUILD: 42})
             interaction = self.interaction()
             await command(cog, interaction, self.channel)
-            reply = interaction.response.send_message.await_args.args[0]
+            reply = interaction.followup.send.await_args.args[0]
             self.assertIn("<#900>", reply)
             self.assertIn("<t:", reply)  # 下一次的時間用 Discord 的時間標記，每個人看到自己的時區
             first = self.stored_entry()

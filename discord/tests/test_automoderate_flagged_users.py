@@ -196,6 +196,26 @@ class LocalFlagTests(unittest.TestCase):
         self.assertEqual(set(active), {1, 4})
         self.assertEqual(set(history), {1, 2, 4})
 
+    def test_sql_limits_user_ids_and_large_scans_are_batched(self):
+        now = datetime(2026, 8, 12, tzinfo=timezone.utc)
+        queries = []
+        connect = sqlite3.connect
+
+        def tracked(path):
+            connection = connect(path)
+            connection.set_trace_callback(queries.append)
+            return connection
+
+        with (patch.object(AutoModerate, "config", return_value=str(self.db_path)),
+              patch.object(AutoModerate.sqlite3, "connect", side_effect=tracked)):
+            self.assertEqual(AutoModerate._load_local_flagged_records(set(), now=now), {})
+            self.assertFalse(queries)
+            self.assertEqual(set(AutoModerate._load_local_flagged_records({4}, now=now)), {4})
+            self.assertIn("f.user_id IN (4)", queries[0])
+            queries.clear()
+            self.assertEqual(set(AutoModerate._load_local_flagged_records(set(range(1100)), now=now)), {1, 4})
+            self.assertEqual(len(queries), 3)
+
 
 class FlaggedUserBehaviorTests(unittest.IsolatedAsyncioTestCase):
     def test_join_action_rejects_message_only_commands(self):
