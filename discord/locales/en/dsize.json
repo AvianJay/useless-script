@@ -71,7 +71,7 @@
     },
     "drop": {
         "anti_surgery": "You found an {item}!\nUse {command} {item} to block surgery for a day.",
-        "cloud_ruler": "You found a {item}!\nUse {command} {item} to perform surgery.",
+        "cloud_ruler": "You found a {item}!\nUse {command} {item} to measure someone else.",
         "fake_ruler": "You found a {item}!\nUse {command} {item} and your next measurement might come out longer?",
         "grass": "You found {item} x{count}!\nUse {command} to feed a femboy.",
         "rusty_scalpel": "You found a {item}!\nUse {command} {item} to perform surgery.",

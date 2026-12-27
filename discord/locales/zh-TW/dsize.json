@@ -71,7 +71,7 @@
     },
     "drop": {
         "anti_surgery": "你撿到了一顆{item}！\n使用 {command} {item} 可以防止一天被手術。",
-        "cloud_ruler": "你撿到了一把{item}！\n使用 {command} {item} 可以進行手術。",
+        "cloud_ruler": "你撿到了一把{item}！\n使用 {command} {item} 可以幫別人量長度。",
         "fake_ruler": "你撿到了一把{item}！\n使用 {command} {item} 可能可以讓下次量長度時變長？",
         "grass": "你撿到了{item} x{count}！\n使用 {command} 可以草飼男娘。",
         "rusty_scalpel": "你撿到了一把{item}！\n使用 {command} {item} 可以進行手術。",

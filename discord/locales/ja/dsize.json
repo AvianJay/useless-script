@@ -62,16 +62,16 @@
         "reward_title": "🎉 チェックイン特典！"
     },
     "cloud_ruler": {
-        "dragged_in": "{user} は測定のためにドラッグされました。",
-        "dragged_in_femboy": "{user} は測定のために引きずり込まれ、フェムボーイに変えられました。",
+        "dragged_in": "{user} が測定に連れて行かれました。",
+        "dragged_in_femboy": "{user} が測定に連れて行かれ、フェムボーイになりました。",
         "err": {
             "already_measured": "{user} は今日すでに測定されているため、測定できません。"
         },
-        "title": "{user} は {target} を測定します。"
+        "title": "{user} が {target} の長さを測ります："
     },
     "drop": {
         "anti_surgery": "{item} を見つけました!\n{command} {item} を使用して、手術を 1 日ブロックします。",
-        "cloud_ruler": "{item} が見つかりました!\n{command} {item} を使用して手術を実行してください。",
+        "cloud_ruler": "{item} を拾いました！\n{command} {item} で他の人の長さを測れます。",
         "fake_ruler": "{item} が見つかりました!\n{command} {item} を使用すると、次の測定結果がさらに長くなる可能性がありますか?",
         "grass": "{item} x{count} を見つけました!\n{command} を使用してフェムボーイに餌を与えます。",
         "rusty_scalpel": "{item} が見つかりました!\n{command} {item} を使用して手術を実行してください。",
@@ -114,7 +114,7 @@
         "title": "{user} の歴史",
         "type": {
             "battle": "バトル",
-            "cloud_ruler": "雲定規",
+            "cloud_ruler": "クラウド定規",
             "measure": "測定",
             "surgery_failed": "手術は失敗した",
             "surgery_success": "手術は成功した"
@@ -132,8 +132,8 @@
             "name": "フリーズボール"
         },
         "cloud_ruler": {
-            "desc": "オンライン上の友達を測定できるクラウド定規。",
-            "name": "雲定規"
+            "desc": "オンラインの友達の長さを測れる定規です。",
+            "name": "クラウド定規"
         },
         "cola_used": "{user} は日本のコーラを飲みました!\n-# 今では何本か持っているフェムボーイです",
         "err": {
@@ -147,9 +147,9 @@
         },
         "fake_ruler": {
             "desc": "使ってみると、次の測定値が長くなるかも？",
-            "name": "自己欺瞞の支配者"
+            "name": "自己欺瞞の定規"
         },
-        "fake_ruler_used": "自己欺瞞定規を使用しました!\n次の測定結果が長くなる可能性がありますか?",
+        "fake_ruler_used": "自己欺瞞の定規を使いました！\n次に測るときは長くなっているかも？",
         "grass": {
             "desc": "フェムボーイに餌を与えるための一握りの草。 `/dsize-feedgrass` を使用します。",
             "name": "草"
@@ -183,10 +183,10 @@
         "title": "今日の長さのリーダーボード"
     },
     "modal": {
-        "measure_title": "誰を測定したいですか？",
-        "pick_user_label": "ユーザーを選択してください",
+        "measure_title": "誰の長さを測りますか？",
+        "pick_user_label": "対象ユーザー",
         "pick_user_ph": "ユーザーを選択してください",
-        "surgery_title": "誰を手術したいですか？"
+        "surgery_title": "誰を手術しますか？"
     },
     "msg": {
         "became_femboy_target": "{user} はフェムボーイになりました。",

@@ -849,6 +849,19 @@ class DeleteButtonTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SettingsViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_custom_platform_toggle_is_localized_in_both_states(self):
+        cog = FixLink.FixLink(FixLink.bot)
+        interaction = SimpleNamespace(guild_id=2, user=SimpleNamespace(id=123))
+        for locale in FixLink.i18n.available_locales():
+            config = FixLink.normalize_fixlink_config({"custom_platforms": [custom_platform()]})
+            with self.subTest(locale=locale), FixLink.i18n.use_locale(locale), \
+                    patch.object(cog, "get_config", return_value=config):
+                view = FixLink.FixLinkSettingsView(cog, interaction)
+                self.assertEqual(view.toggle_custom.label, FixLink.t("fixlink.btn.disable_custom_default"))
+                config["disabled_platforms"].append(f"custom:{view.selected_custom_id}")
+                view.refresh_components()
+                self.assertEqual(view.toggle_custom.label, FixLink.t("fixlink.btn.enable_custom"))
+
     async def test_builtin_platform_selector_and_component_layout(self):
         cog = FixLink.FixLink(FixLink.bot)
         config = FixLink.normalize_fixlink_config({"enabled": True})

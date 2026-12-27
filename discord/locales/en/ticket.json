@@ -33,7 +33,10 @@
         "detail": "Description"
     },
     "transcript": {
-        "header": "Ticket #{number} transcript ({count} messages)",
+        "header": {
+            "one": "Ticket #{number} transcript ({count} message)",
+            "other": "Ticket #{number} transcript ({count} messages)"
+        },
         "attachment": "attachment"
     },
     "setup": {
@@ -85,7 +88,10 @@
         "category_gone": "The ticket category no longer exists. Please ask an administrator to reconfigure it.",
         "bot_category_perms": "The bot is missing Manage Channels or Manage Roles in the ticket category. Please ask an administrator to fix this.",
         "category_full": "The ticket category is full (50-channel limit). Please ask an administrator to clean it up.",
-        "limit_reached": "You already have {count} open tickets (limit {limit}). Please handle the existing ones first: {mentions}",
+        "limit_reached": {
+            "one": "You already have {count} open ticket (limit {limit}). Please handle it first: {mentions}",
+            "other": "You already have {count} open tickets (limit {limit}). Please handle the existing ones first: {mentions}"
+        },
         "bot_manage_channels": "The bot is missing the Manage Channels permission and cannot create the ticket.",
         "create_failed": "An error occurred while creating the ticket channel. Please try again later.",
         "not_a_ticket": "This is not a valid ticket channel.",

@@ -311,7 +311,10 @@
     "list": {
         "add_channel_ph": "Add channels (multi-select)",
         "add_role_ph": "Add roles (multi-select)",
-        "count_field": "{count} items currently",
+        "count_field": {
+            "one": "{count} item",
+            "other": "{count} items"
+        },
         "default_desc": "Add or remove items from the list.",
         "page_footer": "Removal list page {page}/{total}",
         "select_remove_ph": "Select items to remove"
@@ -393,7 +396,10 @@
             "one": "{count} entry configured",
             "other": "{count} entries configured"
         },
-        "items_configured": "{count} items configured",
+        "items_configured": {
+            "one": "{count} item configured",
+            "other": "{count} items configured"
+        },
         "more_items": "... and {count} more",
         "not_set": "Not set",
         "unknown_channel": "Unknown channel ({value})",

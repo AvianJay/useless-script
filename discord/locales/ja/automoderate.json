@@ -147,7 +147,7 @@
     "modal": {
         "server_ids_label": "サーバー ID（カンマまたは改行で区切り、空欄で消去）",
         "custom_action_label": "アクション文字列",
-        "custom_action_ph": "例： 30 分間スパムをミュートします。{user} を削除してください。スパムを送信しないでください。",
+        "custom_action_ph": "例：mute 30m スパム, delete {user} スパムはお控えください",
         "custom_action_title": "カスタムアクション"
     },
     "msg": {

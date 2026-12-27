@@ -17,6 +17,25 @@ from casino_service import CasinoService, init_casino_tables
 from database import Database
 
 
+class LotteryLocaleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_winner_dm_uses_recipient_locale_for_all_fields(self):
+        user = NS(send=AsyncMock())
+        cog = games.MiniGamesCog(NS(get_user=lambda uid: user))
+        with (
+            games.i18n.use_locale("zh-TW"),
+            patch.object(games.i18n, "resolve_locale", return_value="en") as resolve,
+            patch.object(games, "get_balance", return_value=150),
+            patch.object(games, "get_currency_name", side_effect=lambda gid: games.t("economy.currency.global")),
+        ):
+            await cog._notify_lottery_winner(0, 5, "12", 100, "test")
+            resolve.assert_called_once_with(guild_id=0, user_id=5)
+            self.assertEqual(games.i18n.current_locale(), "zh-TW")
+        embed = user.send.await_args.kwargs["embed"]
+        self.assertEqual(embed.title, games.t("minigames.lottery.win_title", locale="en"))
+        self.assertIn(games.t("economy.currency.global", locale="en"), embed.description)
+        self.assertEqual(embed.footer.text, "Round: test")
+
+
 class DiscordSettlementTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         root = self.enterContext(tempfile.TemporaryDirectory())

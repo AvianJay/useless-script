@@ -239,7 +239,10 @@
     "voice_spam": {
         "action_done": "Done",
         "action_result": "Action result",
-        "notice_desc": "{user} connected to voice {count} times within {seconds}s and has been actioned automatically.",
+        "notice_desc": {
+            "one": "AutoMod took action after {user} joined voice once within {seconds}s.",
+            "other": "AutoMod took action after {user} joined voice {count} times within {seconds}s."
+        },
         "notice_title": "🔊 Voice-join spam handled"
     },
     "warn": {

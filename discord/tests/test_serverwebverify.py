@@ -281,6 +281,21 @@ class WebVerifyRelationExecutionTests(IsolatedWebVerifyDatabase, unittest.Isolat
         self.assertEqual(len(preview["missing"]), 1)
         self.assertEqual(len(preview["skipped"]), 1)
 
+    async def test_success_dm_uses_member_language_without_changing_guild_audit_language(self):
+        guild = SimpleNamespace(id=10, name="Guild")
+        member = SimpleNamespace(id=1, send=AsyncMock(), get_role=lambda _: True, remove_roles=AsyncMock())
+        with (
+            patch.object(webverify.i18n, "resolve_locale",
+                         side_effect=lambda **kw: "en" if kw.get("user_id") == 1 else "zh-TW"),
+            patch.object(webverify, "_send_country_alert", new=AsyncMock()),
+        ):
+            await webverify.complete_successful_verification(
+                guild, member, {"unverified_role_id": 12}, "198.51.100.1", "")
+        member.send.assert_awaited_once_with(webverify.t(
+            "serverwebverify.dm.verified_success", locale="en", guild="Guild"))
+        self.assertEqual(member.remove_roles.await_args.kwargs["reason"], webverify.t(
+            "serverwebverify.audit.passed_web_verify", locale="zh-TW"))
+
     async def test_country_alert_failure_does_not_block_relation_actions(self):
         member = SimpleNamespace(id=1, mention="<@1>", get_role=lambda _role_id: None, send=AsyncMock())
         guild = SimpleNamespace(id=10, name="Guild")

@@ -1604,19 +1604,17 @@ class MiniGamesCog(
         payout: float,
         round_id: str,
     ) -> None:
-        currency = get_currency_name(guild_id)
         try:
             user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            embed = discord.Embed(
-                title=t("minigames.lottery.win_title"),
-                description=(
-                    t("minigames.lottery.win_desc", number=number,
-                      payout=i18n.fmt_num(payout, decimals=2), currency=currency,
-                      balance=i18n.fmt_num(get_balance(guild_id, user_id), decimals=2))
-                ),
-                color=discord.Color.gold(),
-            )
-            embed.set_footer(text=t("minigames.lottery.round_footer", round_id=round_id))
+            async with i18n.guild_scope(guild_id, user_id=user_id):
+                embed = discord.Embed(
+                    title=t("minigames.lottery.win_title"),
+                    description=t("minigames.lottery.win_desc", number=number,
+                                  payout=i18n.fmt_num(payout, decimals=2), currency=get_currency_name(guild_id),
+                                  balance=i18n.fmt_num(get_balance(guild_id, user_id), decimals=2)),
+                    color=discord.Color.gold(),
+                )
+                embed.set_footer(text=t("minigames.lottery.round_footer", round_id=round_id))
             await user.send(embed=embed)
         except (discord.Forbidden, discord.NotFound, discord.HTTPException, AttributeError) as exc:
             log(

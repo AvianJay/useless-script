@@ -121,8 +121,14 @@
         "memory_delete_cancelled": "Your personal memory is unchanged.",
         "memory_deleted": "Deleted personal memory `{memory_id}`.",
         "no_custom_prompt_set": "This server doesn't have a custom AI prompt set yet.",
-        "personal_memory_display": "{count} personal AI memories:\n\n{content}",
-        "personal_memory_display_as_file": "{count} personal AI memories; full content is attached as `ai_memory.txt`.",
+        "personal_memory_display": {
+            "one": "{count} personal AI memory:\n\n{content}",
+            "other": "{count} personal AI memories:\n\n{content}"
+        },
+        "personal_memory_display_as_file": {
+            "one": "{count} personal AI memory; full content is attached as `ai_memory.txt`.",
+            "other": "{count} personal AI memories; full content is attached as `ai_memory.txt`."
+        },
         "personal_memory_empty": "No matching personal AI memories were found.",
         "request_cancelled": "❌ {mention}, you cancelled the request.",
         "response_converted_to_file": "The AI reply is {length} characters long, so it was sent as a text attachment instead.",
@@ -264,7 +270,10 @@
         "auto_summary_result_failed_refunded": "{time}: model or format processing failed; fully refunded and conversation preserved",
         "auto_summary_result_insufficient": "{time}: insufficient balance; model not called and conversation preserved",
         "auto_summary_result_no_memory": "{time}: review completed with no new notes; old conversation cleared",
-        "auto_summary_result_saved": "{time}: extracted {count} personal notes and cleared the old conversation",
+        "auto_summary_result_saved": {
+            "one": "{time}: extracted {count} personal note and cleared the old conversation",
+            "other": "{time}: extracted {count} personal notes and cleared the old conversation"
+        },
         "auto_summary_result_stale_refunded": "{time}: content changed during processing; fully refunded and conversation preserved",
         "auto_summary_result_unknown": "{time}: unknown status",
         "auto_summary_self_pays": "you pay in direct messages",
@@ -316,7 +325,10 @@
         "preview_file": "The full submission is attached as a text file, visible only to you.",
         "reason": "Review explanation",
         "removed": "✅ Knowledge withdrawn from global search and automatic context.",
-        "results_file": "Found {count} published entries; full content is attached as a text file.",
+        "results_file": {
+            "one": "Found {count} published entry; full content is attached as a text file.",
+            "other": "Found {count} published entries; full content is attached as a text file."
+        },
         "reviewed_by": "Manual reviewer ID: {user_id}",
         "reviewer": "Manual reviewer ID",
         "save_failed": "❌ Could not save the setting. Try again later.",

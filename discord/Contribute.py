@@ -23,7 +23,7 @@ from io import BytesIO
 from urllib.parse import urlencode, urlparse
 import asyncio
 import traceback
-from Economy import GLOBAL_CURRENCY_NAME
+from Economy import GLOBAL_CURRENCY_NAME, display_currency
 from PIL import Image, ImageDraw, ImageFont
 
 import i18n
@@ -333,7 +333,7 @@ class ContributionReviewView(discord.ui.View):
                 await user.send(t("contribute.dm.approved_with_reward",
                                   approved_text=t(approved_key),
                                   reward=APPROVAL_REWARD_GLOBAL,
-                                  currency=GLOBAL_CURRENCY_NAME,
+                                  currency=display_currency(GLOBAL_CURRENCY_NAME),
                                   balance=f"{new_global_balance:,.2f}"))
         except discord.HTTPException:
             log("Contribution paid but notification failed", module_name="Contribute", level=logging.WARNING)

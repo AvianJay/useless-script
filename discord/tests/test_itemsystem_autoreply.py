@@ -103,6 +103,24 @@ class CustomItemTemplateTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(autoreply_module.TemplateSyntaxError):
             item_module._validate_custom_item_template("{if:broken}")
 
+    async def test_custom_item_default_description_is_localized_at_read_time(self):
+        stored = {}
+        with (
+            patch.object(item_module, "interaction_uses_guild_scope", return_value=True),
+            patch.object(item_module, "get_custom_items", return_value=stored),
+            patch.object(item_module, "set_custom_items"),
+            patch.object(item_module, "log"),
+        ):
+            with item_module.i18n.use_locale("zh-TW"):
+                await item_module.ItemModerate.addcustom.callback(None, self.interaction, "香菜", "hello")
+            item_id, raw = next(iter(stored.items()))
+            with item_module.i18n.use_locale("en"):
+                item = item_module.get_item_by_id(item_id, 123)
+                self.assertEqual(item["name"], "香菜")
+                self.assertEqual(item["description"], item_module.t("itemsystem.msg.custom_item_desc"))
+                raw["description"] = "自訂文字"
+                self.assertEqual(item_module.get_item_by_id(item_id, 123)["description"], "自訂文字")
+
 
 if __name__ == "__main__":
     unittest.main()

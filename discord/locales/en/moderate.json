@@ -251,7 +251,10 @@
         "failed_list": "❌ The following users failed or were skipped:",
         "no_valid_users": "No valid users were found. Failed users: {failed}",
         "skipped_user": "{user} ({reason})",
-        "starting": "Starting actions on {count} users...\nEstimated time: {eta}.",
+        "starting": {
+            "one": "Starting actions on {count} user...\nEstimated time: {eta}.",
+            "other": "Starting actions on {count} users...\nEstimated time: {eta}."
+        },
         "summary": "✅ Successfully processed **{done}** of {total} target users.",
         "user_fetch_failed": "`{input}` (fetch failed)",
         "user_not_found": "`{input}` (user not found)",
@@ -377,7 +380,10 @@
         "settings_value": "Status: {status}\nThreshold: {threshold}\nVote duration: {duration}",
         "threshold_auto": "automatic",
         "threshold_line": "Threshold: {threshold}",
-        "threshold_votes": "{count} votes",
+        "threshold_votes": {
+            "one": "{count} vote",
+            "other": "{count} votes"
+        },
         "title": "{initiator} started a {name} vote for {target}{suffix}"
     },
     "warn": {

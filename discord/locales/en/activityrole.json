@@ -1,6 +1,9 @@
 {
     "ac": {
-        "all_variants": "★ Add all {count} entries matching \"{query}\"",
+        "all_variants": {
+            "one": "★ Add the entry matching \"{query}\"",
+            "other": "★ Add all {count} entries matching \"{query}\""
+        },
         "entry_app": "Game: {name} ({app_id})",
         "entry_name": "Name: {name}",
         "entry_pattern": "Contains: {pattern}",
@@ -51,14 +54,20 @@
         "updated": "Activity roles updated for {user}."
     },
     "msg": {
-        "added": "✅ Mapped {count} activity entr(ies) to {role}: {entries}",
+        "added": {
+            "one": "✅ Mapped {count} activity entry to {role}: {entries}",
+            "other": "✅ Mapped {count} activity entries to {role}: {entries}"
+        },
         "added_custom": "✅ Mapped **{name}** (`{app_id}`) to {role}.",
         "added_custom_unverified": "✅ Mapped `{app_id}` to {role}.\n⚠️ That ID could not be resolved to a name, so double-check it for typos — matching itself still works.",
         "added_pattern": "✅ {role} will now be granted when an activity name contains \"{pattern}\".",
         "disabled": "✅ Activity roles disabled.",
         "enabled": "✅ Activity roles enabled.",
         "entry_removed": "✅ Removed that entry from {role}.",
-        "games_refreshed": "✅ Game list refreshed: {count} entries.",
+        "games_refreshed": {
+            "one": "✅ Game list refreshed: {count} entry.",
+            "other": "✅ Game list refreshed: {count} entries."
+        },
         "log_channel_cleared": "✅ Log channel cleared.",
         "log_channel_set": "✅ Log channel set to {channel}.",
         "mode_set_live": "✅ Mode set to **live**: the role is removed once the activity stops.",
@@ -77,7 +86,10 @@
     },
     "status": {
         "enabled_guilds": "Servers with it enabled",
-        "games_count": "{count} entries",
+        "games_count": {
+            "one": "{count} entry",
+            "other": "{count} entries"
+        },
         "games_index": "Game list",
         "games_missing": "Not loaded",
         "games_updated": "List updated",

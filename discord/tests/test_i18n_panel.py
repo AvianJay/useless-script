@@ -10,6 +10,7 @@ if str(DISCORD_DIR) not in sys.path:
 import i18n
 import database
 import globalenv
+import Language
 from tests.i18n_base import FakeDB, clear_i18n_caches
 
 
@@ -48,6 +49,18 @@ class LocalizedRegistryTests(unittest.TestCase):
         with i18n.use_locale("en"):
             data = globalenv.localized_panel_settings()["ReportSystem"]
         self.assertEqual(data["settings"][1]["display"], "未知設定")
+
+    def test_language_module_heading_follows_the_page_but_autonyms_do_not(self):
+        Language._register_language_panel_settings()
+        for locale in i18n.available_locales():
+            with self.subTest(locale=locale), i18n.use_locale(locale):
+                data = globalenv.localized_panel_settings()["Language"]
+                self.assertEqual(data["display_name"], i18n.t("language.panel.module_display"))
+                self.assertEqual(data["description"], i18n.t("language.panel.module_description"))
+                setting = data["settings"][0]
+                self.assertEqual(setting["display"], i18n.t("language.panel.display"))
+                self.assertEqual([o["label"] for o in setting["options"]],
+                                 [i18n.t("language.panel.option_auto"), "繁體中文", "English", "日本語"])
 
 
 class ServerConfigI18nTests(unittest.TestCase):

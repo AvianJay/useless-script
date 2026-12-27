@@ -94,9 +94,9 @@ class ResponseAppealView(i18n.I18nView):
             can_appeal = discord.ui.TextInput(label=t("moderationnotify.modal.can_appeal_label"), style=discord.TextStyle.short, required=True, max_length=3)
 
             async def on_submit(self, modal_interaction: discord.Interaction):
-                # 輸入語法：是 / y / yes 皆代表允許（中英文永久接受）
+                # 接受各語系表單提示的肯定回答，不依賴送出時的語言。
                 raw_can_appeal = self.can_appeal.value.strip().lower()
-                can_appeal = raw_can_appeal == "是" or raw_can_appeal.startswith("y")  # i18n: skip
+                can_appeal = raw_can_appeal in ("是", "はい") or raw_can_appeal.startswith("y")  # i18n: skip
                 message = interaction.message  # 直接使用 interaction.message
                 user_id = int(message.embeds[0].fields[0].value)  # 機器約定：fields[0] 是用戶 ID
                 user = await bot.fetch_user(user_id)  # 獲取用戶對象

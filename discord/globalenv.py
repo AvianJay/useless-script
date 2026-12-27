@@ -241,7 +241,9 @@ failed_modules = []
 # Modules can call register_panel_settings() at import time.
 panel_settings = {}
 
-def register_panel_settings(module_name: str, display_name: str, module_settings: list, description: str = "", icon: str = "⚙️"):
+def register_panel_settings(module_name: str, display_name: str, module_settings: list,
+                            description: str = "", icon: str = "⚙️", *,
+                            display_key: str | None = None, description_key: str | None = None):
     """
     Register settings for the web panel.
 
@@ -258,6 +260,7 @@ def register_panel_settings(module_name: str, display_name: str, module_settings
             - min / max (number, optional): For number/float type
         description: Module description
         icon: Emoji icon
+        display_key, description_key: Optional translations for the module heading and description
     """
     panel_settings[module_name] = {
         "display_name": display_name,
@@ -265,6 +268,10 @@ def register_panel_settings(module_name: str, display_name: str, module_settings
         "icon": icon,
         "settings": module_settings,
     }
+    if display_key:
+        panel_settings[module_name]["display_key"] = display_key
+    if description_key:
+        panel_settings[module_name]["description_key"] = description_key
 
 
 def _panel_option_slug(value) -> str:
@@ -288,9 +295,9 @@ def localized_panel_settings(source: dict | None = None) -> dict:
     for module_name, data in (panel_settings if source is None else source).items():
         ns = f"panel.{module_name.lower()}"
         localized = {
-            "display_name": i18n.t(f"{ns}._display",
+            "display_name": i18n.t(data.get("display_key") or f"{ns}._display",
                                    default=data.get("display_name", module_name)),
-            "description": i18n.t(f"{ns}._desc",
+            "description": i18n.t(data.get("description_key") or f"{ns}._desc",
                                   default=data.get("description", "")),
             "icon": data.get("icon", "⚙️"),
             "settings": [],

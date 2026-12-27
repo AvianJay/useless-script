@@ -131,6 +131,17 @@ class QuickSetupLayoutTests(unittest.TestCase):
     def setUp(self):
         i18n.reload_catalogs()
 
+    def test_custom_action_fields_use_the_request_locale_not_the_import_locale(self):
+        for locale in LOCALES:
+            with self.subTest(locale=locale), i18n.use_locale(locale):
+                modal = AutoModerate.CustomActionModal(None)
+                field = modal.to_dict()["components"][0]["components"][0]
+                self.assertEqual(modal.title, i18n.t("automoderate.modal.custom_action_title"))
+                self.assertEqual(field["label"], i18n.t("automoderate.modal.custom_action_label"))
+                self.assertEqual(field["placeholder"], i18n.t("automoderate.modal.custom_action_ph"))
+                self.assertIn("mute 30m", field["placeholder"])
+                self.assertIn("delete {user}", field["placeholder"])
+
     def test_every_feature_builds_without_row_overflow(self):
         for feature in self.ALL_FEATURES:
             with self.subTest(feature=feature):

@@ -1313,20 +1313,26 @@ def get_guarded_server_item_quote(
 
 # ==================== Autocomplete ====================
 
+def _shop_item_text(key: str, name: str, limit: int, **params) -> str:
+    """只縮短物品名，保留翻譯後可能出現在名稱後面的動詞、數量和價格。"""
+    text = t(key, item=name, **params)
+    if len(text) <= limit:
+        return text
+    keep = max(0, len(name) - (len(text) - limit) - 1)
+    return t(key, item=name[:keep] + "…", **params)[:limit]
+
+
 async def purchasable_items_autocomplete(interaction: discord.Interaction, current: str):
     """可購買物品的自動完成（在伺服器內一律顯示含自定義物品的完整清單）"""
     guild_id = interaction.guild.id if interaction_uses_server_scope(interaction) else None
-    if guild_id:
-        all_items_list = get_all_items_for_guild(guild_id)
-        purchasable = [i for i in all_items_list if (i.get("worth") or 0) > 0]
-    else:
-        purchasable = [i for i in items if (i.get("worth") or 0) > 0]
+    purchasable = [i for i in get_all_items_for_guild(guild_id) if (i.get("worth") or 0) > 0]
     if current:
         purchasable = [i for i in purchasable if current.lower() in i["name"].lower() or current.lower() in i["id"].lower()]
     choices = []
     for item in purchasable[:25]:
         price = get_item_buy_price(item["id"], guild_id) if guild_id else (item.get("worth") or 0)
-        choices.append(app_commands.Choice(name=f"{item['name']} - 💰{price:,.0f}", value=item["id"]))
+        suffix = f" - 💰{price:,.0f}"
+        choices.append(app_commands.Choice(name=item["name"][:100 - len(suffix)] + suffix, value=item["id"]))
     return choices
 
 
@@ -1336,12 +1342,8 @@ async def sellable_items_autocomplete(interaction: discord.Interaction, current:
     user_id = interaction.user.id
     user_items_data = get_user_data(guild_id, user_id, "items", {})
     owned_ids = {item_id for item_id, count in user_items_data.items() if count > 0}
-    if guild_id:
-        all_items_list = get_all_items_for_guild(guild_id)
-    else:
-        all_items_list = items
     sellable = []
-    for item in all_items_list:
+    for item in get_all_items_for_guild(guild_id):
         if item["id"] not in owned_ids or item.get("worth", 0) <= 0:
             continue
         if guild_id:
@@ -1358,7 +1360,9 @@ async def sellable_items_autocomplete(interaction: discord.Interaction, current:
         count = user_items_data.get(item["id"], 0)
         if guild_id:
             count = max(0, count - get_admin_item_count(guild_id, user_id, item["id"]))
-        choices.append(app_commands.Choice(name=t("economy.shop.item_choice", item=item["name"], count=count, price=i18n.fmt_num(price, decimals=0)), value=item["id"]))
+        label = _shop_item_text("economy.shop.item_choice", item["name"], 100,
+                                count=count, price=i18n.fmt_num(price, decimals=0))
+        choices.append(app_commands.Choice(name=label, value=item["id"]))
     return choices
 
 
@@ -1379,12 +1383,12 @@ class ShopView(discord.ui.View):
                 currency = get_currency_name(guild_id)
             else:
                 price = item.get("worth", 0)
-                currency = GLOBAL_CURRENCY_NAME
+                currency = display_currency(GLOBAL_CURRENCY_NAME)
 
             options.append(discord.SelectOption(
                 label=item["name"],
                 value=item["id"],
-                description=f"💰 {price:,.0f} {currency}",
+                description=f"💰 {price:,.0f} {currency}"[:100],
                 emoji="🛒"
             ))
 
@@ -1462,7 +1466,7 @@ class ShopTypeView(i18n.I18nView):
 
 class PurchaseModal(discord.ui.Modal):
     def __init__(self, item: dict, scope: str):
-        super().__init__(title=t("economy.shop.buy_modal_title", item=item["name"]))
+        super().__init__(title=_shop_item_text("economy.shop.buy_modal_title", item["name"], 45))
         self.item = item
         self.scope = scope
 
@@ -1933,12 +1937,12 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         if support_bonus > 0:
             embed.add_field(
                 name=t("economy.reward.support_bonus"),
-                value=f"+{support_bonus:,.0f} {currency_name}（+{support_bonus_count * 10}%）",
+                value=f"+{support_bonus:,.0f} {display_currency(currency_name)}（+{support_bonus_count * 10}%）",
                 inline=False
             )
         embed.add_field(
             name=t("economy.field.current_balance"),
-            value=f"{get_balance(guild_id, user_id):,.2f} {currency_name}",
+            value=f"{get_balance(guild_id, user_id):,.2f} {display_currency(currency_name)}",
             inline=False
         )
         embed.set_footer(text=t("economy.reward.streak_footer", streak=streak))
@@ -2028,12 +2032,12 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         if support_bonus > 0:
             embed.add_field(
                 name=t("economy.reward.support_bonus"),
-                value=f"+{support_bonus:,.0f} {currency_name}（+{support_bonus_count * 10}%）",
+                value=f"+{support_bonus:,.0f} {display_currency(currency_name)}（+{support_bonus_count * 10}%）",
                 inline=False
             )
         embed.add_field(
             name=t("economy.field.current_balance"),
-            value=f"{get_balance(guild_id, user_id):,.2f} {currency_name}",
+            value=f"{get_balance(guild_id, user_id):,.2f} {display_currency(currency_name)}",
             inline=False
         )
         # embed.set_footer(text="AwA")
@@ -2303,7 +2307,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
 
         embed.add_field(
             name=t("economy.field.rate_plain"),
-            value=f"1 {currency_name} = {rate:.4f} {GLOBAL_CURRENCY_NAME}",
+            value=f"1 {currency_name} = {rate:.4f} {display_currency(GLOBAL_CURRENCY_NAME)}",
             inline=False
         )
 
@@ -2617,17 +2621,14 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
 
     @app_commands.command(name=app_commands.locale_str("shop", i18n_key="cmd.economy.economy.shop.name"), description=app_commands.locale_str("View the shop", i18n_key="cmd.economy.economy.shop.desc"))
     async def shop(self, interaction: discord.Interaction):
-        if interaction_uses_server_scope(interaction):
-            purchasable = [item for item in get_all_items_for_guild(interaction.guild.id) if item.get("worth", 0) > 0]
-        else:
-            purchasable = [item for item in items if item.get("worth", 0) > 0]
+        guild_id = interaction.guild.id if interaction_uses_server_scope(interaction) else None
+        purchasable = [item for item in get_all_items_for_guild(guild_id) if item.get("worth", 0) > 0]
         if not purchasable:
             await interaction.response.send_message(t("economy.shop.empty"), ephemeral=True)
             return
 
-        if interaction_uses_server_scope(interaction):
+        if guild_id:
             # 伺服器：顯示兩個商店
-            guild_id = interaction.guild.id
             currency_name = get_currency_name(guild_id)
             rate = get_exchange_rate(guild_id)
 
@@ -2774,7 +2775,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         if offer_item_data:
             offer_text += f"📦 {offer_item_data['name']} x{offer_item_amount}\n"
         if offer_money > 0:
-            offer_text += f"💰 {offer_money:,.2f} {currency_name}\n"
+            offer_text += f"💰 {offer_money:,.2f} {display_currency(currency_name)}\n"
         embed.add_field(
             name=t("economy.trade.offers", user=interaction.user.display_name),
             value=offer_text or t("common.state.none"),
@@ -2785,7 +2786,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         if request_item_data:
             request_text += f"📦 {request_item_data['name']} x{request_item_amount}\n"
         if request_money > 0:
-            request_text += f"💰 {request_money:,.2f} {currency_name}\n"
+            request_text += f"💰 {request_money:,.2f} {display_currency(currency_name)}\n"
         embed.add_field(
             name=t("economy.trade.requests", user=interaction.user.display_name),
             value=request_text or t("common.state.none"),
@@ -2981,6 +2982,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
 
         embed = discord.Embed(title=title, color=0xf1c40f)
         medals = ["🥇", "🥈", "🥉"]
+        display_unit = currency_name if currency == "server" else display_currency(GLOBAL_CURRENCY_NAME)
 
         displayed = 0
         for i, (user_id, data) in enumerate(sorted_users[:15]):
@@ -2988,12 +2990,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
             if bal <= 0:
                 continue
 
-            if currency == "server":
-                display = f"{bal:,.2f} {currency_name}"
-            elif currency == "global":
-                display = f"{bal:,.2f} {GLOBAL_CURRENCY_NAME}"
-            else:
-                display = f"{bal:,.2f} {GLOBAL_CURRENCY_NAME}"
+            display = f"{bal:,.2f} {display_unit}"
 
             medal = medals[displayed] if displayed < 3 else f"**#{displayed+1}**"
             try:
@@ -3067,7 +3064,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
         embed.add_field(name=t("economy.field.currency_name"), value=display_currency(currency_name), inline=True)
         embed.add_field(
             name=t("economy.field.rate_emoji"),
-            value=f"1 {currency_name} = {rate:.4f} {GLOBAL_CURRENCY_NAME}",
+            value=f"1 {currency_name} = {rate:.4f} {display_currency(GLOBAL_CURRENCY_NAME)}",
             inline=True
         )
         embed.add_field(name=t("economy.field.health"), value=health, inline=True)
@@ -3209,7 +3206,7 @@ class Economy(commands.GroupCog, name=app_commands.locale_str("economy", i18n_ke
                 emoji = "📉"
 
             name = f"{emoji} {tx_type}"
-            value = f"{amount_str} {currency}"
+            value = f"{amount_str} {display_currency(currency)}"
             if detail:
                 value += f"\n{detail}"
             value += f"\n{time_str}"

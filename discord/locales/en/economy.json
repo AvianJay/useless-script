@@ -143,7 +143,10 @@
     },
     "history": {
         "empty": "📜 You have no transactions in {scope}.",
-        "footer": "Page {page}/{total} · {count} records total",
+        "footer": {
+            "one": "Page {page}/{total} · {count} record total",
+            "other": "Page {page}/{total} · {count} records total"
+        },
         "title": "📜 {user}'s transactions ({scope})"
     },
     "info": {
@@ -207,7 +210,7 @@
         "hourly_claimed": "⏰ You already claimed your hourly reward! Come back {time}.",
         "hourly_title": "⏱️ Hourly reward ({scope})",
         "streak_bonus": "🔥 Login streak bonus",
-        "streak_footer": "Login streak: {streak} days",
+        "streak_footer": "Login streak: day {streak}",
         "streak_value": "+{bonus} {currency} ({streak}-day streak)",
         "support_bonus": "🎁 Support server bonus",
         "support_hint": "-# Tip: join the [support server]({invite}) for a bonus!"
@@ -274,7 +277,10 @@
         "title_finished": "🧧 Red packet fully claimed",
         "title_refunded": "🧧 Red packet expired & refunded",
         "desc": "A red packet from {creator}. Grab a share with the button below!",
-        "desc_finished": "This red packet ({total} {currency}, {count} shares) has been fully claimed.",
+        "desc_finished": {
+            "one": "This red packet ({total} {currency}, {count} share) has been fully claimed.",
+            "other": "This red packet ({total} {currency}, {count} shares) has been fully claimed."
+        },
         "desc_refunded": "This red packet expired. The remaining {remaining} {currency} was refunded to the creator.",
         "field_total": "Total",
         "field_mode": "Mode",

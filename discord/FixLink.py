@@ -1130,10 +1130,8 @@ class FixLinkSettingsView(i18n.I18nView):
         self.toggle_custom.disabled = not has_selected
         self.delete_custom.disabled = not has_selected
         self.add_custom.disabled = len(custom_platforms) >= MAX_CUSTOM_PLATFORMS
-        if has_selected:
-            key = f"custom:{self.selected_custom_id}"
-            disabled = key in self.config["disabled_platforms"]
-            self.toggle_custom.label = t("fixlink.btn.enable_custom" if disabled else "fixlink.btn.disable_custom")
+        disabled = has_selected and f"custom:{self.selected_custom_id}" in self.config["disabled_platforms"]
+        self.toggle_custom.label = t("fixlink.btn.enable_custom" if disabled else "fixlink.btn.disable_custom_default")
 
     def build_embed(self) -> discord.Embed:
         embed = discord.Embed(title=t("fixlink.embed.settings_title"), color=discord.Color.blurple())

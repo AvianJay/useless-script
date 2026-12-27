@@ -35,6 +35,7 @@ import re
 import sys
 import threading
 import time
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -246,19 +247,14 @@ def catalog_subset(prefixes: tuple[str, ...] | list[str],
                    locale: str | None = None) -> dict[str, Any]:
     """回傳指定前綴的扁平 {key: value} 子集（給前端 window.I18N 用）。
 
-    以 source 的 key 集合為準，值取目標語言、缺則回退原文；
+    以 source 的 key 集合為準，回退順序同 t()（目標語言、基底語言、原文）；
     複數項（dict）原樣傳遞，由 JS 端 t() 做選擇。
     """
     ensure_loaded()
     loc = locale or current_locale()
     source = _catalogs.get(SOURCE_LOCALE, {})
-    target = _catalogs.get(loc, {})
-    result: dict[str, Any] = {}
-    for key, value in source.items():
-        if any(key.startswith(prefix) for prefix in prefixes):
-            target_value = target.get(key)
-            result[key] = target_value if target_value is not None else value
-    return result
+    prefixes = tuple(prefixes)
+    return {key: _lookup_chain(key, loc) for key in source if key.startswith(prefixes)}
 
 
 # ============= 查表 =============
@@ -1008,45 +1004,46 @@ class K(str):
         return obj
 
 
-def _resolve_k(value):
-    if isinstance(value, K):
-        return t(value.key, **value.params)
-    return value
+def _resolve_text_fields(obj, *fields: str) -> None:
+    for attr in fields:
+        value = getattr(obj, attr, None)
+        if isinstance(value, K):
+            setattr(obj, attr, t(value.key, **value.params))
 
 
 def resolve_component_texts(container) -> None:
-    """把 container 內所有元件的 K() label / placeholder / option 解析成當前語言。"""
+    """解析整個 View / Modal 或剛加入的單一元件，不改動 custom_id 和選項值。"""
     walk = getattr(container, "walk_children", None)
     children = walk() if callable(walk) else getattr(container, "children", [])
+    if isinstance(container, discord.ui.Item):
+        # walk_children() 不包含起點本身，例如包住 UserSelect 的 Label。
+        children = chain((container,), children)
     for child in children:
-        for attr in ("label", "placeholder"):
-            value = getattr(child, attr, None)
-            if isinstance(value, K):
-                try:
-                    setattr(child, attr, _resolve_k(value))
-                except Exception:
-                    pass
-        options = getattr(child, "options", None)
-        if options:
-            for option in options:
-                if isinstance(getattr(option, "label", None), K):
-                    option.label = _resolve_k(option.label)
-                if isinstance(getattr(option, "description", None), K):
-                    option.description = _resolve_k(option.description)
+        # discord.ui.Label 的欄位標題是 text，送出時才序列化成 label。
+        _resolve_text_fields(child, "label", "placeholder", "text", "description", "content")
+        for option in getattr(child, "options", None) or ():
+            _resolve_text_fields(option, "label", "description")
 
 
-class I18nView(discord.ui.View):
+class _I18nComponents:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         resolve_component_texts(self)
 
+    def add_item(self, item):
+        # __init__ 只看得到 class body 的元件；動態加入的也需要解析。
+        resolve_component_texts(item)
+        return super().add_item(item)
 
-class I18nModal(discord.ui.Modal):
+
+class I18nView(_I18nComponents, discord.ui.View):
+    pass
+
+
+class I18nModal(_I18nComponents, discord.ui.Modal):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if isinstance(self.title, K):
-            self.title = _resolve_k(self.title)
-        resolve_component_texts(self)
+        _resolve_text_fields(self, "title")
 
 
 # ============= 數字 / 日期 / 清單格式化 =============

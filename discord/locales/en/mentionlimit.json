@@ -73,7 +73,7 @@
         "status": "Status"
     },
     "modal": {
-        "cooldown_label": "Cooldown seconds ({min}-{max}), applied to all selected roles",
+        "cooldown_label": "Selected roles: cooldown ({min}-{max}s)",
         "cooldown_title": "MentionLimit cooldown"
     },
     "mode": {

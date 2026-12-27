@@ -33,7 +33,10 @@
     },
     "clear": {
         "cancelled": "Clearing all auto-replies was cancelled.",
-        "confirm_prompt": "Are you sure you want to clear all auto-replies?\nThere are currently {count}.",
+        "confirm_prompt": {
+            "one": "Are you sure you want to clear the only auto-reply?",
+            "other": "Are you sure you want to clear all {count} auto-replies?"
+        },
         "done": "All auto-replies have been cleared.",
         "timed_out": "Timed out; clearing all auto-replies was cancelled."
     },

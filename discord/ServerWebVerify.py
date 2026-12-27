@@ -802,7 +802,8 @@ async def complete_successful_verification(
         if not released:
             return False
         try:
-            await member.send(t("serverwebverify.dm.verified_success", guild=guild.name))
+            recipient_loc = i18n.resolve_locale(user_id=member.id, guild_id=guild.id)
+            await member.send(t("serverwebverify.dm.verified_success", locale=recipient_loc, guild=guild.name))
         except Exception as error:
             log(f"Failed to DM user {member} about their successful verification: {error}", module_name="ServerWebVerify", level=logging.ERROR, user=member, guild=guild)
         return True
@@ -1911,7 +1912,12 @@ class ServerWebVerify(commands.GroupCog, name=app_commands.locale_str("webverify
         await interaction.followup.send(t("serverwebverify.msg.manually_verified", user=user.mention), ephemeral=True)
         # try to send
         try:
-            embed = discord.Embed(title=t("serverwebverify.embed.status_update_title"), description=t("serverwebverify.embed.manually_verified_desc"), color=0x00ff00)
+            recipient_loc = i18n.resolve_locale(user_id=user.id, guild_id=user.guild.id)
+            embed = discord.Embed(
+                title=t("serverwebverify.embed.status_update_title", locale=recipient_loc),
+                description=t("serverwebverify.embed.manually_verified_desc", locale=recipient_loc),
+                color=0x00ff00,
+            )
             embed.set_footer(text=user.guild.name, icon_url=user.guild.icon.url if user.guild.icon else None)
             embed.set_author(name=interaction.user.name, icon_url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)
             await user.send(embed=embed)

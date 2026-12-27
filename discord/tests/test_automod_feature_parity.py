@@ -108,6 +108,18 @@ class AutomodFeatureParityTests(unittest.TestCase):
                         self.assertTrue(catalogs[loc].get(key),
                                         f"{loc} 缺少 {key}")
 
+    def test_every_setting_has_a_localized_choice_and_summary_label(self):
+        for locale in LOCALES:
+            catalog = _load_catalog(locale)
+            with AutoModerate.i18n.use_locale(locale):
+                for setting in AutoModerate.all_settings:
+                    feature, field = setting.split("-", 1)
+                    with self.subTest(locale=locale, setting=setting):
+                        label = catalog[f"cmd.automoderate.setting.{setting}"]
+                        self.assertNotEqual(label, setting)
+                        self.assertTrue(0 < len(label) <= 100)
+                        self.assertNotEqual(AutoModerate._setting_field_label(feature, field), field)
+
     def test_fallback_wizard_tuples_cover_every_feature(self):
         """備援精靈的 _on_finish 白名單容易漏，用 AST 取出字面 tuple 比對。"""
         import ast
@@ -154,6 +166,19 @@ class AutomodFeatureParityTests(unittest.TestCase):
                 if field["key"] in AutoModerate.AUTOMOD_BOOLEAN_SETTINGS:
                     with self.subTest(feature=schema["id"], field=field["key"]):
                         self.assertEqual(field["type"], "boolean")
+
+
+class AutomodAutocompleteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_by_label_or_id_reaches_settings_after_the_first_page(self):
+        setting = "flagged_user-local_match_mode"
+        self.assertNotIn(setting, AutoModerate.all_settings[:25])
+        for locale in LOCALES:
+            with self.subTest(locale=locale), AutoModerate.i18n.use_locale(locale):
+                label = AutoModerate.i18n.lookup(f"cmd.automoderate.setting.{setting}", locale)
+                self.assertEqual(len(await AutoModerate.settings_autocomplete(None, "")), 25)
+                for query in (setting, label):
+                    choices = await AutoModerate.settings_autocomplete(None, query)
+                    self.assertEqual([(choice.name, choice.value) for choice in choices], [(label, setting)])
 
 
 def _load_catalog(locale: str) -> dict:

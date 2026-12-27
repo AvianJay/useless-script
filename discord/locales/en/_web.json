@@ -225,7 +225,10 @@
             "stickyrole": "Sticky roles",
             "twbus": "Bus / YouBike"
         },
-        "modules_desc": "<strong>{count}</strong> modules currently loaded, across these categories:",
+        "modules_desc": {
+            "one": "<strong>{count}</strong> module currently loaded:",
+            "other": "<strong>{count}</strong> modules currently loaded, across these categories:"
+        },
         "modules_title": "Module Overview",
         "og_desc": "A feature-packed Discord bot with {count}+ modules — dsize, moderation, games, economy, and music included.",
         "stat": {

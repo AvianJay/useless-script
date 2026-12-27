@@ -35,7 +35,10 @@
         "rule_not_created": "not created yet",
         "title": "AntiBeast settings",
         "trigger_disabled": "❌ Disabled\nScope: {scope}",
-        "trigger_enabled": "✅ Enabled - after {count} triggers within {seconds}s, run: `{action}`\nScope: {scope}"
+        "trigger_enabled": {
+            "one": "✅ Enabled - after {count} trigger within {seconds}s, run: `{action}`\nScope: {scope}",
+            "other": "✅ Enabled - after {count} triggers within {seconds}s, run: `{action}`\nScope: {scope}"
+        }
     },
     "default_trigger_action": "kick AntiBeast: {trigger_count} triggers within {time_window}s",
     "err": {
@@ -81,13 +84,19 @@
         "action_disabled": "The repeated-trigger action is currently disabled",
         "action_preview": "Action preview",
         "action_scope": "Action scope",
-        "action_summary": "{count} times within {seconds}s, run `{action}`",
+        "action_summary": {
+            "one": "After {count} trigger within {seconds}s, run `{action}`",
+            "other": "After {count} triggers within {seconds}s, run `{action}`"
+        },
         "action_title": "AntiBeast Setup: repeated-trigger action",
         "bypass_desc": "Pick the roles that need to stay normally mentionable.\nSelected roles are left out of AntiBeast's AutoMod keyword filter.",
         "bypass_select_ph": "Pick the roles to bypass",
         "bypass_title": "AntiBeast Setup: bypassed roles",
         "confirm_action_disabled": "Disabled\nScope: {scope}",
-        "confirm_action_enabled": "{count} times within {seconds}s, run `{action}`\nScope: {scope}",
+        "confirm_action_enabled": {
+            "one": "After {count} trigger within {seconds}s, run `{action}`\nScope: {scope}",
+            "other": "After {count} triggers within {seconds}s, run `{action}`\nScope: {scope}"
+        },
         "confirm_desc": "Review the settings and hit enable; AntiBeast will create/update the AutoMod rule and apply the @everyone permission.",
         "confirm_title": "AntiBeast Setup: confirm",
         "current_action": "Current action",

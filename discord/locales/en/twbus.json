@@ -6,7 +6,10 @@
     },
     "embed": {
         "favorites_title": "My Favorites",
-        "route_footer": "Page {page}/{total} ・ {count} stops total ・ Last updated"
+        "route_footer": {
+            "one": "Page {page}/{total} ・ {count} stop total ・ Last updated",
+            "other": "Page {page}/{total} ・ {count} stops total ・ Last updated"
+        }
     },
     "err": {
         "fav_load_failed": "Error loading favorite item: {error}",

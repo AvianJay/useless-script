@@ -167,6 +167,8 @@ def _register_language_panel_settings():
             },
         ],
         description=t("language.panel.module_description", locale=i18n.SOURCE_LOCALE),
+        display_key="language.panel.module_display",
+        description_key="language.panel.module_description",
         icon="🌐",
     )
 

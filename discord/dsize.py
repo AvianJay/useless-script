@@ -2189,13 +2189,14 @@ async def use_random_attack(interaction: discord.Interaction):
             allowed_mentions=discord.AllowedMentions.none())
         log(f"{interaction.user} used random attack on {target_user.display_name}({target_user.name})({target_user.id}), reduced size: {reduced_size} cm", module_name="dsize", user=interaction.user, guild=interaction.guild)
         try:
-            scope_note = (t("dsize.attack.scope_guild", guild=interaction.guild.name)
-                          if guild_key else t("dsize.attack.scope_global"))
-            await target_user.send(
-                t("dsize.attack.dm", attacker=f"{interaction.user.display_name}({interaction.user.name})",
-                  damage=reduced_size, before=target[1], after=target[1] - reduced_size,
-                  scope=scope_note),
-                allowed_mentions=discord.AllowedMentions.none())
+            async with i18n.guild_scope(guild_key, user_id=target_user.id):
+                scope_note = (t("dsize.attack.scope_guild", guild=interaction.guild.name)
+                              if guild_key else t("dsize.attack.scope_global"))
+                await target_user.send(
+                    t("dsize.attack.dm", attacker=f"{interaction.user.display_name}({interaction.user.name})",
+                      damage=reduced_size, before=target[1], after=target[1] - reduced_size,
+                      scope=scope_note),
+                    allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             pass  # user has DMs disabled
 

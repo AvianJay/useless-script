@@ -334,10 +334,17 @@ async def get_user_global_items_autocomplete(interaction: discord.Interaction, c
     user_id = interaction.user.id
     user_items = get_user_data(0, user_id, "items", {})
     user_items = {item_id: count for item_id, count in user_items.items() if count > 0}
-    choices = [item for item in items if item["id"] in user_items.keys()]
+    choices = [item for item in get_all_items_for_guild() if item["id"] in user_items]
     if current:
         choices = [item for item in choices if current.lower() in item["name"].lower()]
-    return [app_commands.Choice(name=f"{item['name']} x{user_items[item['id']]}", value=item["id"]) for item in choices[:25]]
+    return [_inventory_choice(item, user_items[item["id"]]) for item in choices[:25]]
+
+
+def _inventory_choice(item: dict, count: int, prefix: str = "") -> app_commands.Choice[str]:
+    # 名稱本身可長達 100 字，加入範圍和數量後仍須符合選項長度限制。
+    suffix = f" x{count}"
+    name = item["name"][:100 - len(prefix) - len(suffix)]
+    return app_commands.Choice(name=f"{prefix}{name}{suffix}", value=item["id"])
 
 
 async def get_user_items_scoped_autocomplete(interaction: discord.Interaction, current: str):
@@ -357,7 +364,7 @@ async def get_user_items_scoped_autocomplete(interaction: discord.Interaction, c
     if current:
         choices = [item for item in choices if current.lower() in item["name"].lower()]
     scope_label = "🌐" if guild_id == 0 else "🏦"
-    return [app_commands.Choice(name=f"{scope_label} {item['name']} x{user_items[item['id']]}", value=item["id"]) for item in choices[:25]]
+    return [_inventory_choice(item, user_items[item["id"]], f"{scope_label} ") for item in choices[:25]]
 
 
 async def give_item_to_user(guild_id: int, user_id: int, item_id: str, amount: int = 1, *, admin: bool = False):
@@ -537,12 +544,15 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
             def __init__(self):
                 super().__init__(timeout=pickup_duration)
                 self.interaction = interaction
+                self.post_locale = i18n.current_locale()
                 self.pickup_lock = asyncio.Lock()
             
             async def on_timeout(self):
                 for child in self.children:
                     child.disabled = True
-                await self.interaction.edit_original_response(content=t("itemsystem.msg.drop_expired", user=self.interaction.user.display_name, item=target_item["name"], amount=amount), view=self)
+                await self.interaction.edit_original_response(content=t(
+                    "itemsystem.msg.drop_expired", locale=self.post_locale,
+                    user=self.interaction.user.display_name, item=target_item["name"], amount=amount), view=self)
 
             @discord.ui.button(label=t("itemsystem.btn.pick_up"), style=discord.ButtonStyle.green, custom_id="pick_up_item")
             async def pick_up(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -565,9 +575,13 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
                     remaining_admin_count = max(0, remaining_admin_count - 1)
                     last_pickup = remaining_count == 0
                 log(f"{interaction.user} picked up {target_item['id']} in guild {guild_id}", module_name="ItemSystem")
-                await interaction.response.send_message(t("itemsystem.msg.picked_up", item=target_item["name"]), ephemeral=True)
+                # 私人回覆跟著撿取者；原貼文的文字與物品名稱維持原語言。
+                await interaction.response.send_message(t(
+                    "itemsystem.msg.picked_up", item=localize_builtin_item(target_item)["name"]), ephemeral=True)
                 if last_pickup:
-                    await self.interaction.edit_original_response(content=t("itemsystem.msg.drop_all_picked", user=self.interaction.user.display_name, item=target_item["name"], amount=amount), view=None)
+                    await self.interaction.edit_original_response(content=t(
+                        "itemsystem.msg.drop_all_picked", locale=self.post_locale,
+                        user=self.interaction.user.display_name, item=target_item["name"], amount=amount), view=None)
                     self.stop()
 
         if can_pickup:
@@ -681,9 +695,12 @@ class ItemSystem(commands.GroupCog, name=app_commands.locale_str("item", i18n_ke
         await interaction.followup.send(t("itemsystem.msg.gave", user=f"{user.display_name}(`{user.name}`)", count=removed, item=item["name"]), allowed_mentions=discord.AllowedMentions.none())
         # dm the receiver
         try:
-            recipient_loc = i18n.resolve_locale(user_id=user.id)
-            scope_name = interaction.guild.name if interaction_uses_guild_scope(interaction) and interaction.guild else t("itemsystem.scope.dm", locale=recipient_loc)
-            await user.send(t("itemsystem.msg.received", locale=recipient_loc, sender=f"{interaction.user.display_name}(`{interaction.user.name}`)", count=removed, item=item["name"], scope=scope_name), allowed_mentions=discord.AllowedMentions.none())
+            async with i18n.guild_scope(guild_id or None, user_id=user.id):
+                scope_name = interaction.guild.name if interaction_uses_guild_scope(interaction) and interaction.guild else t("itemsystem.scope.dm")
+                await user.send(t(
+                    "itemsystem.msg.received", sender=f"{interaction.user.display_name}(`{interaction.user.name}`)",
+                    count=removed, item=localize_builtin_item(item)["name"], scope=scope_name),
+                    allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             pass
 
@@ -878,7 +895,8 @@ class ItemModerate(commands.GroupCog, name=app_commands.locale_str("itemmod", i1
         item_id = f"custom_{secrets.token_hex(4)}"
         custom_items[item_id] = {
             "name": name.strip()[:100],
-            "description": (description or t("itemsystem.msg.custom_item_desc"))[:500],
+            # 留空時在讀取時套用觀看者語言，不把管理員的翻譯存進資料庫。
+            "description": (description or "")[:500],
             "content": content.strip()[:2000],
             "remove_after_use": remove_after_use,
             "ephemeral_response": ephemeral_response
@@ -1000,11 +1018,12 @@ class ItemModerate(commands.GroupCog, name=app_commands.locale_str("itemmod", i1
         embed = discord.Embed(title=t("itemsystem.embed.custom_items_title"), color=0x9b59b6)
         for item_id, data in custom_items.items():
             preview = data["content"][:100] + ("..." if len(data["content"]) > 100 else "")
+            description = data.get("description") or t("itemsystem.msg.custom_item_desc")
             worth = data.get("worth")
             shop_line = t("itemsystem.msg.shop_price", price=i18n.fmt_num(worth, decimals=2), currency=get_currency_name(guild_id)) if worth else t("itemsystem.msg.shop_unlisted")
             embed.add_field(
                 name=f"{data['name']} (`{item_id}`)",
-                value=t("itemsystem.msg.content_preview", preview=preview) + f"\n{data.get('description', '')}\n{shop_line}",
+                value=t("itemsystem.msg.content_preview", preview=preview) + f"\n{description}\n{shop_line}",
                 inline=False
             )
         embed.set_footer(text=interaction.guild.name, icon_url=interaction.guild.icon.url if interaction.guild.icon else None)

@@ -12,6 +12,8 @@
 - plural-needed (warning)：zh 值為「{x} + 量詞」但 en 值是純字串（幾乎必然漏了英文複數）
 - untranslated (ratchet)：source 有、目標語言缺/null 的 key 數不得增加（locales/.coverage.json）
 - cmd-name (error)：cmd.*.name 的值必須是合法 Discord 指令名稱（含小寫檢查）
+- runtime-key (error)：t / tn / K 的字面 key（含條件式分支）必須存在，複數項必須提供 count
+- ui-locale (error)：模組載入時建立的 UI 欄位不能立即翻譯，K 也不能搭配未解析的 View / Modal
 - command-metadata (error)：locale_str 的字面 i18n_key 必須存在於原文目錄
 - command-group-i18n (error)：GroupCog 根名稱必須使用帶 i18n_key 的 locale_str
 - hardcoded (error)：locales/.migrated 內的模組不得再有中文字面值（docstring 與 # i18n: skip 除外）
@@ -179,9 +181,43 @@ def _literal_i18n_key(node: ast.AST) -> str | None:
     return None
 
 
-def check_command_metadata(report: Report):
-    """檢查指令 metadata 的原文 key 與 GroupCog 根名稱宣告。"""
+def _literal_choices(node: ast.AST):
+    """只檢查能確定的字串；不對動態 key 猜測可能的值。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield node.value
+    elif isinstance(node, ast.IfExp):
+        yield from _literal_choices(node.body)
+        yield from _literal_choices(node.orelse)
+
+
+def _static_ui_calls(tree: ast.Module) -> dict[ast.Call, str]:
+    """只查模組層級 UI 類別的宣告；方法本體和 callback 內的區域類別已在 locale scope 內。"""
+    result = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        base = next((_call_tail(b) for b in cls.bases
+                     if _call_tail(b) in ("View", "Modal", "LayoutView", "I18nView", "I18nModal")), None)
+        if not base:
+            continue
+        declarations = [kw.value for kw in cls.keywords if kw.arg == "title"]
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                declarations.append(stmt.value)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                declarations.extend(stmt.decorator_list)
+        for declaration in declarations:
+            for node in ast.walk(declaration):
+                if isinstance(node, ast.Call):
+                    result[node] = base
+    return result
+
+
+def check_source_references(report: Report):
+    """檢查執行期翻譯、指令 metadata 與 GroupCog 根名稱宣告。"""
     source_catalog = i18n._catalogs.get(i18n.SOURCE_LOCALE, {})
+    plural_keys = {key for catalog in i18n._catalogs.values()
+                   for key, value in catalog.items() if isinstance(value, dict)}
     for path in ROOT.glob("*.py"):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8-sig"))
@@ -189,6 +225,10 @@ def check_command_metadata(report: Report):
             report.error("command-metadata", f"{path.name}: cannot parse ({error})")
             continue
 
+        imported = {alias.asname or alias.name: alias.name
+                    for stmt in tree.body if isinstance(stmt, ast.ImportFrom) and stmt.module == "i18n"
+                    for alias in stmt.names}
+        static_ui = _static_ui_calls(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 key = _literal_i18n_key(node)
@@ -197,6 +237,28 @@ def check_command_metadata(report: Report):
                         "command-metadata",
                         f"{path.name}:{node.lineno} source catalog missing {key}",
                     )
+                if isinstance(node.func, ast.Name):
+                    name = imported.get(node.func.id)
+                elif isinstance(node.func, ast.Attribute) and _call_tail(node.func.value) in ("i18n", "_i18n"):
+                    name = node.func.attr
+                else:
+                    name = None
+                if name not in ("t", "tn", "K") or not node.args:
+                    continue
+                keywords = {kw.arg for kw in node.keywords}
+                if node in static_ui:
+                    where = f"{path.name}:{node.lineno}"
+                    if name == "K" and static_ui[node] not in ("I18nView", "I18nModal"):
+                        report.error("ui-locale", f"{where}: K needs an I18nView or I18nModal")
+                    elif name != "K" and "locale" not in keywords:
+                        report.error("ui-locale", f"{where}: use K instead of translating at import time")
+                for key in _literal_choices(node.args[0]):
+                    where = f"{path.name}:{node.lineno} {key}"
+                    if source_catalog.get(key) is None:
+                        if "default" not in keywords:
+                            report.error("runtime-key", f"{where}: missing from source catalog")
+                    elif key in plural_keys and name != "tn" and not keywords.intersection({"count", None}):
+                        report.error("runtime-key", f"{where}: missing count for plural entry")
 
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -456,7 +518,7 @@ def run(update_ratchet: bool = False, update_snapshot: bool = False,
         quiet: bool = False) -> Report:
     report = Report()
     untranslated = check_catalogs(report)
-    check_command_metadata(report)
+    check_source_references(report)
     check_ratchet(report, untranslated, update_ratchet)
     check_hardcoded(report)
     check_dsl_frozen(report, update_snapshot)

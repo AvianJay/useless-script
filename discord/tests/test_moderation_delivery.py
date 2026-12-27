@@ -122,6 +122,22 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.guild.fetch_ban.await_count, 3)
         submit.edit_original_response.assert_awaited_once_with(content=notify.t("moderationnotify.msg.not_banned"))
 
+    async def test_japanese_appeal_form_accepts_its_displayed_answers(self):
+        for answer, allowed in (("はい", True), ("いいえ", False)):
+            with self.subTest(answer=answer), notify.i18n.use_locale("ja"), \
+                    patch.object(notify.bot, "fetch_user", return_value=self.user):
+                source = discord.Embed(title="Appeal").add_field(name="ID", value="5")
+                action = NS(message=NS(embeds=[source]), response=AsyncMock(), edit_original_response=AsyncMock())
+                view = notify.ResponseAppealView()
+                await view.response_appeal_button.callback(action)
+                modal = action.response.send_modal.await_args.args[0]
+                self.assertIn(answer, modal.to_dict()["components"][1]["components"][0]["label"])
+                modal.can_appeal._value = answer
+                modal.response._value = "Reply"
+                await modal.on_submit(NS(guild=self.guild, user=NS(name="Mod", display_avatar=None),
+                                         response=AsyncMock()))
+                self.assertEqual(isinstance(self.user.send.await_args.kwargs["view"], notify.AppealView), allowed)
+
 
 class RequestCleanupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

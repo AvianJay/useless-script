@@ -136,6 +136,22 @@ class DSizeBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DSizeScalpelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_item_target_pickers_send_localized_titles_labels_and_placeholders(self):
+        for locale in dsize.i18n.available_locales():
+            for use, title in (
+                (dsize.use_cloud_ruler, "measure_title"),
+                (dsize.use_scalpel, "surgery_title"),
+                (dsize.use_rusty_scalpel, "surgery_title"),
+            ):
+                with self.subTest(locale=locale, item=use.__name__), dsize.i18n.use_locale(locale):
+                    interaction = FakeInteraction()
+                    await use(interaction)
+                    payload = interaction.response.modal.to_dict()
+                    field = payload["components"][0]
+                    self.assertEqual(payload["title"], dsize.t(f"dsize.modal.{title}"))
+                    self.assertEqual(field["label"], dsize.t("dsize.modal.pick_user_label"))
+                    self.assertEqual(field["component"]["placeholder"], dsize.t("dsize.modal.pick_user_ph"))
+
     async def test_scalpel_uses_same_final_size_for_record_display_and_history(self):
         today = datetime.now(timezone(timedelta(hours=8))).date()
         target = types.SimpleNamespace(
@@ -213,6 +229,21 @@ class DSizeRandomAttackTests(unittest.IsolatedAsyncioTestCase):
         await dsize.use_random_attack(self.interaction)
         self.items.remove_item_from_user.assert_awaited_once_with(123, 7, "random_attack", 1)
         self.write.assert_not_called()
+
+    async def test_attack_dm_uses_recipient_locale_including_scope(self):
+        self.interaction.user.name = "operator"
+        target = types.SimpleNamespace(id=42, name="user", display_name="Target", send=AsyncMock())
+        with (
+            patch.object(dsize.bot, "get_user", return_value=target),
+            patch.object(dsize.i18n, "resolve_locale", return_value="en"),
+            patch.object(dsize, "log"),
+            dsize.i18n.use_locale("zh-TW"),
+        ):
+            await dsize.use_random_attack(self.interaction)
+            self.assertEqual(dsize.i18n.current_locale(), "zh-TW")
+        self.assertEqual(target.send.await_args.args[0], dsize.t(
+            "dsize.attack.dm", locale="en", attacker="Operator(operator)", damage=1,
+            before=10, after=9, scope="Server: Guild"))
 
 
 if __name__ == "__main__":

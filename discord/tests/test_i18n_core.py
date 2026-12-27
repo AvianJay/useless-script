@@ -295,6 +295,13 @@ class LookupTests(unittest.TestCase):
         with i18n.use_locale("en-GB"):
             self.assertEqual(i18n.t("x.msg.hello", name="A"), "Hello A")
 
+    def test_frontend_catalog_uses_the_same_locale_chain_and_preserves_plurals(self):
+        subset = i18n.catalog_subset(["x.msg.", "x.unit."], locale="en-GB")
+        self.assertEqual(subset["x.msg.hello"], "Hello {name}")
+        self.assertEqual(subset["x.msg.only_zh"], "只有中文")
+        self.assertEqual(subset["x.unit.items"]["one"], "{count} item")
+        self.assertNotIn("x.unit.items", i18n.catalog_subset(("x.msg.",), locale="en"))
+
     def test_missing_key_returns_key(self):
         with i18n.use_locale("en"):
             self.assertEqual(i18n.t("x.msg.nope"), "x.msg.nope")
@@ -367,6 +374,65 @@ class KAndViewTests(unittest.TestCase):
             view = MyView(timeout=None)
         labels = [child.label for child in view.children]
         self.assertIn("確認", labels)
+
+    def test_modal_resolves_label_and_nested_select_per_instance(self):
+        class Picker(i18n.I18nModal, title=i18n.K("dsize.modal.measure_title")):
+            target = discord.ui.Label(
+                text=i18n.K("dsize.modal.pick_user_label"),
+                description=i18n.K("common.state.default_value", value="Test"),
+                component=discord.ui.UserSelect(
+                    placeholder=i18n.K("dsize.modal.pick_user_ph"), custom_id="target"),
+            )
+
+        modals = {}
+        for locale in i18n.available_locales():
+            with i18n.use_locale(locale):
+                modals[locale] = Picker()
+        # Serialize after leaving the scope and constructing the other instances.
+        for locale, modal in modals.items():
+            with self.subTest(locale=locale):
+                data = modal.to_dict()
+                label = data["components"][0]
+                self.assertEqual(data["title"], i18n.lookup("dsize.modal.measure_title", locale))
+                self.assertEqual(label["label"], i18n.lookup("dsize.modal.pick_user_label", locale))
+                self.assertEqual(label["description"], i18n.t(
+                    "common.state.default_value", locale=locale, value="Test"))
+                self.assertEqual(label["component"]["placeholder"],
+                                 i18n.lookup("dsize.modal.pick_user_ph", locale))
+                self.assertEqual(label["component"]["custom_id"], "target")
+
+    def test_add_item_resolves_dynamic_select_and_nested_modal_fields(self):
+        with i18n.use_locale("en"):
+            view = i18n.I18nView()
+            select = discord.ui.Select(
+                placeholder=i18n.K("minigames.bigtwo.select.rules_ph"),
+                options=[discord.SelectOption(
+                    label=i18n.K("common.btn.confirm"), value="confirm",
+                    description=i18n.K("common.unit.items", count=2))],
+            )
+            self.assertIs(view.add_item(select), view)
+            self.assertEqual(select.placeholder, i18n.t("minigames.bigtwo.select.rules_ph"))
+            self.assertEqual(select.options[0].label, "Confirm")
+            self.assertEqual(select.options[0].description, "2 items")
+            self.assertEqual(select.options[0].value, "confirm")
+
+            modal = i18n.I18nModal(title="Test")
+            field = discord.ui.Label(
+                text=i18n.K("dsize.modal.pick_user_label"),
+                component=discord.ui.UserSelect(placeholder=i18n.K("dsize.modal.pick_user_ph")),
+            )
+            self.assertIs(modal.add_item(field), modal)
+            self.assertEqual(field.text, "Pick a user")
+            self.assertEqual(field.component.placeholder, "Pick a user")
+
+    def test_strict_mode_does_not_swallow_missing_component_key(self):
+        class Broken(i18n.I18nView):
+            @discord.ui.button(label=i18n.K("missing.btn.key"))
+            async def broken(self, interaction, button):
+                pass
+
+        with patch.object(i18n, "STRICT", True), self.assertRaises(i18n.MissingTranslationError):
+            Broken()
 
     def test_plain_view_degrades_to_key(self):
         class PlainView(discord.ui.View):

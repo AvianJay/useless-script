@@ -20,6 +20,84 @@ import economy_integrity as ledger
 from database import Database
 
 
+class ItemLocaleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.ruler = {
+            "id": "cloud_ruler", "name": "雲端尺", "worth": 200,
+            "name_key": "dsize.item.cloud_ruler.name", "desc_key": "dsize.item.cloud_ruler.desc",
+        }
+        self.enterContext(patch.object(items, "items", [self.ruler]))
+        self.enterContext(patch.object(items, "log"))
+        self.enterContext(patch.object(items, "get_interaction_scope_guild_id", return_value=123))
+        self.enterContext(patch.object(items, "interaction_uses_guild_scope", return_value=True))
+        self.interaction = InventoryCommandTests.make_interaction(1)
+        self.other = InventoryCommandTests.make_interaction(2)
+
+    async def test_global_shop_and_autocomplete_use_translated_names_but_keep_ids(self):
+        with (
+            patch.object(economy, "interaction_uses_server_scope", return_value=False),
+            patch.object(economy, "get_user_data", return_value={"cloud_ruler": 1}),
+            patch.object(items, "get_user_data", return_value={"cloud_ruler": 1}),
+            patch.object(items, "get_custom_items", side_effect=AssertionError("server items in global shop")),
+        ):
+            for locale in items.i18n.available_locales():
+                with self.subTest(locale=locale), items.i18n.use_locale(locale):
+                    name = items.t("dsize.item.cloud_ruler.name")
+                    for autocomplete in (items.get_user_global_items_autocomplete,
+                                         economy.purchasable_items_autocomplete, economy.sellable_items_autocomplete):
+                        choices = await autocomplete(self.interaction, name)
+                        self.assertEqual([choice.value for choice in choices], ["cloud_ruler"])
+                        self.assertIn(name, choices[0].name)
+                    await economy.Economy.shop.callback(None, self.interaction)
+                    result = self.interaction.response.send_message.await_args.kwargs
+                    self.assertEqual(result["embed"].fields[0].name, name)
+                    self.assertIn(items.t("dsize.item.cloud_ruler.desc"), result["embed"].fields[0].value)
+                    option = result["view"].item_select.options[0]
+                    self.assertEqual((option.label, option.value), (name, "cloud_ruler"))
+                    self.assertIn(items.t("economy.currency.global"), option.description)
+        self.assertEqual(self.ruler["name"], "雲端尺")
+
+    async def test_gift_and_pickup_localize_item_for_each_recipient(self):
+        with (
+            items.i18n.use_locale("zh-TW"),
+            patch.object(items.i18n, "resolve_locale", return_value="en"),
+            patch.object(ledger, "transfer_item", return_value=1),
+            patch.object(ledger, "remove_item", return_value=(1, 0)),
+            patch.object(items, "get_user_items", return_value=1),
+            patch.object(items, "give_item_to_user"),
+        ):
+            await items.ItemSystem.give_item.callback(None, self.interaction, self.other.user, "cloud_ruler")
+            self.assertIn("雲端尺", self.interaction.followup.send.await_args.args[0])
+            self.assertIn("Cloud ruler", self.other.user.send.await_args.args[0])
+            self.assertEqual(items.i18n.current_locale(), "zh-TW")
+            await items.ItemSystem.drop_item.callback(None, self.interaction, "cloud_ruler")
+            view = self.interaction.response.send_message.await_args.kwargs["view"]
+        with items.i18n.use_locale("en"):
+            await view.pick_up.callback(self.other)
+            self.assertIn("Cloud ruler", self.other.response.send_message.await_args.args[0])
+        self.assertEqual(self.interaction.edit_original_response.await_args.kwargs["content"], items.t(
+            "itemsystem.msg.drop_all_picked", locale="zh-TW", user="test", item="雲端尺", amount=1))
+
+    async def test_long_custom_names_fit_choice_and_purchase_title_without_changing_id(self):
+        custom = {"id": "custom_test", "name": "龍" * 100, "worth": 50}
+        self.interaction.namespace = SimpleNamespace(scope="server")
+        with (
+            patch.object(items, "get_user_data", return_value={"custom_test": 12}),
+            patch.object(items, "get_all_items_for_guild", return_value=[custom]),
+        ):
+            choice, = await items.get_user_items_scoped_autocomplete(self.interaction, "")
+        self.assertEqual(choice.value, custom["id"])
+        self.assertLessEqual(len(choice.name), 100)
+        self.assertTrue(choice.name.endswith(" x12"))
+        for locale in items.i18n.available_locales():
+            with self.subTest(locale=locale), items.i18n.use_locale(locale):
+                modal = economy.PurchaseModal(custom, "server")
+                self.assertLessEqual(len(modal.title), 45)
+                self.assertEqual(modal.title.replace("龍", ""), items.t(
+                    "economy.shop.buy_modal_title", item="…"))
+                self.assertEqual(modal.item["name"], "龍" * 100)
+
+
 class InventoryCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())

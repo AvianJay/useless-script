@@ -513,14 +513,41 @@ def _text_similarity(a: str, b: str) -> float:
         return 0.0
     return SequenceMatcher(None, a, b).ratio()
 
+def _setting_label(key: str) -> str:
+    return t_enum("cmd.automoderate.setting", key)
+
+
+def _setting_field_label(feature: str, field: str) -> str:
+    if field == "enabled":
+        return t("common.state.enabled")
+    for prefix in ("automoderate.field", "gettingstarted.automod.field",
+                   f"gettingstarted.automod.feature.{feature}.field"):
+        if i18n.has_key(f"{prefix}.{field}"):
+            return t_enum(prefix, field)
+    return field  # 保留舊版或未識別的設定
+
+
+def _setting_display_value(feature: str, field: str, value):
+    if field == "allowed_server_ids":
+        return format_allowed_server_ids(value)
+    if isinstance(value, bool):
+        return t("common.state.yes" if value else "common.state.no")
+    if field in ("action_source", "local_match_mode", "detect_mode") and isinstance(value, str):
+        return t_enum(f"gettingstarted.automod.feature.{feature}.option", value, default=value)
+    return value
+
+
 async def settings_autocomplete(interaction: discord.Interaction, current: str):
-    return [
-        app_commands.Choice(
-            name=app_commands.locale_str(key, i18n_key=f"cmd.automoderate.setting.{key}"),
-            value=key,
-        )
-        for key in all_settings if current.lower() in key.lower()
-    ][:25]  # Discord 限制最多 25 個選項
+    # 用實際顯示的名稱和原始 ID 搜尋，再套用 Discord 的 25 筆限制。
+    query = current.casefold()
+    choices = []
+    for key in all_settings:
+        label = _setting_label(key)
+        if query in key.casefold() or query in label.casefold():
+            choices.append(app_commands.Choice(name=label, value=key))
+            if len(choices) == 25:
+                break
+    return choices
 
 
 async def action_value_autocomplete(interaction: discord.Interaction, current: str):
@@ -654,8 +681,8 @@ class QuickSetupActionConfirmationView(discord.ui.View):
 
 class CustomActionModal(i18n.I18nModal, title=i18n.K("automoderate.modal.custom_action_title")):
     action_input = discord.ui.TextInput(
-        label=t("automoderate.modal.custom_action_label"),
-        placeholder=t("automoderate.modal.custom_action_ph"),
+        label=i18n.K("automoderate.modal.custom_action_label"),
+        placeholder=i18n.K("automoderate.modal.custom_action_ph"),
         required=True,
         max_length=500,
         style=discord.TextStyle.paragraph,
@@ -1300,11 +1327,10 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         embed = discord.Embed(title=t("automoderate.settings_title"), color=0x00ff00)
         desc = ""
         for key, value in automod_settings.items():
-            desc += f"**{key}**:"
+            desc += f"**{t_enum('automoderate.feature_name', key, default=key)}**:"
             for subkey, subvalue in value.items():
-                if subkey == "allowed_server_ids":
-                    subvalue = format_allowed_server_ids(subvalue)
-                desc += f"\n - {subkey}: {subvalue}"
+                field = _setting_field_label(key, subkey)
+                desc += f"\n - {field}: {_setting_display_value(key, subkey, subvalue)}"
             desc += "\n"
         embed.description = desc
         await interaction.response.send_message(embed=embed)
@@ -1351,7 +1377,7 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         if not await _save_settings(interaction, guild_id, automod_settings):
             return
         await interaction.response.send_message(
-            t("automoderate.msg.toggled", setting=setting,
+            t("automoderate.msg.toggled", setting=t_enum("automoderate.feature_name", setting, default=setting),
               status=t("common.state.enabled" if enable == "True" else "common.state.disabled")))
         
         if setting == "scamtrap" and enable == "True":
@@ -1473,7 +1499,7 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
         if setting_key in AUTOMOD_BOOLEAN_SETTINGS:
             normalized_value = str(value).strip().lower()
             if normalized_value not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
-                await interaction.response.send_message(t("automoderate.err.boolean_expected", setting=setting), ephemeral=True)
+                await interaction.response.send_message(t("automoderate.err.boolean_expected", setting=_setting_label(setting)), ephemeral=True)
                 return
             value = _is_truthy(normalized_value)
         if setting_base == "flagged_user" and setting_key == "action_source":
@@ -1548,9 +1574,9 @@ class AutoModerate(commands.GroupCog, name=app_commands.locale_str("automod", i1
                 embed=build_action_preview_embed(action_analysis, title=t("automoderate.action_setup_done_title"), saved=True),
             )
         else:
-            if setting_key == "allowed_server_ids":
-                value = format_allowed_server_ids(value)
-            await interaction.response.send_message(t("automoderate.msg.setting_set", setting=setting, value=value))
+            await interaction.response.send_message(t(
+                "automoderate.msg.setting_set", setting=_setting_label(setting),
+                value=_setting_display_value(setting_base, setting_key, value)))
     
     @app_commands.command(name=app_commands.locale_str("check-action", i18n_key="cmd.automoderate.automod.check_action.name"), description=app_commands.locale_str("Check whether an automod action command is valid", i18n_key="cmd.automoderate.automod.check_action.desc"))
     @app_commands.describe(action=app_commands.locale_str("The action command to check", i18n_key="cmd.automoderate.automod.check_action.param.action"))

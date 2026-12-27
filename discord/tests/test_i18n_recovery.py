@@ -104,6 +104,45 @@ class TranslationToolTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.module = self.root / "Example.py"
 
+    def test_runtime_keys_check_both_conditional_branches_and_delayed_fields(self):
+        self.module.write_text(
+            'import i18n\nfrom i18n import t as tr\n'
+            'tr("ok" if enabled else "missing.toggle")\n'
+            'i18n.K("missing.label")\n'
+            'tr("items")\n'
+            'i18n.tn("items", n)\ntr("items", **params)\n'
+            'tr("optional", default="fallback")\ntr(dynamic_key)\n',
+            encoding="utf-8",
+        )
+        catalogs = {"zh-TW": {"ok": "ok", "items": "項目"},
+                    "en": {"items": {"one": "item", "other": "items"}}}
+        report = lint.Report()
+        with patch.object(lint, "ROOT", self.root), patch.object(i18n, "_catalogs", catalogs):
+            lint.check_source_references(report)
+        self.assertEqual(len(report.errors), 3, report.errors)
+        for issue in ("missing.toggle", "missing.label", "missing count"):
+            self.assertTrue(any(issue in error for error in report.errors), issue)
+
+    def test_ui_keys_must_be_resolved_at_instance_creation_not_module_import(self):
+        self.module.write_text(
+            'import i18n\nfrom i18n import t\n'
+            'class Eager(i18n.I18nModal, title=i18n.K("ok")):\n'
+            '    field = discord.ui.TextInput(label=t("ok"))\n'
+            'class Plain(discord.ui.View):\n'
+            '    @discord.ui.button(label=i18n.K("ok"))\n'
+            '    async def click(self): pass\n'
+            'class Good(i18n.I18nView):\n'
+            '    @discord.ui.button(label=i18n.K("ok"))\n'
+            '    async def click(self):\n'
+            '        class Local(discord.ui.Modal, title=t("ok")): pass\n',
+            encoding="utf-8",
+        )
+        report = lint.Report()
+        with patch.object(lint, "ROOT", self.root), patch.object(i18n, "_catalogs", {"zh-TW": {"ok": "ok"}}):
+            lint.check_source_references(report)
+        self.assertEqual(len(report.errors), 2, report.errors)
+        self.assertTrue(all("[ui-locale]" in error for error in report.errors))
+
     def test_skip_regions_are_identical_in_extraction_and_lint(self):
         self.module.write_text(
             '# i18n: skip-start\nprint("測試")\nprint(f"顯示 {x}")\n'
