@@ -217,6 +217,47 @@ class AILayoutFitTests(unittest.TestCase):
         self.assertEqual(L.text_length(layout.nodes), L.TEXT_BUDGET - 100)
         self.assertTrue(layout.nodes[0].children[0].content.endswith("…"))
 
+    def test_fit_keeps_the_attached_file_when_pieces_are_dropped(self):
+        rows = "".join(f"<buttons><button url='https://e.com/{index}'>B</button></buttons>Text {index}" for index in range(30))
+        for text in (rows, f"{rows}<container>Card<file></file></container>", f"<file></file>{rows}"):
+            with self.subTest(text=text[-40:]):
+                layout = parse(text, file_name="answer.txt")
+
+                L.fit_layout(layout)
+
+                self.assertTrue(layout.trimmed)
+                self.assertLessEqual(L.count_components(layout.nodes), L.MAX_COMPONENTS)
+                self.assertIn(L.FileBlock("attachment://answer.txt"), [
+                    child for node in layout.nodes for child in getattr(node, "children", [node])
+                ])
+
+    def test_shrink_cuts_text_from_the_end_and_keeps_buttons(self):
+        layout = parse(f"開頭{'字' * 1000}<buttons><button url='https://e.com'>B</button></buttons>{'尾' * 1000}")
+
+        self.assertTrue(L.shrink_layout(layout, 1200))
+
+        first, row, last = layout.nodes
+        self.assertTrue(layout.trimmed)
+        self.assertEqual(first.content, "開頭" + "字" * 1000)
+        self.assertIsInstance(row, L.ButtonRow)
+        self.assertEqual(last.content, "尾" * 599 + "…")  # 3000 bytes 刪掉 1200，結尾的 … 也算在內
+
+    def test_shrink_drops_pieces_when_there_is_not_enough_text(self):
+        layout = parse("短<buttons><button url='https://e.com'>B</button></buttons>", file_name="answer.txt")
+
+        self.assertTrue(L.shrink_layout(layout, 5000))
+        self.assertEqual(layout.nodes, [L.Text("短"), L.FileBlock("attachment://answer.txt")])
+        while layout.nodes:
+            self.assertTrue(L.shrink_layout(layout, 5000))
+        self.assertFalse(L.shrink_layout(layout, 5000))
+
+    def test_message_size_counts_bytes_and_media(self):
+        text = {"type": 10, "content": '中文"media":{'}
+        gallery = {"type": 12, "items": [{"media": {"url": "attachment://a.png"}}] * 2}
+
+        self.assertEqual(L.message_size([text]), len('[{"type":10,"content":"中文\\"media\\":{"}]'.encode()))
+        self.assertEqual(L.message_size([gallery]), L.json_size([gallery]) + 2 * L.MEDIA_BYTES)
+
 
 class AILayoutTextTests(unittest.TestCase):
     def test_history_keeps_renderable_followups_instead_of_inventing_bracket_markup(self):

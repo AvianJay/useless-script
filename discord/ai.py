@@ -1153,7 +1153,7 @@ Layout markup (Discord Components V2). Plain Markdown is the default; use layout
 - <separator spacing="large" divider="false"/> adds a larger or invisible gap. A line with only --- is still a normal divider.
 - <buttons><button url="https://..." emoji="...">Label</button></buttons> shows up to 5 link buttons (http/https only). emoji is optional and must be a single emoji.
 - <file></file> places the send_as_file attachment; without it the file appears at the end.
-- One reply holds at most 40 layout pieces and about 3600 visible characters. Anything beyond that is cut off, so keep layouts compact.
+- One reply holds at most 40 layout pieces and about 3600 visible characters (about 2800 in Chinese, Japanese, or Korean). Anything beyond that is cut off, so keep layouts compact.
 
 Follow-up choices (use rarely):
 - A <button> without url, or <select placeholder="..."><option description="...">Choice</option>...</select>, sends its label to you as the clicker's next message.
@@ -1169,8 +1169,9 @@ class AIResponseBuilder:
     """使用 Component V2 (LayoutView) 建立 AI 回應"""
 
     RESPONSE_MAX_MEDIA_COMPONENTS = ai_layout.MAX_MEDIA_COST
-    # 判斷要不要自動轉成檔案時，替 header／warning／footer 預留的字數
+    # 判斷要不要自動轉成檔案時，替 header／warning／footer 預留的字數與 bytes（bytes 也包含元件結構）
     RESPONSE_RESERVED_TEXT = 350
+    RESPONSE_RESERVED_BYTES = 900
     ZERO_WIDTH_SPACE = chr(0x200B)
     BUTTON_STYLES = {
         "primary": discord.ButtonStyle.primary,
@@ -1361,6 +1362,7 @@ class AIResponseBuilder:
         header: str | None = None,
         file_name: str | None = None,
         requester_id: int | None = None,
+        byte_budget: int = ai_layout.BYTE_BUDGET,
     ) -> discord.ui.LayoutView:
         """建立 AI 回應的 LayoutView"""
         layout = cls._parse_response_layout(response_text, generated_image_attachments, file_name=file_name)
@@ -1389,9 +1391,40 @@ class AIResponseBuilder:
             reserved_components=reserved_components,
             reserved_text=sum(len(text) for text in fixed_texts) + len(trimmed_notice),
         )
-        if layout.trimmed:
-            notices.append(trimmed_notice)
 
+        # 字數沒超過，bytes 還是可能超過（中文一個字 3 bytes），所以量實際要送出的內容，太大就再刪短
+        while True:
+            view, has_followups = cls._build_response_view(
+                layout,
+                wrap=wrap,
+                header=header,
+                warning_text=warning_text,
+                notices=[*notices, trimmed_notice] if layout.trimmed else notices,
+                footer_text=footer_text,
+                requester_id=requester_id,
+            )
+            excess = ai_layout.message_size(view.to_components()) - byte_budget
+            if excess <= 0 or not ai_layout.shrink_layout(layout, excess):
+                break
+        if has_followups:
+            # 追問元件是全域註冊的 DynamicItem。先 stop() 讓這個 view 不被存進 ViewStore，
+            # 否則 view 逾時被移除時，會連 DynamicItem 的全域註冊一起拿掉（見 MessageImage.UpvoteView.on_timeout）
+            view.stop()
+        return view
+
+    @classmethod
+    def _build_response_view(
+        cls,
+        layout: ai_layout.Layout,
+        *,
+        wrap: bool,
+        header: str | None,
+        warning_text: str | None,
+        notices: list[str],
+        footer_text: str | None,
+        requester_id: int | None,
+    ) -> tuple[discord.ui.LayoutView, bool]:
+        """把排好的版面組成 view；回傳 view 與有沒有追問元件"""
         view = discord.ui.LayoutView()
         target = discord.ui.Container(accent_colour=discord.Colour.blurple()) if wrap else view
         if header:
@@ -1411,11 +1444,7 @@ class AIResponseBuilder:
             target.add_item(discord.ui.TextDisplay(footer_text))
         if wrap:
             view.add_item(target)
-        if has_followups:
-            # 追問元件是全域註冊的 DynamicItem。先 stop() 讓這個 view 不被存進 ViewStore，
-            # 否則 view 逾時被移除時，會連 DynamicItem 的全域註冊一起拿掉（見 MessageImage.UpvoteView.on_timeout）
-            view.stop()
-        return view
+        return view, has_followups
 
     @staticmethod
     def create_error_view(error_message: str) -> discord.ui.LayoutView:
@@ -3795,17 +3824,19 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
     ) -> tuple:
         """送出最終的 CV2 回覆，回傳 (訊息, 圖片是否已附上, 文字檔是否已附上)。
 
-        AI 排的版面被 Discord 拒絕（400）時，改用去掉版面標記的內容重送一次。
+        AI 排的版面被 Discord 拒絕（400），或整則訊息太大（413）時，改用去掉版面標記的內容重送一次；
+        太大的那種再砍半，免得 Discord 哪天調低上限就完全送不出去。
         """
         inline_file = self._can_inline_file_response(file_payload, image_payloads)
         file_name = str(file_payload.get("filename")) if inline_file else None
 
-        def build(text: str):
+        def build(text: str, **limits):
             view = AIResponseBuilder.create_response_view(
                 text,
                 generated_image_attachments=image_payloads,
                 file_name=file_name,
                 **view_options,
+                **limits,
             )
             # discord.File 只能送一次，重送時要重新建立
             files = self._build_pending_image_files(image_payloads)
@@ -3818,14 +3849,17 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         try:
             message = await send(view, files)
         except discord.HTTPException as error:
-            if error.status != 400:
+            if error.status not in (400, 413):
                 raise
             log(
                 f"AI response layout was rejected, resending without layout tags: {error}",
                 module_name="AI",
                 level=logging.WARNING,
             )
-            view, files, images_attached = build(AIResponseBuilder.strip_layout_tags_for_fallback(response_text))
+            view, files, images_attached = build(
+                AIResponseBuilder.strip_layout_tags_for_fallback(response_text),
+                **({"byte_budget": ai_layout.BYTE_BUDGET // 2} if error.status == 413 else {}),
+            )
             message = await send(view, files)
         return message, images_attached, inline_file
 
@@ -4047,9 +4081,13 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             resolved_response_text = f"{resolved_response_text.rstrip()}\n\n{source_lines}".strip()
 
         visible_length = ai_layout.visible_text_length(resolved_response_text)
-        if (
-            pending_file_response is None
-            and visible_length > self.AI_AUTO_FILE_THRESHOLD - AIResponseBuilder.RESPONSE_RESERVED_TEXT
+        # 標記和網址送出去也佔空間，所以 bytes 用整段原文估
+        response_bytes = (
+            ai_layout.json_size(resolved_response_text) + len(pending_image_attachments) * ai_layout.MEDIA_BYTES
+        )
+        if pending_file_response is None and (
+            visible_length > self.AI_AUTO_FILE_THRESHOLD - AIResponseBuilder.RESPONSE_RESERVED_TEXT
+            or response_bytes > ai_layout.BYTE_BUDGET - AIResponseBuilder.RESPONSE_RESERVED_BYTES
         ):
             summary = t("ai.msg.response_converted_to_file", length=len(resolved_response_text))
             pending_file_response = self._queue_auto_file_response(

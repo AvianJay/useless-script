@@ -26,7 +26,7 @@ Meet the bot's resident chaos gremlin: me owo I chat, answer questions, search t
 ## What replies look like
 
 - Replies may be laid out as cards or galleries, or include link buttons. Complete Markdown tables and math (LaTeX) are rendered as images automatically.
-- Replies that are too long (more than roughly 3,650 visible characters) are turned into a `.txt` attachment with a short summary. I also use `send_as_file` on my own for long lists, code, or logs.
+- Replies that are too long (more than roughly 3,650 visible characters, or 2,900 in Chinese or Japanese) are turned into a `.txt` attachment with a short summary. I also use `send_as_file` on my own for long lists, code, or logs.
 - When you need to pick between a few options, I may add **follow-up buttons or a menu**. Clicking one sends that text to the AI as the clicker's next message and is billed like a normal message. Anyone can click by default, but I can restrict them to the original asker.
 - When key info is missing, I post a question card with up to 4 choices plus a button to type your own answer. **Only the asker can answer.** I wait 120 seconds by default (300 max). A timeout is not a yes, and I won't make up an answer.
 

@@ -271,11 +271,13 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.cog, "_build_pending_image_files", side_effect=lambda _: []),
             patch("ai.render_rich_markdown_images", side_effect=lambda text, **_: (text, [])),
         ):
-            for length in (3650, 3651):
+            # 中文一個字佔 3 bytes，會先碰到 Discord 的大小上限，所以更早就要改成檔案
+            for text, as_file in (("a" * 3650, False), ("a" * 3651, True), ("字" * 2932, False), ("字" * 2933, True)):
+                length = len(text)
                 for slash in (False, True):
                     with self.subTest(length=length, slash=slash):
                         self.balance = 10000.0
-                        self.generate.return_value = ("a" * length, "test model", 0.1, None)
+                        self.generate.return_value = (text, "test model", 0.1, None)
                         if slash:
                             interaction = self._slash_prompt_interaction(SimpleNamespace(id=1001))
                             await AICommands.ai_chat.callback(self.cog, interaction, message="ask")
@@ -284,8 +286,8 @@ class AIRequestDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.balance, 10000 - 3 - length)
                         self.assertEqual(self.charge.call_args.args, (99, length))
                         history = self.add_message.call_args.args[2]
-                        if length == 3651:
-                            self.assertIn("[file:ai-response-long.txt, chars=3651]", history)
+                        if as_file:
+                            self.assertIn(f"[file:ai-response-long.txt, chars={length}]", history)
                         else:
                             self.assertNotIn("[file:", history)
         self.refund.assert_not_called()

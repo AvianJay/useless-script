@@ -1,6 +1,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import discord
 
@@ -8,7 +10,9 @@ import discord
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
-from ai import AIFollowupButton, AIFollowupSelect, AIResponseBuilder, ConversationManager
+import ai_layout
+from ai import AICommands, AIFollowupButton, AIFollowupSelect, AIResponseBuilder, ConversationManager
+from i18n import t
 
 
 class AIResponseMediaTests(unittest.TestCase):
@@ -250,10 +254,71 @@ class AIResponseMediaTests(unittest.TestCase):
         self.assertLessEqual(view.content_length(), 3950)
         self.assertIn("-# ", view.children[0].children[-1].content)
 
+    def test_long_chinese_layout_stays_within_the_byte_limit(self):
+        images = [{"filename": f"{index}.png", "content": b"img"} for index in range(9)]
+        options = "".join(f'<option description="{"述" * 100}">{index}{"選" * 90}</option>' for index in range(25))
+        cases = {
+            "text": ("這是中文。" * 1000, [], True),
+            "images": ("這是中文。" * 1000, images, True),
+            "own container": ("<container>" + "這是中文。" * 1000 + "</container>", images, True),
+            "menu alone is too big": (f"請選擇<select>{options}</select>", [], True),
+            "fits": ("這是中文。" * 560, [], False),
+        }
+        for name, (response, attachments, trimmed) in cases.items():
+            with self.subTest(name):
+                view = AIResponseBuilder.create_response_view(
+                    response,
+                    user=None,
+                    model_name="model",
+                    response_time="1s",
+                    warning="小心",
+                    generated_image_attachments=attachments,
+                )
+                texts = [item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)]
+
+                self.assertLessEqual(ai_layout.message_size(view.to_components()), ai_layout.BYTE_BUDGET)
+                self.assertEqual(t("ai.msg.layout_trimmed") in texts, trimmed)
+                self.assertEqual(texts[-1], "-# model | 1s")
+                self.assertEqual(
+                    sum(len(item.items) for item in view.walk_children() if isinstance(item, discord.ui.MediaGallery)),
+                    len(attachments),
+                )
+
     def test_empty_response_still_has_a_component(self):
         view = AIResponseBuilder.create_response_view("", user=None, show_cost=False, show_model=False)
 
         self.assertEqual(view.total_children_count, 2)
+
+
+class AIResponseResendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejected_reply_is_sent_again_and_much_smaller_when_it_was_too_large(self):
+        cog = AICommands(SimpleNamespace(user=SimpleNamespace(id=999)))
+        text = "<container>" + "這是中文。" * 560 + "</container>"
+        for status, limit in ((400, ai_layout.BYTE_BUDGET), (413, ai_layout.BYTE_BUDGET // 2)):
+            with self.subTest(status=status), patch("ai.log"):
+                sent = SimpleNamespace(id=1)
+                error = discord.HTTPException(SimpleNamespace(status=status, reason="fixture"), "fixture")
+                send = AsyncMock(side_effect=[error, sent])
+
+                message, images_attached, file_attached = await cog._send_ai_response_view(
+                    send, text, [], {"filename": "answer.txt", "content": "全文"}, user=None
+                )
+
+                self.assertIs(message, sent)
+                self.assertEqual((images_attached, file_attached), (False, True))
+                (first, first_files), (second, second_files) = (call.args for call in send.await_args_list)
+                self.assertGreater(ai_layout.message_size(first.to_components()), ai_layout.BYTE_BUDGET // 2)
+                self.assertLessEqual(ai_layout.message_size(second.to_components()), limit)
+                self.assertTrue(any(isinstance(item, discord.ui.File) for item in second.walk_children()))
+                self.assertIsNot(first_files[0], second_files[0])
+
+    async def test_other_errors_are_not_retried(self):
+        cog = AICommands(SimpleNamespace(user=SimpleNamespace(id=999)))
+        send = AsyncMock(side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="fixture"), "fixture"))
+
+        with self.assertRaises(discord.HTTPException):
+            await cog._send_ai_response_view(send, "answer", [], None, user=None)
+        send.assert_awaited_once()
 
 
 if __name__ == "__main__":

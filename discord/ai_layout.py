@@ -3,7 +3,9 @@
 這裡只處理純資料，實際建立 discord.ui 元件在 ai.py 的 AIResponseBuilder。
 """
 
+import bisect
 import html
+import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import Callable
@@ -14,6 +16,10 @@ import emoji as emoji_lib
 
 MAX_COMPONENTS = 40
 TEXT_BUDGET = 3950
+# Discord 文件沒寫的上限：整則訊息的 UTF-8 大小（含元件的 JSON 結構）到約 10,200 bytes 就會被退回（413）。
+# 中文一個字佔 3 bytes，會比字數上限更早碰到。附件圖片與檔案另外各多算約 190 bytes
+BYTE_BUDGET = 9700
+MEDIA_BYTES = 200
 MAX_MEDIA_COST = 9
 THUMBNAIL_MEDIA_COST = 3
 GALLERY_MAX_ITEMS = 10
@@ -765,17 +771,35 @@ def _sections_to_text(nodes: list) -> list:
     return result
 
 
+def _only_files(node) -> bool:
+    return isinstance(node, FileBlock) or (isinstance(node, Container) and all(map(_only_files, node.children)))
+
+
 def _drop_last(nodes: list) -> list:
+    """拿掉最後一個元件；文字檔附件留到最後，因為沒有元件指到它，送出去也看不到"""
     nodes = list(nodes)
-    last = nodes[-1]
+    index = next((index for index in reversed(range(len(nodes))) if not _only_files(nodes[index])), -1)
+    last = nodes[index]
     if isinstance(last, Container) and len(last.children) > 1:
-        nodes[-1] = replace(last, children=last.children[:-1])
+        nodes[index] = replace(last, children=_drop_last(last.children))
     else:
-        nodes.pop()
+        nodes.pop(index)
     return nodes
 
 
-def _truncate_text(nodes: list, allowance: int) -> list:
+def json_size(value) -> int:
+    """送給 Discord 時佔的 bytes"""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
+
+
+def message_size(components: list[dict]) -> int:
+    """整則訊息的估計大小，跟 BYTE_BUDGET 比較用"""
+    text = json.dumps(components, ensure_ascii=False, separators=(",", ":"))
+    media = text.count('"media":{') + text.count('"file":{')  # 內文裡的引號會跳脫，不會誤算
+    return len(text.encode("utf-8", "replace")) + media * MEDIA_BYTES
+
+
+def _truncate_text(nodes: list, allowance: int, measure: Callable[[str], int] = len) -> list:
     remaining = allowance
 
     def walk(items: list) -> list:
@@ -789,14 +813,15 @@ def _truncate_text(nodes: list, allowance: int) -> list:
                 continue
             if isinstance(node, (Text, Section)):
                 content = node.content if isinstance(node, Text) else node.text
-                if len(content) <= remaining:
-                    remaining -= len(content)
+                if measure(content) <= remaining:
+                    remaining -= measure(content)
                     result.append(node)
-                elif remaining > 1:
-                    result.append(Text(content[: remaining - 1].rstrip() + "…"))
-                    remaining = 0
-                else:
-                    remaining = 0
+                    continue
+                room = remaining - measure("…")
+                remaining = 0
+                if room > 0:
+                    length = bisect.bisect_right(range(len(content) + 1), room, key=lambda n: measure(content[:n])) - 1
+                    result.append(Text(content[:length].rstrip() + "…"))
                 continue
             if isinstance(node, Thumbnail):
                 remaining = max(0, remaining - 1)
@@ -835,6 +860,23 @@ def fit_layout(
     layout.nodes = nodes
     layout.trimmed = layout.trimmed or trimmed
     return layout
+
+
+def shrink_layout(layout: Layout, excess: int) -> bool:
+    """從尾端刪掉約 excess bytes 的文字，按鈕和選單盡量留著；文字不夠刪就拿掉最後一個元件。沒東西可刪時回傳 False"""
+    def measure(text: str) -> int:
+        return json_size(text) - 2  # 不含頭尾的引號
+
+    if not layout.nodes:
+        return False
+    texts = [item[0] for kind, item in flatten_layout_items(layout.nodes) if kind == "text"]
+    allowance = sum(measure(text) for text in texts) - excess
+    if allowance > 0:
+        layout.nodes = _truncate_text(layout.nodes, allowance, measure)
+    else:
+        layout.nodes = _drop_last(layout.nodes)
+    layout.trimmed = True
+    return True
 
 
 def flatten_layout_items(nodes: list) -> list[tuple[str, object]]:
