@@ -27,7 +27,7 @@ The notice shows the server name, the reason and who did it (when I can find out
 
 1. The punished user presses "Submit appeal" in the DM and writes their case (up to 1000 characters). Each notice allows one appeal, and the button is disabled after sending; if the timeout has already ended, the appeal is refused.
 2. The appeal shows up in the appeal channel with two buttons: "Reply to appeal" and "Add to appeal blacklist".
-3. "Reply to appeal" asks for a reply (up to 1000 characters) and whether they may appeal again (type `y` or `yes` to allow). I DM the reply to the user, with a fresh appeal button if allowed, and the appeal card gets marked as replied.
+3. "Reply to appeal" asks for a reply (up to 1000 characters) and a Yes/No choice on whether they may appeal again. I DM the reply to the user, with a fresh appeal button if allowed, and the appeal card gets marked as replied.
 4. "Add to appeal blacklist" seals the deal: future notices for that person come without an appeal button, and the buttons on old notices stop working too.
 
 > **Heads up:** only people with "Administrator", "Manage Server", "Ban Members", "Kick Members" or "Timeout Members" can press the buttons in the appeal channel; anyone else gets turned away. The buttons keep working after I restart.

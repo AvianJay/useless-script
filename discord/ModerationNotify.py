@@ -67,6 +67,20 @@ ch2en_map = {  # i18n: skip
 _KNOWN_ACTIONS = ("kick", "ban", "mute", "blacklist")
 
 
+def _handled_view(view_type: type[i18n.I18nView], locale: str) -> discord.ui.View:
+    """已處理的訊息改掛這份停用的按鈕。
+
+    重啟後，舊訊息共用 on_ready 註冊的同一個 view；直接停用或 stop() 它，
+    其他訊息的按鈕也會跟著失效，所以一定要另外建一份。
+    """
+    with i18n.use_locale(locale):
+        view = view_type()
+    for child in view.children:
+        child.disabled = True
+    view.stop()
+    return view
+
+
 class ResponseAppealView(i18n.I18nView):
     def __init__(self):
         super().__init__(timeout=None)
@@ -88,15 +102,22 @@ class ResponseAppealView(i18n.I18nView):
 
     @discord.ui.button(label=i18n.K("moderationnotify.btn.respond_appeal"), style=discord.ButtonStyle.primary, emoji="⚖️", custom_id="response_appeal_button")
     async def response_appeal_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        origself = self
         class ResponseAppealModal(discord.ui.Modal, title=t("moderationnotify.modal.respond_title")):
-            response = discord.ui.TextInput(label=t("moderationnotify.modal.respond_label"), style=discord.TextStyle.paragraph, required=True, max_length=1000)
-            can_appeal = discord.ui.TextInput(label=t("moderationnotify.modal.can_appeal_label"), style=discord.TextStyle.short, required=True, max_length=3)
+            response = discord.ui.Label(
+                text=t("moderationnotify.modal.respond_label"),
+                component=discord.ui.TextInput(style=discord.TextStyle.paragraph, required=True, max_length=1000),
+            )
+            can_appeal = discord.ui.Label(
+                text=t("moderationnotify.modal.can_appeal_label"),
+                component=discord.ui.RadioGroup(options=[
+                    discord.RadioGroupOption(label=t("common.state.yes"), value="yes"),
+                    discord.RadioGroupOption(label=t("common.state.no"), value="no"),
+                ]),
+            )
 
             async def on_submit(self, modal_interaction: discord.Interaction):
-                # 接受各語系表單提示的肯定回答，不依賴送出時的語言。
-                raw_can_appeal = self.can_appeal.value.strip().lower()
-                can_appeal = raw_can_appeal in ("是", "はい") or raw_can_appeal.startswith("y")  # i18n: skip
+                reply = self.response.component.value
+                can_appeal = self.can_appeal.component.value == "yes"
                 message = interaction.message  # 直接使用 interaction.message
                 user_id = int(message.embeds[0].fields[0].value)  # 機器約定：fields[0] 是用戶 ID
                 user = await bot.fetch_user(user_id)  # 獲取用戶對象
@@ -110,7 +131,7 @@ class ResponseAppealView(i18n.I18nView):
                     timestamp=datetime.now(timezone.utc)
                 )
                 embed.add_field(name=t("moderationnotify.field.guild_id", locale=loc), value=modal_interaction.guild.id if modal_interaction.guild else "?", inline=True)
-                embed.add_field(name=t("moderationnotify.field.reply_content", locale=loc), value=self.response.value, inline=False)
+                embed.add_field(name=t("moderationnotify.field.reply_content", locale=loc), value=reply, inline=False)
                 embed.add_field(name=t("moderationnotify.field.can_appeal_again", locale=loc), value=yes_no, inline=False)
                 embed.set_footer(text=f"{modal_interaction.guild.name}", icon_url=modal_interaction.guild.icon.url if modal_interaction.guild.icon else None)
                 if can_appeal:
@@ -125,19 +146,16 @@ class ResponseAppealView(i18n.I18nView):
                 except discord.Forbidden:
                     await modal_interaction.response.send_message(t("moderationnotify.msg.reply_dm_blocked"), ephemeral=True)
                     return
-                for child in origself.children:
-                    child.disabled = True
                 # 原始 embed 在申訴頻道（guild 共享），後綴以伺服器語言渲染
                 guild_loc = i18n.resolve_locale(guild_id=modal_interaction.guild.id) if modal_interaction.guild else i18n.SOURCE_LOCALE
                 admin_yes_no = t("common.state.yes", locale=guild_loc) if can_appeal else t("common.state.no", locale=guild_loc)
                 origembed = message.embeds[0]
                 origembed.title += t("moderationnotify.suffix.replied", locale=guild_loc)
                 origembed.color = discord.Color.green()
-                origembed.add_field(name=t("moderationnotify.field.admin_reply", locale=guild_loc), value=self.response.value, inline=False)
+                origembed.add_field(name=t("moderationnotify.field.admin_reply", locale=guild_loc), value=reply, inline=False)
                 origembed.add_field(name=t("moderationnotify.field.can_appeal_again", locale=guild_loc), value=admin_yes_no, inline=False)
                 origembed.set_footer(text=t("moderationnotify.footer.replied_by", locale=guild_loc, user=modal_interaction.user.name), icon_url=modal_interaction.user.display_avatar.url if modal_interaction.user and modal_interaction.user.display_avatar else None)
-                await interaction.edit_original_response(embed=origembed, view=origself)
-                origself.stop()
+                await interaction.edit_original_response(embed=origembed, view=_handled_view(ResponseAppealView, guild_loc))
         await interaction.response.send_modal(ResponseAppealModal())
 
     @discord.ui.button(label=i18n.K("moderationnotify.btn.blacklist_appeal"), style=discord.ButtonStyle.danger, emoji="⛔", custom_id="blacklist_appeal_button")
@@ -151,16 +169,13 @@ class ResponseAppealView(i18n.I18nView):
             return
         blacklist.append(user_id)
         set_server_config(guild_id, "appeal_blacklist", blacklist)
-        await interaction.response.send_message(t("moderationnotify.msg.blacklisted"), ephemeral=True)
-        for child in self.children:
-            child.disabled = True
         guild_loc = i18n.resolve_locale(guild_id=guild_id)
         origembed = message.embeds[0]
         origembed.title += t("moderationnotify.suffix.blacklisted", locale=guild_loc)
         origembed.color = discord.Color.red()
         origembed.add_field(name=t("moderationnotify.field.admin_action", locale=guild_loc), value=t("moderationnotify.msg.action_blacklist", locale=guild_loc), inline=False)
-        await interaction.edit_original_response(embed=origembed, view=self)
-        self.stop()
+        await interaction.response.edit_message(embed=origembed, view=_handled_view(ResponseAppealView, guild_loc))
+        await interaction.followup.send(t("moderationnotify.msg.blacklisted"), ephemeral=True)
 
 
 async def _appeal_error(guild_id, user):
@@ -187,7 +202,6 @@ class AppealView(i18n.I18nView):
 
     @discord.ui.button(label=i18n.K("moderationnotify.btn.appeal"), style=discord.ButtonStyle.primary, emoji="📩", custom_id="appeal_button")
     async def appeal_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        origself = self
         class AppealModal(discord.ui.Modal, title=t("moderationnotify.modal.appeal_title")):
             reason = discord.ui.TextInput(label=t("moderationnotify.modal.appeal_label"), style=discord.TextStyle.paragraph, required=True, max_length=1000)
 
@@ -226,10 +240,8 @@ class AppealView(i18n.I18nView):
                     await modal_interaction.edit_original_response(content=t("common.err.generic"))
                     return
                 await modal_interaction.edit_original_response(content=t("moderationnotify.msg.appeal_submitted"))
-                for child in origself.children:
-                    child.disabled = True
-                await interaction.edit_original_response(view=origself)
-                origself.stop()
+                user_loc = i18n.resolve_locale(user_id=modal_interaction.user.id, guild_id=guild_id)
+                await interaction.edit_original_response(view=_handled_view(AppealView, user_loc))
         # check if banned or muted
         message = interaction.message  # 直接使用 interaction.message (DM 中也能用)
         guild_id = int(message.embeds[0].fields[0].value)  # 機器約定：DM 通知的 fields[0] 是伺服器 ID

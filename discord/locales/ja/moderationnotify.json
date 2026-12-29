@@ -2,7 +2,7 @@
     "btn": {
         "appeal": "異議申し立てを送信する",
         "blacklist_appeal": "異議申し立てのブラックリストに追加",
-        "confirm_unblacklist": "削除の確認",
+        "confirm_unblacklist": "解除する",
         "respond_appeal": "異議申し立てに対する返信"
     },
     "dm": {
@@ -15,25 +15,25 @@
     },
     "embed": {
         "appeal_reply_desc": "{guild} のモデレーターからあなたの異議申し立てに対する返信を受け取りました。",
-        "appeal_reply_title": "控訴の返答",
+        "appeal_reply_title": "異議申し立てへの返信",
         "blacklist_desc": {
             "one": "{count} ユーザーがブラックリストに登録されています",
             "other": "{count} ユーザーがブラックリストに登録されています"
         },
-        "blacklist_title": "ブラックリストへの異議申し立て",
+        "blacklist_title": "異議申し立てのブラックリスト",
         "new_appeal_desc": "{user} (`{user_id}`) からの異議申し立て。",
-        "new_appeal_title": "新規ユーザーへのアピール"
+        "new_appeal_title": "新しい異議申し立て"
     },
     "field": {
         "admin_action": "モデレーターのアクション",
         "admin_reply": "モデレーターの返答",
         "appeal_method": "異議申し立ての方法",
-        "appeal_reason": "控訴理由",
+        "appeal_reason": "異議申し立ての理由",
         "blacklist_users": "ブラックリストに登録されたユーザー",
-        "can_appeal_again": "再度控訴する可能性がある",
+        "can_appeal_again": "再度の異議申し立てを許可",
         "guild_id": "サーバーID",
         "reply_content": "返信",
-        "until": "まで",
+        "until": "解除日時",
         "user_id": "ユーザーID"
     },
     "footer": {
@@ -41,9 +41,9 @@
         "replied_by": "{user} - 返信しました"
     },
     "modal": {
-        "appeal_label": "控訴の理由を説明してください",
-        "appeal_title": "ユーザーアピール",
-        "can_appeal_label": "ユーザーが再度異議を申し立てることを許可しますか? (はい/いいえ)",
+        "appeal_label": "異議申し立ての理由を書いてください",
+        "appeal_title": "異議申し立て",
+        "can_appeal_label": "ユーザーが再度異議を申し立てることを許可しますか?",
         "respond_label": "あなたの返事",
         "respond_title": "ユーザーの異議申し立てに返信する"
     },
@@ -68,18 +68,18 @@
         "channel_no_permission": "ボットはそのチャンネルでメッセージを送信できません。別のものを選択してください。",
         "guild_not_found": "サーバーが見つかりませんでした。モデレータに連絡してください。",
         "invalid_action": "無効な罰タイプです。",
-        "no_reason": "提供されません",
-        "not_banned": "禁止されていないので、異議を申し立てる必要はありません。",
-        "not_muted": "あなたはミュートされていないので、アピールすることは何もありません。",
+        "no_reason": "記載なし",
+        "not_banned": "BAN されていないため、異議申し立てはできません。",
+        "not_muted": "ミュートされていないため、異議申し立てはできません。",
         "notify_set": "{action} の通知は {state} になりました。",
-        "reply_dm_blocked": "ユーザーにメッセージを送信できませんでした。彼らのDMは閉鎖されている可能性があります。",
+        "reply_dm_blocked": "ユーザーにメッセージを送信できませんでした。相手が DM を受け取らない設定にしている可能性があります。",
         "reply_sent": "あなたの返信はユーザーに送信されました。",
-        "unblacklist_confirm": "{user} はすでに異議申し立てのブラックリストに登録されています。それらを削除しますか?",
+        "unblacklist_confirm": "{user} はすでに異議申し立てのブラックリストに登録されています。解除しますか？",
         "unblacklisted": "{user} を異議申し立てのブラックリストから削除しました。",
         "unknown_user": "不明なユーザー"
     },
     "suffix": {
-        "blacklisted": " (ブラックリストに載っています)",
-        "replied": " （答えた）"
+        "blacklisted": "（ブラックリストに追加済み）",
+        "replied": "（返信済み）"
     }
 }

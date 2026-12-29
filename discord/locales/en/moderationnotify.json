@@ -43,7 +43,7 @@
     "modal": {
         "appeal_label": "Describe the grounds for your appeal",
         "appeal_title": "User appeal",
-        "can_appeal_label": "Allow the user to appeal again? (y/n)",
+        "can_appeal_label": "Allow the user to appeal again?",
         "respond_label": "Your reply",
         "respond_title": "Reply to user appeal"
     },

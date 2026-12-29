@@ -122,21 +122,95 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.guild.fetch_ban.await_count, 3)
         submit.edit_original_response.assert_awaited_once_with(content=notify.t("moderationnotify.msg.not_banned"))
 
-    async def test_japanese_appeal_form_accepts_its_displayed_answers(self):
-        for answer, allowed in (("はい", True), ("いいえ", False)):
-            with self.subTest(answer=answer), notify.i18n.use_locale("ja"), \
-                    patch.object(notify.bot, "fetch_user", return_value=self.user):
-                source = discord.Embed(title="Appeal").add_field(name="ID", value="5")
-                action = NS(message=NS(embeds=[source]), response=AsyncMock(), edit_original_response=AsyncMock())
-                view = notify.ResponseAppealView()
-                await view.response_appeal_button.callback(action)
-                modal = action.response.send_modal.await_args.args[0]
-                self.assertIn(answer, modal.to_dict()["components"][1]["components"][0]["label"])
-                modal.can_appeal._value = answer
-                modal.response._value = "Reply"
-                await modal.on_submit(NS(guild=self.guild, user=NS(name="Mod", display_avatar=None),
-                                         response=AsyncMock()))
-                self.assertEqual(isinstance(self.user.send.await_args.kwargs["view"], notify.AppealView), allowed)
+    async def test_appeal_reply_form_offers_localized_choice_and_follows_it(self):
+        for locale, labels in (("zh-TW", ["是", "否"]), ("en", ["Yes", "No"]), ("ja", ["はい", "いいえ"])):
+            for picked, allowed in zip(labels, (True, False)):
+                with self.subTest(locale=locale, picked=picked), notify.i18n.use_locale(locale), \
+                        patch.object(notify.bot, "fetch_user", return_value=self.user):
+                    source = discord.Embed(title="Appeal").add_field(name="ID", value="5")
+                    action = NS(message=NS(embeds=[source]), response=AsyncMock(), edit_original_response=AsyncMock())
+                    view = notify.ResponseAppealView()
+                    await view.response_appeal_button.callback(action)
+                    modal = action.response.send_modal.await_args.args[0]
+                    reply, group = (label["component"] for label in modal.to_dict()["components"])
+                    self.assertEqual([option["label"] for option in group["options"]], labels)
+                    choice = next(option["value"] for option in group["options"] if option["label"] == picked)
+                    # The same nested payload Discord sends when the form is submitted.
+                    modal._refresh(None, [
+                        {"type": 18, "component": {"type": field["type"], "custom_id": field["custom_id"], "value": value}}
+                        for field, value in ((reply, "Reply"), (group, choice))
+                    ], {})
+                    await modal.on_submit(NS(guild=self.guild, user=NS(name="Mod", display_avatar=None),
+                                             response=AsyncMock()))
+                    sent = self.user.send.await_args.kwargs
+                    self.assertIn("Reply", [field.value for field in sent["embed"].fields])
+                    self.assertEqual(isinstance(sent["view"], notify.AppealView), allowed)
+
+
+class SharedAppealButtonTests(unittest.IsolatedAsyncioTestCase):
+    """After a restart one registered view answers the buttons on every older message."""
+
+    def setUp(self):
+        self.user = NS(id=5, name="User", mention="<@5>", display_name="User", display_avatar=NS(url="https://example.org/a.png"),
+                       send=AsyncMock())
+        self.moderator = NS(id=8, name="Mod", display_avatar=None)
+        self.guild = NS(id=1, name="Fixture", icon=None)
+        self.settings = {"user_appeal_channel": 10}
+        self.channel = NS(send=AsyncMock())
+        self.enterContext(patch.object(notify, "get_server_config", lambda guild, key, default=None: self.settings.get(key, default)))
+        self.enterContext(patch.object(notify, "set_server_config", lambda guild, key, value: self.settings.update({key: value})))
+        self.enterContext(patch.object(notify, "_appeal_error", AsyncMock(return_value=None)))
+        self.enterContext(patch.object(notify.bot, "fetch_user", AsyncMock(return_value=self.user)))
+        self.enterContext(patch.object(notify.bot, "get_channel", return_value=self.channel))
+        # Staff messages follow the server language, private messages the recipient's.
+        self.enterContext(patch.object(
+            notify.i18n, "resolve_locale", side_effect=lambda user_id=None, guild_id=None: "en" if user_id else "ja"))
+
+    def _click(self, *fields):
+        embed = discord.Embed(title="Appeal")
+        for value in fields:
+            embed.add_field(name="ID", value=str(value))
+        return NS(message=NS(embeds=[embed]), user=self.user, response=AsyncMock(), followup=AsyncMock(),
+                  edit_original_response=AsyncMock())
+
+    def _submit(self, user):
+        return NS(guild=self.guild, user=user, response=AsyncMock(), edit_original_response=AsyncMock())
+
+    def _assert_only_this_message_is_done(self, shared, shown, locale):
+        self.assertFalse(shared.is_finished())
+        self.assertFalse(any(button.disabled for button in shared.children))
+        self.assertTrue(all(button.disabled for button in shown.children))
+        with notify.i18n.use_locale(locale):
+            expected = [button.label for button in type(shared)().children]
+        self.assertEqual([button.label for button in shown.children], expected)
+
+    async def test_replying_to_one_appeal_leaves_the_other_cards_working(self):
+        view, action = notify.ResponseAppealView(), self._click(5, 1)
+        await view.response_appeal_button.callback(action)
+        modal = action.response.send_modal.await_args.args[0]
+        modal.response.component._value, modal.can_appeal.component._value = "Reply", "no"
+        await modal.on_submit(self._submit(self.moderator))
+        self._assert_only_this_message_is_done(view, action.edit_original_response.await_args.kwargs["view"], "ja")
+
+    async def test_blacklisting_marks_the_card_and_leaves_the_other_cards_working(self):
+        view, action = notify.ResponseAppealView(), self._click(5, 1)
+        with notify.i18n.use_locale("en"):
+            await view.blacklist_appeal_button.callback(action)
+        self.assertEqual(self.settings["appeal_blacklist"], [5])
+        card = action.response.edit_message.await_args.kwargs
+        self.assertIn(notify.t("moderationnotify.suffix.blacklisted", locale="ja"), card["embed"].title)
+        self._assert_only_this_message_is_done(view, card["view"], "ja")
+        action.followup.send.assert_awaited_once_with(
+            notify.t("moderationnotify.msg.blacklisted", locale="en"), ephemeral=True)
+
+    async def test_appealing_once_leaves_the_other_notices_working(self):
+        view, action = notify.AppealView(), self._click(1)
+        await view.appeal_button.callback(action)
+        modal = action.response.send_modal.await_args.args[0]
+        modal.reason._value = "Please"
+        await modal.on_submit(self._submit(self.user))
+        self.channel.send.assert_awaited_once()
+        self._assert_only_this_message_is_done(view, action.edit_original_response.await_args.kwargs["view"], "en")
 
 
 class RequestCleanupTests(unittest.IsolatedAsyncioTestCase):

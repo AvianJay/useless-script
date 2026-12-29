@@ -42,7 +42,7 @@
     "modal": {
         "appeal_label": "請描述你的申訴理由",
         "appeal_title": "用戶申訴",
-        "can_appeal_label": "是否允許用戶再次申訴？（是/否）",
+        "can_appeal_label": "是否允許用戶再次申訴？",
         "respond_label": "請輸入你的回覆內容",
         "respond_title": "回覆用戶申訴"
     },
