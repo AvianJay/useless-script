@@ -1039,7 +1039,8 @@ async def createtranscript(ctx, channel_id: int, after_message_id: int=None, bef
             messages=messages,
             tz_info="Asia/Taipei",
             guild=channel.guild,
-            bot=bot
+            bot=bot,
+            raise_exceptions=True,
         )
 
         # send as file

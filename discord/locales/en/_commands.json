@@ -3367,7 +3367,7 @@
                 "name": "setup",
                 "param": {
                     "category": "Category where ticket channels are created",
-                    "log_channel": "Channel for transcripts after closing (omit to skip transcripts)",
+                    "log_channel": "Channel for transcripts after closing (omit to keep the current setting)",
                     "panel_channel": "Channel for the ticket panel with its open button",
                     "publish": "Publish the panel message immediately (default: yes)",
                     "staff_role": "Staff role (add more roles in the server panel)"

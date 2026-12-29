@@ -17,7 +17,7 @@ Members need to talk to the mods privately? One click on the panel button and I 
 
 ## From setup to closed
 
-1. **Setup**: an admin runs `/ticket setup`. I check my own permissions first: the category needs "View Channel", "Manage Channels" and "Manage Permissions", the panel channel needs "Send Messages" and "Embed Links", and the log channel needs "Send Messages" and "Attach Files". If anything is missing, **nothing is saved** and I list what to fix.
+1. **Setup**: an admin runs `/ticket setup`. I check my own permissions first: the category needs "View Channel", "Manage Channels" and "Manage Permissions", the panel channel needs "View Channel", "Send Messages" and "Embed Links", and the log channel needs "View Channel", "Send Messages", "Embed Links" and "Attach Files". If anything is missing, **nothing is saved** and I list what to fix.
 2. **Opening**: a member clicks a panel button → a form asks for a "Subject" and "Description" → I create the ticket with a welcome message, an info card (opener, type, subject, description, opened at) and two buttons: "🙋 Claim" and "🔒 Close".
 3. **Claiming**: staff hit "Claim" or use `/ticket claim`, and the info card shows who claimed it. A ticket can only be claimed once, first come first served.
 4. **Pulling people in**: need a third person? `/ticket add` them, then `/ticket remove` them when they're done.
@@ -63,10 +63,11 @@ With no types, the panel has a single "Open Ticket" button. `/ticket types add` 
 
 ## Transcripts
 
-- On close, I grab the latest **2000** messages in the ticket and export them as an HTML file (timestamps in Taipei time). If HTML generation fails, you get a plain `.txt` instead.
+- On close, I grab the latest **2000** messages in the ticket and export them as an HTML file (timestamps in Taipei time). If HTML generation fails or the file is too large, you get a plain `.txt` instead.
 - It goes to the log channel together with a summary: opener, claimer, closer, subject, message count, close reason and duration.
-- **No log channel means no transcript.** Once it's closed, it's gone. Leaving out `log_channel` in `/ticket setup` doesn't clear an existing one.
-- I need "Read Message History" in the ticket and "View Channel", "Send Messages" and "Attach Files" in the log channel, otherwise the transcript is skipped.
+- When closing deletes the channel or thread, I post the transcript to the log channel first. If posting fails (say, I'm missing "Embed Links", or Discord has a hiccup), nothing is deleted and the ticket stays open, so you can fix it and close again.
+- **No log channel means no transcript.** Once it's closed, it's gone. The confirmation before closing tells you whether one will be saved. Leaving out `log_channel` in `/ticket setup` keeps the current one.
+- I need "Read Message History" in the ticket and "View Channel", "Send Messages" and "Attach Files" in the log channel. If any of those is missing, the ticket still closes, but **without a transcript**.
 - If the bot runs a website, the log message also gets a "🌐 View transcript on the web" button, so you can read it without downloading anything.
 
 > **Heads up:** web transcript links don't require a login. Anyone with the URL can open them, so don't paste them in public channels.

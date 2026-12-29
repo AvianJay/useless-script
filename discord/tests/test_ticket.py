@@ -1,5 +1,8 @@
+import contextlib
+import io
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,8 +11,12 @@ DISCORD_DIR = Path(__file__).resolve().parents[1]
 if str(DISCORD_DIR) not in sys.path:
     sys.path.insert(0, str(DISCORD_DIR))
 
+import globalenv
 import i18n
-import Ticket
+
+with patch.object(globalenv, "modules", ["Website"]):
+    import Ticket
+    import Website
 
 
 class TicketRuntimeNameTests(unittest.IsolatedAsyncioTestCase):
@@ -456,7 +463,8 @@ class TicketThreadModeTests(unittest.IsolatedAsyncioTestCase):
             patch.object(Ticket, "get_server_config", side_effect=_config_getter(config)),
             patch.object(Ticket, "set_server_config", side_effect=lambda guild, key, data: config.update({key: data})),
             patch.object(Ticket, "config", return_value=""),
-            patch.object(Ticket, "build_transcript_file", AsyncMock(return_value=(object(), 5))),
+            patch.object(Ticket, "build_transcript_files",
+                         AsyncMock(return_value=([SimpleNamespace(filename="ticket-7.html")], 5))),
             patch.object(Ticket, "log"),
             patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key),
             patch.object(i18n, "resolve_locale", return_value="en"),
@@ -520,6 +528,282 @@ class TicketThreadModeTests(unittest.IsolatedAsyncioTestCase):
             save.assert_called_once_with(1, [tickets[0], tickets[2]])
 
 
+class TicketTranscriptTests(unittest.IsolatedAsyncioTestCase):
+    """Once a channel is deleted, the transcript in the log channel is the only copy left."""
+
+    # Threads are deleted too when the server turns off archiving.
+    KINDS = (Ticket.discord.TextChannel, Ticket.discord.Thread)
+
+    def setUp(self):
+        self.events = []
+        self.entry = {"channel_id": 99, "owner_id": 2, "number": 7, "subject": "Refund"}
+        self.config = {"ticket_log_channel": 10, "ticket_thread_archive_on_close": False}
+        self.closer = SimpleNamespace(id=3, mention="<@3>")
+        self.guild = SimpleNamespace(
+            id=1, me=object(), get_channel=lambda cid: {10: self.log_channel}.get(cid), fetch_channel=AsyncMock())
+        self.log_message = SimpleNamespace(
+            id=700, attachments=[], edit=AsyncMock(),
+            delete=AsyncMock(side_effect=lambda: self.events.append("withdraw")))
+        self.log_channel = SimpleNamespace(
+            guild=self.guild, permissions_for=lambda _: Ticket.discord.Permissions.all(),
+            send=AsyncMock(side_effect=self._save))
+        self.files = [SimpleNamespace(filename="ticket-7.html"), SimpleNamespace(filename="ticket-7.txt")]
+        self.enterContext(patch.object(Ticket, "get_server_config", side_effect=_config_getter(self.config)))
+        self.enterContext(patch.object(
+            Ticket, "set_server_config", side_effect=lambda guild, key, value: self.config.update({key: value})))
+        self.enterContext(patch.object(Ticket, "config", return_value=""))
+        self.enterContext(patch.object(Ticket, "log"))
+        self.enterContext(patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key))
+        self.enterContext(patch.object(i18n, "resolve_locale", return_value="en"))
+        self.build = self.enterContext(patch.object(
+            Ticket, "build_transcript_files", AsyncMock(return_value=(self.files, 5))))
+
+    def _save(self, *, embed, file):
+        self.events.append(file.filename)
+        return self.log_message
+
+    def _error(self, status=500):
+        return Ticket.discord.HTTPException(SimpleNamespace(status=status, reason="fixture"), "fixture")
+
+    def _ticket(self, kind):
+        channel = MagicMock(spec=kind)
+        channel.id = 99
+        channel.guild = self.guild
+        channel.permissions_for.return_value = Ticket.discord.Permissions.all()
+        channel.delete.side_effect = lambda **_: self.events.append("delete")
+        self.config[Ticket.ACTIVE_TICKETS_KEY] = [self.entry]
+        self.events.clear()
+        self.log_channel.send.side_effect = self._save
+        return channel
+
+    async def test_transcript_is_saved_before_the_original_is_deleted(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind.__name__):
+                channel = self._ticket(kind)
+                self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                self.assertEqual(self.events, ["ticket-7.html", "delete"])
+                self.assertIsNone(Ticket.find_ticket(1, 99))
+
+    async def test_rejected_html_falls_back_to_the_text_copy(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind.__name__):
+                channel = self._ticket(kind)
+                self.log_channel.send.side_effect = [self._error(413), self.log_message]
+                self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                self.assertEqual(self.log_channel.send.await_args.kwargs["file"].filename, "ticket-7.txt")
+                channel.delete.assert_awaited_once()
+
+    async def test_nothing_is_deleted_until_the_transcript_is_saved(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind.__name__):
+                channel = self._ticket(kind)
+                for history, upload in ((self._error(), None), (OSError(), None), (None, self._error(403)), (None, OSError())):
+                    self.build.side_effect = history
+                    self.log_channel.send.side_effect = upload or self._save
+                    self.assertEqual(await Ticket.close_ticket(channel, self.closer), "ticket.err.transcript_not_saved")
+                    channel.delete.assert_not_awaited()
+                    self.assertEqual(Ticket.find_ticket(1, 99), self.entry)
+                self.log_channel.send.side_effect = self._save
+                self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                self.assertEqual(self.events, ["ticket-7.html", "delete"])
+
+    async def test_failed_deletion_withdraws_the_transcript_so_a_retry_logs_once(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind.__name__):
+                for failure in (self._error(403), OSError("connection reset")):
+                    channel = self._ticket(kind)
+                    channel.delete.side_effect = [failure, None]
+                    self.assertIn("saved_but", await Ticket.close_ticket(channel, self.closer))
+                    self.assertEqual(self.events, ["ticket-7.html", "withdraw"])
+                    self.assertEqual(Ticket.find_ticket(1, 99), self.entry)
+                    self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                    self.assertEqual(self.events, ["ticket-7.html", "withdraw", "ticket-7.html"])
+
+    async def test_transcript_stays_when_a_failed_deletion_went_through_after_all(self):
+        gone = Ticket.discord.NotFound(SimpleNamespace(status=404, reason="fixture"), "fixture")
+        for kind in self.KINDS:
+            for failure, lookup in ((self._error(503), gone), (OSError("connection reset"), OSError("still offline"))):
+                with self.subTest(kind=kind.__name__, failure=failure):
+                    channel = self._ticket(kind)
+                    channel.delete.side_effect = failure
+                    self.guild.fetch_channel.side_effect = lookup
+                    await Ticket.close_ticket(channel, self.closer)
+                    self.assertEqual(self.events, ["ticket-7.html"])
+
+    async def test_closing_continues_when_the_website_button_cannot_be_added(self):
+        self.log_message.attachments = [SimpleNamespace(filename="ticket-7.html")]
+        self.log_message.edit.side_effect = OSError("connection reset")
+        with patch.object(Ticket, "modules", ["Website"]), patch.object(Ticket, "config", return_value="https://example.org"):
+            for kind in self.KINDS:
+                with self.subTest(kind=kind.__name__):
+                    self.assertIsNone(await Ticket.close_ticket(self._ticket(kind), self.closer))
+                    self.assertEqual(self.events, ["ticket-7.html", "delete"])
+        self.assertEqual(self.log_message.edit.await_count, 2)
+
+    async def test_ticket_still_closes_without_a_usable_log_channel(self):
+        no_files = Ticket.discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+        for kind in self.KINDS:
+            for log_channel_id, permissions in ((None, Ticket.discord.Permissions.all()), (10, no_files)):
+                with self.subTest(kind=kind.__name__, log_channel=log_channel_id):
+                    channel = self._ticket(kind)
+                    self.config["ticket_log_channel"] = log_channel_id
+                    self.log_channel.permissions_for = lambda _: permissions
+                    self.build.side_effect = self._error()
+                    self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                    self.assertEqual(self.events, ["delete"])
+
+    async def test_close_confirmation_says_whether_a_transcript_will_be_kept(self):
+        everything = Ticket.discord.Permissions.all()
+        limited = Ticket.discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+        kinds = (
+            (Ticket.discord.TextChannel, False, "ticket.msg.close_confirm"),
+            (Ticket.discord.Thread, False, "ticket.msg.close_confirm_thread_delete"),
+            (Ticket.discord.Thread, True, "ticket.msg.close_confirm_thread_archive"),
+        )
+        cases = (
+            ("saved", 10, everything, everything, True),
+            ("not set", None, everything, everything, False),
+            ("deleted", 11, everything, everything, False),
+            ("cannot attach files", 10, limited, everything, False),
+            ("cannot read the ticket", 10, everything, limited, False),
+        )
+        for kind, archive, question in kinds:
+            for name, log_channel_id, log_permissions, ticket_permissions, kept in cases:
+                with self.subTest(question=question, case=name):
+                    channel = self._ticket(kind)
+                    channel.archived = False
+                    channel.permissions_for.return_value = ticket_permissions
+                    self.log_channel.permissions_for = lambda _: log_permissions
+                    self.config.update(ticket_log_channel=log_channel_id, ticket_thread_archive_on_close=archive)
+                    note = "ticket.msg.close_transcript_saved" if kept else "ticket.msg.close_transcript_skipped"
+                    self.assertEqual(Ticket.close_confirm_text(channel), f"{question}\n{note}")
+                    # 說的要跟實際關閉時做的一樣
+                    self.assertIsNone(await Ticket.close_ticket(channel, self.closer))
+                    self.assertEqual("ticket-7.html" in self.events, kept)
+
+    async def test_unreadable_history_does_not_block_archiving(self):
+        thread = self._ticket(Ticket.discord.Thread)
+        thread.archived = False
+        self.config["ticket_thread_archive_on_close"] = True
+        self.build.side_effect = self._error()
+        self.assertIsNone(await Ticket.close_ticket(thread, self.closer))
+        self.assertTrue(thread.edit.await_args.kwargs["archived"])
+        self.assertEqual(self.events, [])
+
+    async def test_setup_refuses_a_log_channel_that_would_reject_transcripts(self):
+        everything = SimpleNamespace(
+            id=5, name="tickets", mention="<#5>", permissions_for=lambda _: Ticket.discord.Permissions.all())
+        log_channel = SimpleNamespace(id=10, mention="<#10>", permissions_for=lambda _: Ticket.discord.Permissions(
+            view_channel=True, send_messages=True, attach_files=True))
+        interaction = SimpleNamespace(
+            guild=self.guild, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+        before = dict(self.config)
+        await Ticket.TicketCog.setup.callback(
+            None, interaction, everything, everything, SimpleNamespace(id=6), log_channel, False)
+        self.assertIn("ticket.err.setup_log_perms", interaction.followup.send.await_args.args[0])
+        self.assertEqual(self.config, before)
+
+    async def test_setup_without_a_log_channel_keeps_and_checks_the_current_one(self):
+        everything = Ticket.discord.Permissions.all()
+        target = SimpleNamespace(id=5, name="tickets", mention="<#5>", permissions_for=lambda _: everything)
+        self.log_channel.id, self.log_channel.mention = 10, "<#10>"
+        no_files = Ticket.discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+        for current, permissions, expected in (
+            (10, everything, "ticket.setup.log_channel"),
+            (10, no_files, "- ticket.err.setup_log_perms"),
+            (None, everything, "ticket.setup.log_channel_unset"),
+            (11, everything, "ticket.setup.log_channel_unset"),  # 頻道已刪除
+        ):
+            with self.subTest(current=current, expected=expected):
+                self.config["ticket_log_channel"] = current
+                self.log_channel.permissions_for = lambda _: permissions
+                interaction = SimpleNamespace(
+                    guild=self.guild, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+                await Ticket.TicketCog.setup.callback(
+                    None, interaction, target, target, SimpleNamespace(id=6, mention="<@&6>"), None, False)
+                self.assertIn(expected, interaction.followup.send.await_args.args[0].split("\n"))
+                self.assertEqual(self.config["ticket_log_channel"], current)
+
+
+class TicketTranscriptFileTests(unittest.IsolatedAsyncioTestCase):
+    def _message(self, content="", **extra):
+        fields = {"embeds": [], "components": [], "attachments": [], "stickers": [], "message_snapshots": [], **extra}
+        return SimpleNamespace(
+            content=content, author=SimpleNamespace(id=2), created_at=datetime(2026, 1, 1, tzinfo=timezone.utc), **fields)
+
+    async def _build(self, oldest_first):
+        async def history(limit):
+            for message in reversed(oldest_first):
+                yield message
+
+        channel = SimpleNamespace(id=99, guild=SimpleNamespace(id=1), history=history)
+        with (
+            patch.object(Ticket, "log"),
+            patch.object(i18n, "resolve_locale", return_value="en"),
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+        ):
+            files, count = await Ticket.build_transcript_files(channel, {"number": 7})
+        self.assertEqual(count, len(oldest_first))
+        return [file.filename for file in files], files[-1].fp.getvalue().decode()
+
+    async def test_failed_html_export_leaves_a_readable_text_copy(self):
+        # These stand-ins make the real exporter fail; it used to hand back its own error text as the transcript.
+        embed = Ticket.discord.Embed(title="Ticket #7").add_field(name="Description", value="line one\nline two")
+        text_display = Ticket.discord.TextDisplay({"type": 10, "id": 1, "content": "panel text"})
+        forwarded = self._message("forwarded text")
+        names, text = await self._build([
+            self._message("welcome", embeds=[embed]),
+            self._message(components=[SimpleNamespace(children=[text_display])]),
+            self._message(message_snapshots=[forwarded]),
+            self._message(stickers=[SimpleNamespace(name="wave", url="https://example.org/wave.png")]),
+            self._message("goodbye", attachments=[SimpleNamespace(filename="a.png", url="https://example.org/a.png")]),
+        ])
+        self.assertEqual(names, ["ticket-7.txt"])
+        self.assertNotIn("Whoops", text)
+        self.assertIn("[2026-01-01 08:00:00]", text)  # Taipei time, like the HTML version
+        expected = ["welcome", "    Ticket #7", "    Description: line one", "    line two", "    panel text",
+                    "    forwarded text", "wave: https://example.org/wave.png", "goodbye", "a.png: https://example.org/a.png"]
+        positions = [text.index(part) for part in expected]
+        self.assertEqual(positions, sorted(positions))
+
+    async def test_text_copy_is_taken_before_the_exporter_rewrites_messages(self):
+        async def export(channel, *, messages, **kwargs):
+            messages.reverse()
+            for message in messages:
+                message.content = "<b>rewritten</b>"
+            return "<html></html>"
+
+        with patch.object(Ticket.chat_exporter, "raw_export", side_effect=export):
+            names, text = await self._build([self._message("first"), self._message("second")])
+        self.assertEqual(names, ["ticket-7.html", "ticket-7.txt"])
+        self.assertLess(text.index("first"), text.index("second"))
+        self.assertNotIn("rewritten", text)
+
+
+class TicketTranscriptPageTests(unittest.TestCase):
+    def test_page_cannot_act_as_the_signed_in_visitor(self):
+        # The page holds what ticket members wrote and shares its site with the admin panel.
+        Ticket._transcript_cache.pop("1:2", None)
+        self.addCleanup(Ticket._transcript_cache.pop, "1:2", None)
+        client = Website.app.test_client()
+
+        def fetch(coroutine, loop):
+            coroutine.close()
+            return SimpleNamespace(result=lambda timeout: "<p>哈囉</p>".encode())
+
+        with patch.object(Ticket.asyncio, "run_coroutine_threadsafe", side_effect=fetch) as fetched:
+            for source in ("fetched", "cached"):
+                with self.subTest(source=source):
+                    response = client.get("/tickets/1/2")
+                    self.assertEqual((response.status_code, response.content_type), (200, "text/html; charset=utf-8"))
+                    self.assertEqual(response.get_data(as_text=True), "<p>哈囉</p>")
+                    policy = response.headers["Content-Security-Policy"].split()
+                    self.assertEqual(policy[0], "sandbox")
+                    self.assertIn("allow-scripts", policy)
+                    self.assertNotIn("allow-same-origin", policy)
+            fetched.assert_called_once()
+
+
 class TicketTypeStaffTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.entry = {"channel_id": 99, "owner_id": 2, "type_id": "support"}
@@ -541,6 +825,7 @@ class TicketTypeStaffTests(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(Ticket, "get_server_config", side_effect=_config_getter(self.config)))
         self.enterContext(patch.object(Ticket, "save_active_tickets"))
+        self.enterContext(patch.object(Ticket, "close_confirm_text", return_value="close?"))
         self.enterContext(patch.object(Ticket, "t", side_effect=lambda key, **kwargs: key))
         self.enterContext(patch.object(i18n, "resolve_locale", return_value="en"))
 

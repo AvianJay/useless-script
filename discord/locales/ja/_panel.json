@@ -194,7 +194,7 @@
         "_desc": "罰せられたユーザーに通知するかどうかを制御する",
         "_display": "モデレーション通知",
         "notify_user_on_ban": {
-            "display": "ユーザーに禁止を通知する"
+            "display": "BAN 時にユーザーに通知する"
         },
         "notify_user_on_kick": {
             "display": "キック時にユーザーに通知"
@@ -204,7 +204,7 @@
         },
         "user_appeal_channel": {
             "desc": "設定すると、モデレーション通知に異議申し立てリンクが含まれます",
-            "display": "アピールチャンネル"
+            "display": "異議申し立てチャンネル"
         }
     },
     "oxwu": {
@@ -214,14 +214,14 @@
             "display": "レポートチャンネル"
         },
         "oxwu_report_channel_text": {
-            "display": "余分なテキストを報告する"
+            "display": "レポートに付けるテキスト"
         },
         "oxwu_warning_channel": {
             "display": "警告チャンネル"
         },
         "oxwu_warning_channel_text": {
-            "desc": "たとえば@みんな",
-            "display": "余分なテキストの警告"
+            "desc": "例：@everyone",
+            "display": "速報に付けるテキスト"
         }
     },
     "reportsystem": {
@@ -289,7 +289,7 @@
         }
     },
     "ticket": {
-        "_desc": "プライベート サポート チケット: オープン、クレーム、クローズ、および HTML トランスクリプト",
+        "_desc": "非公開のサポートチケット：作成・担当・クローズと HTML トランスクリプト",
         "_display": "チケット",
         "ticket_blacklist_roles": {
             "desc": "これらのロールを持つユーザーはチケットを開くことができません",
@@ -375,11 +375,11 @@
             "display": "チャンネル名のテンプレート"
         },
         "ticket_panel_channel": {
-            "desc": "チケットパネル用チャンネル（設定後/ticketパネルで発行）",
+            "desc": "チケットパネルを置くチャンネル（設定後、/ticket panel で公開してください）",
             "display": "パネルチャンネル"
         },
         "ticket_panel_color": {
-            "desc": "パネル埋め込み色 (6 桁の 16 進数、例: 5865F2)。デフォルトでは空のままにしておきます",
+            "desc": "パネルの埋め込みの色（6 桁の 16 進数、例：5865F2）。空欄で既定の色",
             "display": "パネルカラー"
         },
         "ticket_panel_description": {
@@ -387,7 +387,7 @@
             "display": "パネル説明"
         },
         "ticket_panel_image": {
-            "desc": "パネル埋め込みの下に大きな画像が表示されます (http/https URL)。何もしないで空のままにしておきます",
+            "desc": "パネルの埋め込みの下に表示する大きな画像（http/https の URL）。空欄で非表示",
             "display": "パネル画像URL"
         },
         "ticket_panel_title": {
@@ -395,7 +395,7 @@
             "display": "パネルタイトル"
         },
         "ticket_staff_roles": {
-            "desc": "チケットを表示、要求、クローズできるロール",
+            "desc": "チケットを閲覧・担当・クローズできるロール",
             "display": "スタッフのロール"
         },
         "ticket_thread_archive_on_close": {

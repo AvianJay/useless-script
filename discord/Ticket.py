@@ -12,9 +12,10 @@ import chat_exporter
 import asyncio
 import io
 import re
+import textwrap
 import uuid
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 ACTIVE_TICKETS_KEY = "tickets_active"
 COUNTER_KEY = "tickets_counter"
@@ -22,6 +23,7 @@ PANEL_MESSAGE_KEY = "ticket_panel_message"
 TICKET_TYPES_KEY = "ticket_types"
 TRANSCRIPT_MESSAGE_LIMIT = 2000
 TRANSCRIPT_CACHE_TTL = 3600
+TAIPEI_TIMEZONE = timezone(timedelta(hours=8))
 MAX_TICKET_TYPES = 10
 # Discord modal 限制
 MODAL_TITLE_MAX = 45
@@ -529,11 +531,50 @@ class TicketError(Exception):
 
 # ============= Ticket closing =============
 
-async def build_transcript_file(channel: discord.TextChannel | discord.Thread, entry: dict) -> tuple[discord.File | None, int]:
-    """Export channel history. Returns (file, message_count). File may be a .txt fallback."""
+def _component_texts(components) -> list[str]:
+    """V2 元件訊息的文字，包含容器與區塊裡面的。"""
+    texts = []
+    for component in components or ():
+        if isinstance(component, discord.TextDisplay):
+            texts.append(component.content)
+        texts += _component_texts(getattr(component, "children", None))
+    return texts
+
+
+def _transcript_extras(message: discord.Message | discord.MessageSnapshot, locale: str) -> list[str]:
+    """訊息本文以外的內容；開票時填的主題與描述就在 embed 裡。"""
+    lines = []
+    for embed in message.embeds:
+        lines += [embed.title, embed.description]
+        lines += [f"{field.name}: {field.value}" for field in embed.fields]
+    lines += _component_texts(message.components)
+    files = [(att.filename, att.url) for att in message.attachments]
+    files += [(sticker.name, sticker.url) for sticker in message.stickers]
+    lines += [f"[{t('ticket.transcript.attachment', locale=locale)}] {name}: {url}" for name, url in files]
+    # 轉發的訊息本文是空的，內容在快照裡
+    for snapshot in getattr(message, "message_snapshots", ()):
+        lines += [snapshot.content, *_transcript_extras(snapshot, locale)]
+    return [line for line in lines if line]
+
+
+async def build_transcript_files(channel: discord.TextChannel | discord.Thread, entry: dict) -> tuple[list[discord.File], int]:
+    """Export channel history. Returns (files, message_count): the HTML transcript when it could be
+    rendered, followed by a much smaller plain-text copy that is always there to fall back on."""
     messages = [m async for m in channel.history(limit=TRANSCRIPT_MESSAGE_LIMIT)]
     count = len(messages)
     number = entry.get("number", "?")
+
+    # guild 共享的檔案，以伺服器語言渲染。raw_export 會就地反轉清單並改寫訊息內容，所以純文字版要先做
+    guild_loc = i18n.resolve_locale(guild_id=channel.guild.id)
+    lines = [t("ticket.transcript.header", locale=guild_loc, number=number, count=count), ""]
+    for msg in reversed(messages):
+        ts = msg.created_at.astimezone(TAIPEI_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+        lines.append(f"[{ts}] {msg.author} ({msg.author.id}): {msg.content}")
+        extras = _transcript_extras(msg, guild_loc)
+        if extras:
+            lines.append(textwrap.indent("\n".join(extras), "    "))
+    files = [discord.File(io.BytesIO("\n".join(lines).encode("utf-8", "replace")), filename=f"ticket-{number}.txt")]
+
     try:
         html = await chat_exporter.raw_export(
             channel,
@@ -541,22 +582,79 @@ async def build_transcript_file(channel: discord.TextChannel | discord.Thread, e
             tz_info="Asia/Taipei",
             guild=channel.guild,
             bot=bot,
+            raise_exceptions=True,  # 否則失敗時會回傳一句錯誤訊息，被當成正常的逐字稿
         )
         if html:
-            return discord.File(io.BytesIO(html.encode("utf-8")), filename=f"ticket-{number}.html"), count
+            files.insert(0, discord.File(io.BytesIO(html.encode("utf-8")), filename=f"ticket-{number}.html"))
     except Exception as e:
         log(f"chat_exporter transcript generation failed: {e}", module_name="Ticket", level=logging.ERROR)
+    return files, count
 
-    # 純文字 fallback（guild 共享的檔案，以伺服器語言渲染）
-    guild_loc = i18n.resolve_locale(guild_id=channel.guild.id)
-    lines = [t("ticket.transcript.header", locale=guild_loc, number=number, count=count), ""]
-    for msg in reversed(messages):
-        ts = msg.created_at.strftime("%Y-%m-%d %H:%M:%S")
-        lines.append(f"[{ts}] {msg.author} ({msg.author.id}): {msg.content}")
-        for att in msg.attachments:
-            lines.append(f"    [{t('ticket.transcript.attachment', locale=guild_loc)}] {att.filename}: {att.url}")
-    text = "\n".join(lines)
-    return discord.File(io.BytesIO(text.encode("utf-8")), filename=f"ticket-{number}.txt"), count
+
+async def _send_transcript_log(log_channel: discord.TextChannel, files: list[discord.File], message_count: int,
+                               entry: dict, closer: discord.Member, reason: str | None) -> discord.Message | None:
+    """Post the closing summary with the first file that uploads. Returns None if nothing was saved."""
+    guild_id = log_channel.guild.id
+    guild_loc = i18n.resolve_locale(guild_id=guild_id)
+    embed = discord.Embed(title=t("ticket.embed.closed_title", locale=guild_loc, number=entry.get("number", "?")), color=discord.Color.red())
+    embed.add_field(name=t("ticket.field.opener", locale=guild_loc), value=f"<@{entry['owner_id']}>", inline=True)
+    claimed_by = entry.get("claimed_by")
+    embed.add_field(name=t("ticket.field.claimer", locale=guild_loc), value=f"<@{claimed_by}>" if claimed_by else t("ticket.msg.unclaimed", locale=guild_loc), inline=True)
+    embed.add_field(name=t("ticket.field.closer", locale=guild_loc), value=closer.mention, inline=True)
+    if entry.get("subject"):
+        embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=entry["subject"][:EMBED_FIELD_VALUE_MAX], inline=True)
+    embed.add_field(name=t("ticket.field.message_count", locale=guild_loc), value=str(message_count), inline=True)
+    if reason:
+        embed.add_field(name=t("ticket.field.close_reason", locale=guild_loc), value=reason[:1024], inline=False)
+    opened_at = entry.get("opened_at")
+    if opened_at:
+        try:
+            opened_dt = datetime.fromisoformat(opened_at)
+            duration = datetime.now(timezone.utc) - opened_dt
+            hours, remainder = divmod(int(duration.total_seconds()), 3600)
+            minutes = remainder // 60
+            embed.add_field(name=t("ticket.field.duration", locale=guild_loc), value=t("common.unit.hours", locale=guild_loc, count=hours) + " " + t("common.unit.minutes", locale=guild_loc, count=minutes), inline=True)
+        except ValueError:
+            pass
+
+    for file in files:
+        try:
+            log_message = await log_channel.send(embed=embed, file=file)
+            break
+        except Exception as e:
+            log(f"Failed to send {file.filename} to log channel: {e}", module_name="Ticket", level=logging.WARNING)
+    else:
+        return None
+
+    website_url = str(config("website_url", "") or "").rstrip("/")
+    if "Website" in modules and website_url and any(
+        att.filename.endswith(".html") for att in log_message.attachments
+    ):
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(
+            label=t("ticket.btn.view_transcript_web", locale=guild_loc),
+            emoji="🌐",
+            style=discord.ButtonStyle.link,
+            url=f"{website_url}/tickets/{guild_id}/{log_message.id}",
+        ))
+        try:
+            await log_message.edit(view=view)
+        except Exception as e:
+            log(f"Failed to add transcript link: {e}", module_name="Ticket", level=logging.WARNING)
+    return log_message
+
+
+def _usable_log_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    """能存逐字稿的紀錄頻道；沒設定、已刪除或權限不足時回傳 None"""
+    channel_id = get_server_config(guild.id, "ticket_log_channel", None)
+    channel = guild.get_channel(int(channel_id)) if channel_id else None
+    if channel is None:
+        return None
+    perms = channel.permissions_for(guild.me)
+    if perms.view_channel and perms.send_messages and perms.attach_files:
+        return channel
+    log(f"Missing View Channel / Send Messages / Attach Files permission in log channel; transcripts are skipped (Guild: {guild.id})", module_name="Ticket", level=logging.WARNING)
+    return None
 
 
 async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: discord.Member, reason: str = None) -> str | None:
@@ -570,42 +668,53 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
     _closing_channels.add(channel.id)
     try:
         number = entry.get("number", "?")
+        # 封存的討論串還看得到原文，其他關閉方式會把訊息一起刪掉
+        keeps_history = isinstance(channel, discord.Thread) and archive_threads_on_close(guild.id)
 
-        transcript_file, message_count = None, 0
+        log_channel = _usable_log_channel(guild)
+        transcript_files, message_count = [], 0
         if channel.permissions_for(guild.me).read_message_history:
             try:
-                transcript_file, message_count = await build_transcript_file(channel, entry)
-            except discord.HTTPException as e:
+                transcript_files, message_count = await build_transcript_files(channel, entry)
+            except Exception as e:
                 log(f"Failed to read ticket history: {e}", module_name="Ticket", level=logging.ERROR)
+                if log_channel and not keeps_history:
+                    return t("ticket.err.transcript_not_saved")
         else:
             log(f"Missing Read Message History permission; skipping transcript (Channel: {channel.id})", module_name="Ticket", level=logging.WARNING)
 
-        # 先準備逐字稿；關閉成功後才通知紀錄頻道，失敗重試不重複發送。
-        log_channel_id = get_server_config(guild.id, "ticket_log_channel", None)
-        log_channel = guild.get_channel(int(log_channel_id)) if log_channel_id else None
-        if log_channel is not None:
-            log_perms = log_channel.permissions_for(guild.me)
-            if not (log_perms.view_channel and log_perms.send_messages and log_perms.attach_files):
-                log(f"Missing Send Messages / Attach Files permission in log channel; skipping transcript (Guild: {guild.id})", module_name="Ticket", level=logging.WARNING)
-                log_channel = None
+        # 會刪掉原文時，逐字稿存好才刪；封存則等關閉成功才通知紀錄頻道。兩種情況失敗重試都不會重複發送。
+        log_message = None
+        if log_channel and transcript_files and not keeps_history:
+            log_message = await _send_transcript_log(log_channel, transcript_files, message_count, entry, closer, reason)
+            if log_message is None:
+                return t("ticket.err.transcript_not_saved")
 
+        error = None
         if isinstance(channel, discord.Thread):
             error = await _close_ticket_thread(channel, entry, closer)
-            if error:
-                return error
         else:
             try:
                 await channel.delete(reason=f"Ticket #{number} closed by {closer}")
             except discord.NotFound:
                 pass  # 頻道已被其他人刪除
-            except discord.HTTPException as exc:
+            except Exception as exc:
                 if isinstance(exc, discord.Forbidden):
                     try:
                         await channel.send(t("ticket.err.delete_no_permission", locale=i18n.resolve_locale(guild_id=guild.id)))
                     except discord.HTTPException:
                         pass
                 log(f"Could not delete ticket channel {channel.id}: {exc}", module_name="Ticket", level=logging.WARNING)
-                return t("ticket.err.saved_but_not_deleted")
+                error = t("ticket.err.saved_but_not_deleted")
+        if error:
+            if log_message:
+                # 伺服器錯誤或斷線時可能其實已經刪掉了，確認原文還在才撤回逐字稿
+                try:
+                    await guild.fetch_channel(channel.id)
+                    await log_message.delete()
+                except Exception:
+                    pass
+            return error
 
         # 重讀清單，避免覆蓋 await 期間建立的工單或與刪除事件重複清理。
         tickets = get_active_tickets(guild.id)
@@ -613,44 +722,8 @@ async def close_ticket(channel: discord.TextChannel | discord.Thread, closer: di
         if len(remaining) != len(tickets):
             save_active_tickets(guild.id, remaining)
 
-        if log_channel and transcript_file:
-            guild_loc = i18n.resolve_locale(guild_id=guild.id)
-            embed = discord.Embed(title=t("ticket.embed.closed_title", locale=guild_loc, number=number), color=discord.Color.red())
-            embed.add_field(name=t("ticket.field.opener", locale=guild_loc), value=f"<@{entry['owner_id']}>", inline=True)
-            claimed_by = entry.get("claimed_by")
-            embed.add_field(name=t("ticket.field.claimer", locale=guild_loc), value=f"<@{claimed_by}>" if claimed_by else t("ticket.msg.unclaimed", locale=guild_loc), inline=True)
-            embed.add_field(name=t("ticket.field.closer", locale=guild_loc), value=closer.mention, inline=True)
-            if entry.get("subject"):
-                embed.add_field(name=t("ticket.field.subject", locale=guild_loc), value=entry["subject"][:EMBED_FIELD_VALUE_MAX], inline=True)
-            embed.add_field(name=t("ticket.field.message_count", locale=guild_loc), value=str(message_count), inline=True)
-            if reason:
-                embed.add_field(name=t("ticket.field.close_reason", locale=guild_loc), value=reason[:1024], inline=False)
-            opened_at = entry.get("opened_at")
-            if opened_at:
-                try:
-                    opened_dt = datetime.fromisoformat(opened_at)
-                    duration = datetime.now(timezone.utc) - opened_dt
-                    hours, remainder = divmod(int(duration.total_seconds()), 3600)
-                    minutes = remainder // 60
-                    embed.add_field(name=t("ticket.field.duration", locale=guild_loc), value=t("common.unit.hours", locale=guild_loc, count=hours) + " " + t("common.unit.minutes", locale=guild_loc, count=minutes), inline=True)
-                except ValueError:
-                    pass
-            try:
-                log_message = await log_channel.send(embed=embed, file=transcript_file)
-                website_url = str(config("website_url", "") or "").rstrip("/")
-                if "Website" in modules and website_url and any(
-                    att.filename.endswith(".html") for att in log_message.attachments
-                ):
-                    view = discord.ui.View()
-                    view.add_item(discord.ui.Button(
-                        label=t("ticket.btn.view_transcript_web", locale=guild_loc),
-                        emoji="🌐",
-                        style=discord.ButtonStyle.link,
-                        url=f"{website_url}/tickets/{guild.id}/{log_message.id}",
-                    ))
-                    await log_message.edit(view=view)
-            except (discord.Forbidden, discord.HTTPException) as e:
-                log(f"Failed to send transcript to log channel: {e}", module_name="Ticket", level=logging.WARNING)
+        if log_channel and transcript_files and keeps_history:
+            await _send_transcript_log(log_channel, transcript_files, message_count, entry, closer, reason)
 
         log(f"Ticket #{number} closed by {closer.id} (Guild: {guild.id})", module_name="Ticket")
         return None
@@ -690,7 +763,7 @@ async def _close_ticket_thread(thread: discord.Thread, entry: dict, closer: disc
         return None
     except discord.NotFound:
         return None  # 討論串已被其他人刪除
-    except discord.HTTPException as e:
+    except Exception as e:
         # 封存失敗時恢復可操作的按鈕，並撤回已關閉的訊息。
         if controls:
             try:
@@ -712,11 +785,16 @@ async def _close_ticket_thread(thread: discord.Thread, entry: dict, closer: disc
 
 
 def close_confirm_text(channel) -> str:
-    if isinstance(channel, discord.Thread):
-        if archive_threads_on_close(channel.guild.id):
-            return t("ticket.msg.close_confirm_thread_archive")
-        return t("ticket.msg.close_confirm_thread_delete")
-    return t("ticket.msg.close_confirm")
+    guild = channel.guild
+    if not isinstance(channel, discord.Thread):
+        question = t("ticket.msg.close_confirm")
+    elif archive_threads_on_close(guild.id):
+        question = t("ticket.msg.close_confirm_thread_archive")
+    else:
+        question = t("ticket.msg.close_confirm_thread_delete")
+    if channel.permissions_for(guild.me).read_message_history and _usable_log_channel(guild):
+        return f"{question}\n{t('ticket.msg.close_transcript_saved')}"
+    return f"{question}\n{t('ticket.msg.close_transcript_skipped')}"
 
 
 # ============= Claiming =============
@@ -1072,7 +1150,7 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         category=app_commands.locale_str("Category where ticket channels are created", i18n_key="cmd.ticket.ticket.setup.param.category"),
         panel_channel=app_commands.locale_str("Channel for the ticket panel with its open button", i18n_key="cmd.ticket.ticket.setup.param.panel_channel"),
         staff_role=app_commands.locale_str("Staff role (add more roles in the server panel)", i18n_key="cmd.ticket.ticket.setup.param.staff_role"),
-        log_channel=app_commands.locale_str("Channel for transcripts after closing (omit to skip transcripts)", i18n_key="cmd.ticket.ticket.setup.param.log_channel"),
+        log_channel=app_commands.locale_str("Channel for transcripts after closing (omit to keep the current setting)", i18n_key="cmd.ticket.ticket.setup.param.log_channel"),
         publish=app_commands.locale_str("Publish the panel message immediately (default: yes)", i18n_key="cmd.ticket.ticket.setup.param.publish"),
     )
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -1095,9 +1173,13 @@ class TicketCog(commands.GroupCog, name=app_commands.locale_str("ticket", i18n_k
         panel_perms = panel_channel.permissions_for(guild.me)
         if not (panel_perms.view_channel and panel_perms.send_messages and panel_perms.embed_links):
             problems.append(t("ticket.err.setup_panel_perms", channel=panel_channel.mention))
+        if log_channel is None:
+            # 沒指定就沿用原本的紀錄頻道
+            log_channel_id = get_server_config(guild.id, "ticket_log_channel", None)
+            log_channel = guild.get_channel(int(log_channel_id)) if log_channel_id else None
         if log_channel:
             log_perms = log_channel.permissions_for(guild.me)
-            if not (log_perms.view_channel and log_perms.send_messages and log_perms.attach_files):
+            if not (log_perms.view_channel and log_perms.send_messages and log_perms.embed_links and log_perms.attach_files):
                 problems.append(t("ticket.err.setup_log_perms", channel=log_channel.mention))
         if problems:
             await interaction.followup.send(t("ticket.err.setup_problems") + "\n" + "\n".join(f"- {p}" for p in problems), ephemeral=True)
@@ -1455,6 +1537,13 @@ if "Website" in modules:
 
     _transcript_cache = ExpiringDict(ttl=TRANSCRIPT_CACHE_TTL)  # key -> html bytes 或 None（負快取）
 
+    def _transcript_response(html: bytes) -> Response:
+        # 逐字稿裡是別人寫的內容，又跟管理面板同網域，所以隔離起來：頁面的指令碼照常運作，
+        # 但不能用登入中的身分讀寫本站。不要加 allow-same-origin，加了就等於沒隔離
+        return Response(html, mimetype="text/html", headers={
+            "Content-Security-Policy": "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox",
+        })
+
     async def _fetch_transcript_attachment(guild_id: int, message_id: int) -> bytes | None:
         # 從該伺服器自己的設定反查紀錄頻道，並確認頻道屬於該伺服器，
         # 避免此 route 變成任意附件 proxy
@@ -1489,7 +1578,7 @@ if "Website" in modules:
             cached = _transcript_cache[cache_key]
             if cached is None:
                 abort(404)
-            return Response(cached, mimetype="text/html; charset=utf-8")
+            return _transcript_response(cached)
 
         try:
             html = asyncio.run_coroutine_threadsafe(
@@ -1502,7 +1591,7 @@ if "Website" in modules:
         _transcript_cache[cache_key] = html
         if html is None:
             abort(404)
-        return Response(html, mimetype="text/html; charset=utf-8")
+        return _transcript_response(html)
 
 
 asyncio.run(bot.add_cog(TicketCog(bot)))
