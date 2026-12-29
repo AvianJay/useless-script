@@ -32,6 +32,20 @@ _oxwu_cog_instance = None
 CWA_ORIGIN = "https://www.cwa.gov.tw"
 REPORT_HISTORY_LIMIT = 32
 
+# Discord 單一 embed 的上限，超過時整則訊息會被拒收
+EMBED_FIELDS_MAX = 25
+EMBED_FIELD_VALUE_MAX = 1024
+EMBED_TOTAL_MAX = 6000
+# 整則訊息另有約 10 KB 的上限（文件沒寫，2026-12 實測），中文一個字佔 3 bytes；
+# 這裡留一些空間給自訂文字與圖片網址
+EMBED_BYTES_MAX = 8000
+
+
+def _intensity_rank(label) -> int:
+    """震度的排序值，越大越強；看不懂的寫法排在最後。"""
+    match = re.match(r"\s*([0-7])\s*([強+]?)", str(label))  # i18n: skip (OXWU API value)
+    return int(match[1]) * 2 + bool(match[2]) if match else -1
+
 
 def _cwa_time_pattern(occurred: datetime) -> re.Pattern:
     """Match an occurrence time to the second, not just the newest list item."""
@@ -426,26 +440,12 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
         except ValueError:
             return None
 
-        # i18n: skip-start (matches intensity strings returned by the OXWU API, not user-facing)
-        intensity_rank = {
-            "0\u7d1a": 0,
-            "1\u7d1a": 1,
-            "2\u7d1a": 2,
-            "3\u7d1a": 3,
-            "4\u7d1a": 4,
-            "5\u5f31": 5,
-            "5\u5f37": 6,
-            "6\u5f31": 7,
-            "6\u5f37": 8,
-            "7\u7d1a": 9,
-        }
-        # i18n: skip-end
         county_summary = {}
         for town_id, intensity in estimated_intensities.items():
             town = self.town_map.get(str(town_id))
             town_name = town.name if town else str(town_id)
             county_name = town_name.split(" ", 1)[0]
-            rank = intensity_rank.get(str(intensity), -1)
+            rank = _intensity_rank(intensity)
             eta_seconds = arrival_times.get(str(town_id))
 
             current = county_summary.get(county_name)
@@ -559,18 +559,6 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
         if report.get("maxIntensity"):
             embed.add_field(name=t("oxwu.field.max_intensity"), value=report["maxIntensity"], inline=True)
         
-        # 各地震度（截斷過長的 field 避免超過 Discord 1024 字元限制）
-        if report.get("intensities"):
-            for area in report["intensities"]:
-                stations_texts = []
-                for station in area["stations"]:
-                    names = t("common.list.sep").join(station["names"])
-                    stations_texts.append(t("oxwu.value.station_level_line", level=station["level"], names=names))
-                stations_info = "\n".join(stations_texts)
-                if len(stations_info) > 1024:
-                    stations_info = stations_info[:1021] + "..."
-                embed.add_field(name=t("oxwu.value.area_field_name", area=area["area"], max_intensity=area["maxIntensity"]), value=stations_info, inline=False)
-        
         # 優先使用 CWA 圖片，否則使用截圖
         if cwa_image_url:
             embed.set_image(url=cwa_image_url)
@@ -578,7 +566,41 @@ class OXWU(commands.GroupCog, name=app_commands.locale_str("earthquake", i18n_ke
             embed.set_image(url=screenshot_url)
         
         embed.set_footer(text=t("oxwu.embed.report_footer"))
+        # 最後才加各地震度，才知道 embed 還剩多少空間
+        self._add_area_fields(embed, report.get("intensities") or [])
         return embed
+
+    def _add_area_fields(self, embed: discord.Embed, areas: list[dict]):
+        """每個地區一欄；大地震的地區太多放不下時，震度小的合併到最後一欄。"""
+        def build_field(area):
+            stations_texts = []
+            for station in area["stations"]:
+                names = t("common.list.sep").join(station["names"])
+                stations_texts.append(t("oxwu.value.station_level_line", level=station["level"], names=names))
+            stations_info = "\n".join(stations_texts)
+            if len(stations_info) > EMBED_FIELD_VALUE_MAX:
+                stations_info = stations_info[:EMBED_FIELD_VALUE_MAX - 3] + "..."
+            return t("oxwu.value.area_field_name", area=area["area"], max_intensity=area["maxIntensity"]), stations_info
+
+        def fits(fields):
+            text = "".join(name + value for name, value in fields)
+            return (len(embed.fields) + len(fields) <= EMBED_FIELDS_MAX
+                    and len(embed) + len(text) <= EMBED_TOTAL_MAX
+                    and len(text.encode()) <= EMBED_BYTES_MAX)
+
+        fields = [build_field(area) for area in areas]
+        if not fits(fields):
+            ranked = [build_field(area) for area in sorted(areas, key=lambda area: -_intensity_rank(area["maxIntensity"]))]
+            shown = len(ranked)
+            while shown and not fits(fields):
+                shown -= 1
+                rest = ranked[shown:]
+                fields = ranked[:shown] + [(
+                    t("oxwu.value.more_regions", count=len(rest)),
+                    "\n".join(name for name, _ in rest)[:EMBED_FIELD_VALUE_MAX],
+                )]
+        for name, value in fields:
+            embed.add_field(name=name, value=value, inline=False)
 
     def _build_cwa_report_link_view(self, cached_link: str) -> discord.ui.View:
         view = discord.ui.View(timeout=None)

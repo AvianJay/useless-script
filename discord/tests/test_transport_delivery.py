@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -112,6 +113,49 @@ class ReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(kwargs["view"])
         self.assertEqual(kwargs["embed"].image.url, "https://example.org/current.png")
         self.assertIsNone(await self.cog._report_screenshot(self.FIRST))
+
+    def _report_fields(self, area_count, stations=3, station="station"):
+        levels = ("1級", "2級", "3級", "4級", "5弱", "5強", "6弱")
+        report = {
+            "number": "1", "time": self.FIRST, "latitude": "23.8", "longitude": "121.6",
+            "depth": "20", "magnitude": "7.2", "maxIntensity": "6弱",
+            "intensities": [{
+                "area": f"area{i}", "maxIntensity": levels[i % len(levels)],
+                "stations": [{"level": "4", "names": [f"area{i}-{station}{k}" for k in range(stations)]}],
+            } for i in range(area_count)],
+        }
+
+        def text(key, **kwargs):
+            return " ".join([key.rsplit(".", 1)[-1], *map(str, kwargs.values())])
+
+        with patch.object(quake, "t", side_effect=text):
+            embed = self.cog._create_report_embed(report)
+        self.assertLessEqual(len(embed.fields), 25)
+        self.assertLessEqual(len(embed), 6000)
+        # Discord also refuses messages above roughly 10 KB, and a Chinese character takes three bytes.
+        self.assertLess(len(json.dumps(embed.to_dict(), ensure_ascii=False).encode()), 9500)
+        self.assertTrue(all(0 < len(field.value) <= 1024 for field in embed.fields))
+        return embed.fields[6:]
+
+    def test_report_lists_every_area_in_order_while_it_fits(self):
+        fields = self._report_fields(19)
+        self.assertEqual([field.name.split()[1] for field in fields], [f"area{i}" for i in range(19)])
+
+    def test_large_report_folds_weakest_areas_into_one_field(self):
+        *shown, rest = self._report_fields(22)
+        self.assertEqual(len(shown), 18)
+        self.assertEqual(rest.name, "more_regions 4")
+        # 22 areas cycle through 7 levels, so only the four "1級" areas are left over.
+        self.assertEqual([line.split()[1] for line in rest.value.splitlines()], ["area0", "area7", "area14", "area21"])
+        self.assertEqual(shown[0].name.split()[1:], ["area6", "6弱"])
+        self.assertEqual(shown[3].name.split()[1:], ["area5", "5強"])
+
+    def test_report_with_many_stations_stays_within_total_length(self):
+        for station in ("station", "測站名稱" * 3):
+            with self.subTest(station=station):
+                *shown, rest = self._report_fields(12, stations=60, station=station)
+                self.assertTrue(shown)
+                self.assertEqual(len(shown) + len(rest.value.splitlines()), 12)
 
     async def test_same_link_is_retried_until_image_arrives(self):
         del self.cog._lookup_cwa_media

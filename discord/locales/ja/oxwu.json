@@ -9,7 +9,7 @@
         "guild_only": "❌ このコマンドはサーバーでのみ使用できます",
         "missing_channel_permission": "❌ ボットには、{channel} でメッセージを表示または送信する権限がありません。これを設定する前に権限を調整してください。",
         "no_permission": "❌ このコマンドを使用する権限がありません (サーバーの管理が必要です)",
-        "report_fetch_failed": "❌ 地震速報情報が取得できませんでした",
+        "report_fetch_failed": "❌ 地震レポートを取得できませんでした",
         "screenshot_failed": "❌ スクリーンショットを取得できませんでした",
         "warning_fetch_failed": "❌ 地震警報情報を取得できませんでした（警報が発令されていない可能性があります）"
     },
@@ -20,8 +20,8 @@
         "last_report_time": "最終報告時間",
         "last_warning_time": "最終警告時間",
         "magnitude": "📊 マグニチュード",
-        "max_intensity": "💥 最大強度",
-        "occurred_at": "🕐 で発生しました",
+        "max_intensity": "💥 最大震度",
+        "occurred_at": "🕐 発生時刻",
         "report_number": "📝番号",
         "this_server_settings": "このサーバーの設定"
     },
@@ -31,16 +31,16 @@
     },
     "value": {
         "area_field_name": "📍 {area} ({max_intensity})",
-        "arrival_line_arrived": "{county}: 到着しました | EST（東部基準時。 {intensity}",
-        "arrival_line_eta": "{county}: <t:{ts}:R> | EST（東部基準時。 {intensity}",
+        "arrival_line_arrived": "{county}: 到着しました | 予想震度 {intensity}",
+        "arrival_line_eta": "{county}: <t:{ts}:R> | 予想震度 {intensity}",
         "channel_settings_lines": "警告チャンネル: {warning_channel}\nレポート チャンネル: {report_channel}",
         "connected": "✅ 接続済み",
         "cwa_report_btn": "CWAレポート",
         "disconnected": "❌ 切断されました",
         "lat_lon": "緯度 {lat} / 経度 {lon}",
         "more_regions": {
-            "one": "...{count} の追加エリア",
-            "other": "...{count} 件以上のエリア"
+            "one": "...ほか {count} 地域",
+            "other": "...ほか {count} 地域"
         },
         "station_level_line": "レベル {level}: {names}",
         "unknown": "不明"
