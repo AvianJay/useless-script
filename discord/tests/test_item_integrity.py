@@ -72,8 +72,9 @@ class ItemLocaleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(items.i18n.current_locale(), "zh-TW")
             await items.ItemSystem.drop_item.callback(None, self.interaction, "cloud_ruler")
             view = self.interaction.response.send_message.await_args.kwargs["view"]
-        with items.i18n.use_locale("en"):
+        with items.i18n.use_locale("en"), patch.object(items, "give_item_to_user") as give:
             await view.pick_up.callback(self.other)
+            give.assert_awaited_once_with(123, 2, "cloud_ruler", 1, admin=False)
             self.assertIn("Cloud ruler", self.other.response.send_message.await_args.args[0])
         self.assertEqual(self.interaction.edit_original_response.await_args.kwargs["content"], items.t(
             "itemsystem.msg.drop_all_picked", locale="zh-TW", user="test", item="雲端尺", amount=1))
