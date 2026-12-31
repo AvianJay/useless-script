@@ -68,6 +68,15 @@ _LEAF_TAGS = ("image", "thumbnail", "generated_image", "attachment_image", "file
 _KNOWN_TAGS = "|".join((*_BLOCK_TAGS, *_LEAF_TAGS, "separator"))
 _MEDIA_TAGS = ("image", "thumbnail", "generated_image", "attachment_image")
 
+# History flattens a gallery to adjacent [圖片: URL] markers. Don't consume
+# escaped brackets, Markdown link labels, or code placeholders as media.
+_HISTORY_LABELS = {"image": "圖片", "thumbnail": "縮圖"}
+_HISTORY_URL = re.compile(r"https?://[^\s\[\]<>`\x01]+", re.IGNORECASE)
+_HISTORY_MARKER = {
+    name: rf"(?<![!\\])\[{label}[ \t]*[:：][ \t]*{_HISTORY_URL.pattern}[ \t]*\](?!\()"
+    for name, label in _HISTORY_LABELS.items()
+}
+
 # 自關閉形式要排在成對標籤前面，否則 <file/> 會跟後面的 </file> 配成一對
 TOKEN_PATTERN = re.compile(
     r"(?P<hr>^[ \t]*---[ \t]*$)"
@@ -77,7 +86,9 @@ TOKEN_PATTERN = re.compile(
     rf"|<(?P<leaf>{'|'.join(_LEAF_TAGS)})\b(?P<leaf_attrs>[^<>]*)>"
     rf"(?P<body>(?:(?!</?(?:{_KNOWN_TAGS})\b).)*?)</(?P=leaf)\s*>"
     rf"|<(?P<open>{'|'.join(_BLOCK_TAGS)})\b(?P<open_attrs>[^<>]*)>"
-    rf"|</(?P<close>{'|'.join(_BLOCK_TAGS)})\s*>",
+    rf"|</(?P<close>{'|'.join(_BLOCK_TAGS)})\s*>"
+    rf"|(?P<history_images>{_HISTORY_MARKER['image']}(?:\s*{_HISTORY_MARKER['image']})*)"
+    rf"|(?P<history_thumb>{_HISTORY_MARKER['thumbnail']})",
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 ATTR_PATTERN = re.compile(r"""([A-Za-z_][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?""")
@@ -238,6 +249,28 @@ def normalize_legacy_followups(text: str) -> str:
     return _restore_code(LEGACY_FOLLOWUP_PATTERN.sub(button, protected), fences)
 
 
+def normalize_history_media(text: str) -> str:
+    """Restore renderable tags for model replay and answers echoing stored markers."""
+    if not any(f"[{label}" in text for label in _HISTORY_LABELS.values()):
+        return text
+    fences: list[str] = []
+    protected = _protect_code(text, fences)
+    in_media_block = False
+
+    def expand(match: re.Match) -> str:
+        nonlocal in_media_block
+        if match.group("open") or match.group("close"):
+            in_media_block = (match.group("open") or "").lower() in ("gallery", "section")
+        if not (match.group("history_images") or match.group("history_thumb")):
+            return match.group(0)
+        tag = "thumbnail" if match.group("history_thumb") else "image"
+        urls = _HISTORY_URL.findall(match.group(0))
+        tags = "".join(f"<{tag}>{url}</{tag}>" for url in urls)
+        return f"<gallery>{tags}</gallery>" if len(urls) > 1 and not in_media_block else tags
+
+    return _restore_code(TOKEN_PATTERN.sub(expand, protected), fences)
+
+
 def _parse_attrs(raw: str) -> dict:
     attrs = {}
     for match in ATTR_PATTERN.finditer(raw or ""):
@@ -343,7 +376,8 @@ class _LayoutParser:
         self.block: dict | None = None
 
     def parse(self, text: str) -> Layout:
-        protected = _protect_code(normalize_legacy_followups(str(text or "")), self.fences)
+        text = normalize_history_media(normalize_legacy_followups(str(text or "")))
+        protected = _protect_code(text, self.fences)
         cursor = 0
         for match in TOKEN_PATTERN.finditer(protected):
             self._add_text(protected[cursor:match.start()])
@@ -901,10 +935,13 @@ def strip_layout_tags(
     keep_media=False：存進對話歷史，圖片轉成文字標記，追問沿用可直接渲染的語法。
     """
     fences: list[str] = []
-    protected = _protect_code(normalize_legacy_followups(str(text or "")), fences)
+    text = normalize_legacy_followups(str(text or ""))
+    if not keep_media:
+        text = normalize_history_media(text)
+    protected = _protect_code(text, fences)
 
     def replace_token(match: re.Match) -> str:
-        if match.group("hr") is not None:
+        if match.group("hr") is not None or match.group("history_images") or match.group("history_thumb"):
             return match.group(0)
         if match.group("sep"):
             return "\n---\n"
@@ -934,7 +971,7 @@ def strip_layout_tags(
         if name not in ("image", "thumbnail") or body.strip().startswith("attachment://"):
             return ""
         # i18n: skip-start (stored assistant history is replayed back to the model, not shown to users)
-        label = "縮圖" if name == "thumbnail" else "圖片"
+        label = _HISTORY_LABELS[name]
         image_url = normalize_image_url(body) if normalize_image_url else None
         return f"[{label}: {image_url}]" if image_url else f"[{label}: 已略過無效 URL]"
         # i18n: skip-end

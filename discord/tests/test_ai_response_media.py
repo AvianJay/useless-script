@@ -57,6 +57,36 @@ class AIResponseMediaTests(unittest.TestCase):
         self.assertNotIn("<image>", history)
         self.assertNotIn("<thumbnail>", history)
 
+    def test_echoed_history_images_render_as_one_gallery_and_replay_as_layout(self):
+        urls = [f"https://images.example.com/{i}.jpg?w=640&h=480" for i in range(6)]
+        gallery = "<gallery>" + "".join(f"<image>{url}</image>" for url in urls) + "</gallery>"
+        original = f"Here are the photos:\n\n{gallery}\n\n- Captions"
+        stored = AIResponseBuilder.strip_media_tags_for_history(original)
+        self.assertIn("][圖片:", stored)
+        history = ConversationManager.format_for_api([
+            {"role": "assistant", "content": stored}, {"role": "user", "content": stored},
+        ])
+        self.assertEqual(history[0]["content"], original)
+        self.assertEqual(history[1]["content"], stored)
+
+        for reply in (stored, history[0]["content"], AIResponseBuilder.strip_layout_tags_for_fallback(stored)):
+            view = AIResponseBuilder.create_response_view(reply, user=None, show_cost=False, show_model=False)
+            before, grid, after = view.children[0].children
+            self.assertEqual((before.content, after.content), ("Here are the photos:", "- Captions"))
+            self.assertIsInstance(grid, discord.ui.MediaGallery)
+            self.assertEqual([item["media"]["url"] for item in grid.to_component_dict()["items"]], urls)
+
+    def test_history_media_uses_display_validation_and_shares_attachment_budget(self):
+        markers = "[縮圖：https://images.example.com/thumb.png]" + "".join(
+            f"[圖片: https://images.example.com/{i}.png]" for i in range(5)
+        )
+        self.assertEqual(AIResponseBuilder.count_reserved_media_components(markers), 8)
+        payloads = [{"filename": f"{i}.png", "content": b"image"} for i in range(2)]
+        self.assertEqual(AIResponseBuilder.filter_renderable_image_attachments(markers, payloads), payloads[:1])
+        for url in ("file:///example.jpg", "https://user@example.com/a.png", "https://example.com:bad/a.jpg"):
+            with self.subTest(url=url):
+                self.assertEqual(AIResponseBuilder.count_reserved_media_components(f"[圖片: {url}]"), 0)
+
     def test_invalid_display_urls_are_omitted(self):
         for url in (
             "javascript:alert(1)",

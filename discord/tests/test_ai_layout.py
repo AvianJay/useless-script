@@ -93,6 +93,31 @@ class AILayoutParserTests(unittest.TestCase):
         )
         self.assertEqual(layout.placed_attachment_refs, ["attachment://gen.png"])
 
+    def test_history_markers_respect_layout_boundaries_and_visible_text(self):
+        a, b = f"{CDN}a.png", f"{CDN}b.png"
+        text = f"<section>Title[縮圖: {a}]</section>[圖片：{a}]\n[圖片: {b}]End"
+        self.assertEqual(parse(text).nodes, [
+            L.Section("Title", L.Media(a)), L.Gallery([L.Media(a), L.Media(b)]), L.Text("End"),
+        ])
+        self.assertEqual(L.visible_text_length(text), len("TitleEnd"))
+        self.assertEqual([text[i:j] for i, j in L.rich_text_ranges(text)], ["End"])
+
+    def test_history_markers_leave_code_markdown_links_and_button_labels_alone(self):
+        marker = f"[圖片: {CDN}a.png]"
+        examples = f"`{marker}`\n```\n{marker}\n```\n{marker}(https://example.org)\n\\{marker}"
+        text, row = parse(f"{examples}<button>{marker}</button>").nodes
+        self.assertEqual(text.content, examples)
+        self.assertEqual(row.buttons[0].label, marker)
+
+    def test_history_markers_join_existing_gallery_without_nesting(self):
+        text = (
+            f"<gallery><image spoiler>{CDN}1.png</image>"
+            f"[圖片: {CDN}2.png][圖片: {CDN}3.png]<image>{CDN}4.png</image></gallery>"
+        )
+        gallery, = parse(text).nodes
+        self.assertEqual([item.ref for item in gallery.items], [f"{CDN}{i}.png" for i in range(1, 5)])
+        self.assertTrue(gallery.items[0].spoiler)
+
     def test_invalid_image_url_inserts_notice(self):
         layout = parse("<image>https://example.com/a.png</image>")
 

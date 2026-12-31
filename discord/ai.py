@@ -961,7 +961,7 @@ class ConversationManager:
             role = str(msg.get("role") or "").strip().lower()
             content = str(msg.get("content") or "")
             if role == "assistant":
-                content = cls._assistant_content(content)
+                content = ai_layout.normalize_history_media(cls._assistant_content(content))
             if role not in {"user", "assistant"} or not content:
                 continue
             message_at = cls._message_timestamp(msg)
