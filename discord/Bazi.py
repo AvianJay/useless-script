@@ -733,30 +733,6 @@ def paipan(year: int, month: int, day: int, hour: Optional[int] = None, gender: 
 # i18n: skip-end
 
 
-def _split_text_for_display(text: str, max_len: int = 1900) -> List[str]:
-    """將文字分段，避免單一 TextDisplay 過長。"""
-    if len(text) <= max_len:
-        return [text]
-
-    parts = []
-    remaining = text
-    while remaining:
-        if len(remaining) <= max_len:
-            parts.append(remaining)
-            break
-
-        split_point = remaining.rfind("\n", 0, max_len)
-        if split_point == -1:
-            split_point = remaining.rfind(" ", 0, max_len)
-        if split_point == -1:
-            split_point = max_len
-
-        parts.append(remaining[:split_point])
-        remaining = remaining[split_point:].lstrip()
-
-    return parts
-
-
 def _build_bazi_view(result: Dict) -> discord.ui.LayoutView:
     """使用 Components v2 顯示八字排盤結果。"""
     # i18n: skip-start (dict keys/values are bazi domain terminology produced by paipan(), not translatable UI chrome)
@@ -792,26 +768,6 @@ def _build_bazi_view(result: Dict) -> discord.ui.LayoutView:
     container.add_item(discord.ui.TextDisplay("\n".join(summary_lines)))
     container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
 
-    detail_lines = ["### 柱位詳解"]
-    for pillar_name in pillar_names:
-        pillar = pillars[pillar_name]
-        sub_stars = "、".join(f"{item['天干']}({item['十神']})" for item in pillar["副星"]) or "無"
-        shensha = "、".join(pillar["神煞"]) or "無"
-        detail_lines.extend([
-            f"{pillar_name}｜{pillar['干支']}｜{pillar['十神']}",
-            f"天干：{pillar['天干']}",
-            f"地支：{pillar['地支']}",
-            f"藏干：{pillar['藏干']}",
-            f"副星：{sub_stars}",
-            f"神煞：{shensha}",
-            "",
-        ])
-
-    for part in _split_text_for_display("\n".join(detail_lines).strip()):
-        container.add_item(discord.ui.TextDisplay(part))
-
-    container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-
     container.add_item(
         discord.ui.TextDisplay(
             "### 五行統計\n"
@@ -839,20 +795,32 @@ def _build_bazi_view(result: Dict) -> discord.ui.LayoutView:
     )
     container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
 
-    if shishen_notes:
-        for part in _split_text_for_display("### 十神註解\n" + "\n".join(shishen_notes)):
-            container.add_item(discord.ui.TextDisplay(part))
-        container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-
-    dayun_lines = ["### 大運排列"]
-    for item in result["大運排列"]:
-        dayun_lines.append(f"{item['年齡']}｜{item['干支']}（{item['五行']}）")
-
-    for part in _split_text_for_display("\n".join(dayun_lines)):
-        container.add_item(discord.ui.TextDisplay(part))
+    # 篇幅長的細節收合起來，想看的人再展開
+    detail_blocks = []
+    for pillar_name in pillar_names:
+        pillar = pillars[pillar_name]
+        sub_stars = "、".join(f"{item['天干']}({item['十神']})" for item in pillar["副星"]) or "無"
+        shensha = "、".join(pillar["神煞"]) or "無"
+        detail_blocks.append(
+            f"**{pillar_name}｜{pillar['干支']}｜{pillar['十神']}**\n"
+            f"天干：{pillar['天干']}\n"
+            f"地支：{pillar['地支']}\n"
+            f"藏干：{pillar['藏干']}\n"
+            f"副星：{sub_stars}\n"
+            f"神煞：{shensha}"
+        )
+    dayun_lines = [f"{item['年齡']}｜{item['干支']}（{item['五行']}）" for item in result["大運排列"]]
+    sections = [
+        ("柱位詳解", "每柱的天干、地支、藏干、副星與神煞", "\n\n".join(detail_blocks)),
+        ("十神註解", "命盤裡出現的十神各代表什麼", "\n".join(shishen_notes)),
+        ("大運排列", "每十年一步的大運與五行", "\n".join(dayun_lines)),
+    ]
+    container.add_item(discord.ui.Collapsible(*(
+        discord.ui.CollapsibleItem(discord.ui.TextDisplay(text), label=label, description=description)
+        for label, description, text in sections if text
+    )))
     # i18n: skip-end
 
-    container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
     container.add_item(discord.ui.TextDisplay(t("bazi.msg.footer_disclaimer")))
 
     view.add_item(container)

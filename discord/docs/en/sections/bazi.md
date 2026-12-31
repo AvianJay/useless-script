@@ -23,10 +23,13 @@ You can cast one chart every 10 seconds.
 
 - **Basics**: Gregorian date, lunar date, gender, zodiac animal, birth hour
 - **Four pillars (three without an hour)**: the stem-branch pair and Ten God of each pillar
-- **Pillar details**: heavenly stem, earthly branch, hidden stems, sub-stars, and symbolic stars such as Peach Blossom, Travelling Horse, Academic Star and Nobleman
 - **Five elements**: how much Metal, Wood, Water, Fire and Earth you have (hidden stems count as 0.5)
 - **Day Master analysis**: seasonal strength, root count, supporting stems, and a final call of strong, balanced or weak
 - **Favorable and unfavorable elements**: derived from that strength call
+
+Three longer parts start out collapsed. Click a heading to open it:
+
+- **Pillar details**: heavenly stem, earthly branch, hidden stems, sub-stars, and symbolic stars such as Peach Blossom, Travelling Horse, Academic Star and Nobleman
 - **Ten Gods notes**: what each Ten God in your chart stands for
 - **Luck cycles**: 8 cycles of 10 years each
 
