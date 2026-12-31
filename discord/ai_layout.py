@@ -5,7 +5,6 @@
 
 import bisect
 import html
-import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import Callable
@@ -13,15 +12,18 @@ from urllib.parse import urlparse
 
 import emoji as emoji_lib
 
+from component_limits import (
+    BYTE_BUDGET as BYTE_BUDGET,
+    LINK_URL_MAX,
+    MAX_MEDIA_COST,
+    MEDIA_BYTES as MEDIA_BYTES,
+    TEXT_BUDGET,
+    THUMBNAIL_MEDIA_COST,
+    json_size,
+    message_size as message_size,
+)
 
 MAX_COMPONENTS = 40
-TEXT_BUDGET = 3950
-# Discord 文件沒寫的上限：整則訊息的 UTF-8 大小（含元件的 JSON 結構）到約 10,200 bytes 就會被退回（413）。
-# 中文一個字佔 3 bytes，會比字數上限更早碰到。附件圖片與檔案另外各多算約 190 bytes
-BYTE_BUDGET = 9700
-MEDIA_BYTES = 200
-MAX_MEDIA_COST = 9
-THUMBNAIL_MEDIA_COST = 3
 GALLERY_MAX_ITEMS = 10
 ROW_MAX_BUTTONS = 5
 FOLLOWUP_MAX_BUTTONS = 5
@@ -30,7 +32,6 @@ BUTTON_LABEL_MAX = 80
 OPTION_TEXT_MAX = 100
 PLACEHOLDER_MAX = 150
 MEDIA_DESCRIPTION_MAX = 256
-LINK_URL_MAX = 512
 DEFAULT_COLOR = 0x5865F2
 
 NAMED_COLORS = {
@@ -785,18 +786,6 @@ def _drop_last(nodes: list) -> list:
     else:
         nodes.pop(index)
     return nodes
-
-
-def json_size(value) -> int:
-    """送給 Discord 時佔的 bytes"""
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
-
-
-def message_size(components: list[dict]) -> int:
-    """整則訊息的估計大小，跟 BYTE_BUDGET 比較用"""
-    text = json.dumps(components, ensure_ascii=False, separators=(",", ":"))
-    media = text.count('"media":{') + text.count('"file":{')  # 內文裡的引號會跳脫，不會誤算
-    return len(text.encode("utf-8", "replace")) + media * MEDIA_BYTES
 
 
 def _truncate_text(nodes: list, allowance: int, measure: Callable[[str], int] = len) -> list:
