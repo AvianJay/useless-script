@@ -388,6 +388,23 @@ body {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-glow);
 }
+.form-input.invalid { border-color: var(--danger); }
+
+.color-editor {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+.color-swatch {
+    flex: none;
+    width: 44px;
+    height: 38px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-input);
+    cursor: pointer;
+}
 
 .form-textarea {
     resize: vertical;

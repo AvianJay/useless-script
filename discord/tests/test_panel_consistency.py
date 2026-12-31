@@ -215,6 +215,45 @@ class WebPanelTests(unittest.TestCase):
         self.assertEqual(normalize_report_rate_limit(None), 300)
         self.assertEqual(normalize_report_rate_limit("0"), 0)
 
+    def test_web_color_is_normalized_or_rejected(self):
+        self.assertEqual(web._coerce("#5865f2", "color"), "5865F2")
+        self.assertIsNone(web._coerce("", "color"))
+        for invalid in ("fff", "red", 5865):
+            with self.subTest(invalid), self.assertRaises(ValueError):
+                web._coerce(invalid, "color")
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for web color input tests")
+    def test_web_color_input_keeps_swatch_and_text_in_sync(self):
+        source = (ROOT / "static/js/panel.js").read_text(encoding="utf-8")
+        section = source[source.index("const DEFAULT_COLOR ="):source.index("function buildTextInput(")]
+        script = """
+            const assert = require('node:assert/strict');
+            const saves = [];
+            const debounceSave = (mod, key, value) => saves.push(value);
+            const document = {createElement: () => {
+                const classes = new Set(), listeners = {};
+                return {listeners, children: [], setAttribute() {}, append(...items) { this.children.push(...items); },
+                    addEventListener(name, run) { listeners[name] = run; },
+                    classList: {toggle: (c, on) => on ? classes.add(c) : classes.delete(c),
+                        remove: c => classes.delete(c), contains: c => classes.has(c)}};
+            }};
+        """ + section + """
+            const build = value => buildColorInput('Ticket', {database_key: 'color', display: 'Color'}, value).children;
+            const type = (input, value) => { input.value = value; input.listeners.input(); };
+            for (const [saved, text, color] of [['ed4245', 'ED4245', '#ed4245'], [null, '', '#5865f2'], ['fff', '', '#5865f2']]) {
+                const [swatch, hex] = build(saved);
+                assert.deepEqual([hex.value, swatch.value], [text, color]);
+            }
+            const [swatch, hex] = build(null);
+            type(swatch, '#57f287'); assert.equal(hex.value, '57F287');
+            type(hex, '#ED42'); assert.ok(hex.classList.contains('invalid')); assert.equal(swatch.value, '#57f287');
+            type(hex, '#ed4245'); assert.ok(!hex.classList.contains('invalid')); assert.equal(swatch.value, '#ed4245');
+            type(hex, ''); assert.equal(swatch.value, '#5865f2');
+            assert.deepEqual(saves, ['57F287', 'ED4245', null]);
+        """
+        subprocess.run([shutil.which("node"), "-"], input=script, text=True,
+                       encoding="utf-8", capture_output=True, check=True, timeout=10)
+
     @unittest.skipUnless(shutil.which("node"), "Node required for web save queue tests")
     def test_saves_are_serialized_per_key_without_stale_callbacks(self):
         source = (ROOT / "static/js/panel.js").read_text(encoding="utf-8")

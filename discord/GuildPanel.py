@@ -6,7 +6,7 @@ from logger import log
 import i18n
 from automod_invites import INVITE_ALLOW_FLAGS, parse_allowed_server_ids
 from i18n import t
-from panel_values import AUTOMOD_LIMITS, MESSAGELESS_ACTION_FEATURES, automod_number, coerce_number, number_setting
+from panel_values import AUTOMOD_LIMITS, MESSAGELESS_ACTION_FEATURES, automod_number, coerce_color, coerce_number, number_setting
 
 if "Website" not in modules:
     raise ImportError("Website module is required for GuildPanel")
@@ -1016,6 +1016,8 @@ def _coerce(value, stype, guild_id=None, *, setting=None):
         return str(value) if value is not None and str(value).strip() else None
     if stype in ("number", "float"):
         return coerce_number(setting or {"type": stype}, value, t)
+    if stype == "color":
+        return coerce_color(value, t)
     if stype == "moderation_announcement_config" and not isinstance(value, dict):
         raise ValueError(t("gettingstarted.compound.announcement_editor"))
     if stype == "antibeast_config":
@@ -1495,7 +1497,7 @@ def _register_all():
             {"display": "每人同時開啟上限", "database_key": "ticket_max_per_user", "type": "number", "default": 1, "min": 1, "max": 10},
             {"display": "面板標題", "database_key": "ticket_panel_title", "type": "string", "default": None, "default_i18n_key": "panel.ticket.ticket_panel_title.default"},
             {"display": "面板說明", "database_key": "ticket_panel_description", "type": "text", "default": None, "default_i18n_key": "panel.ticket.ticket_panel_description.default"},
-            {"display": "面板顏色", "description": "面板 embed 的顏色（6 位 hex，例如 5865F2），留空使用預設", "database_key": "ticket_panel_color", "type": "string", "default": None},
+            {"display": "面板顏色", "description": "面板訊息左側的顏色，留空使用預設的藍紫色", "database_key": "ticket_panel_color", "type": "color", "default": None},
             {"display": "面板圖片網址", "description": "顯示在面板 embed 下方的大圖（http/https 網址），留空不顯示", "database_key": "ticket_panel_image", "type": "string", "default": None},
             {"display": "開票歡迎訊息", "description": "可用 {user}、{subject} 佔位符", "database_key": "ticket_welcome_message", "type": "text", "default": None, "default_i18n_key": "panel.ticket.ticket_welcome_message.default"},
             {"display": "頻道名稱範本", "description": "可用 {number}、{user} 佔位符", "database_key": "ticket_name_template", "type": "string", "default": "ticket-{number}"},

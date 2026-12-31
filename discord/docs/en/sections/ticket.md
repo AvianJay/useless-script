@@ -79,7 +79,7 @@ All of these live under "Tickets" in the [server panel](/panel/) or `/gettingsta
 | Setting | Details |
 | --- | --- |
 | Enable ticket system | The master switch. `/ticket setup` turns it on for you |
-| Panel look | Title, description, color (6-digit hex like `5865F2`), image URL. Repost with `/ticket panel` for changes to show |
+| Panel look | Title, description, color (pick one, or type a hex like `5865F2` on the web panel), image URL. Repost with `/ticket panel` for changes to show |
 | Welcome message | Posted in the ticket when it opens. Supports `{user}` and `{subject}`. Default: "Hi {user}, thanks for opening a ticket! Please describe your issue in detail." |
 | Open form | Can be turned off entirely (the button opens a ticket immediately). Title up to 45 characters, `{type}` inserts the type name |
 | Subject field | Label, placeholder, required or not (required by default), length range (max 1–1024, default 100) |

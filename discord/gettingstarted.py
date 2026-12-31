@@ -31,7 +31,7 @@ from logger import log
 import i18n
 from automod_invites import AllowedServerIdsModal, format_allowed_server_ids
 from i18n import t
-from panel_values import AUTOMOD_LIMITS, automod_number, coerce_number
+from panel_values import AUTOMOD_LIMITS, automod_number, coerce_color, coerce_number, color_value
 
 
 if "Moderate" in modules:
@@ -211,12 +211,14 @@ def format_setting_value(guild: discord.Guild, setting: dict, value: Any) -> str
     return truncate(value, 900)
 
 
-def coerce_scalar_setting_value(setting: dict, raw: str) -> Any:
+def coerce_scalar_setting_value(setting: dict, raw: str | discord.Colour | None) -> Any:
     stype = setting.get("type", "string")
     if setting.get("database_key") == "custom_prefix":
         return raw if raw.strip() else None
     if stype in ("number", "float"):
         return coerce_number(setting, raw, t)
+    if stype == "color":
+        return coerce_color(raw, t)
     if stype == "moderation_announcement_config":
         raise ValueError(t("gettingstarted.compound.announcement_editor"))
     return raw.strip() or None
@@ -1514,6 +1516,14 @@ class ScalarSettingModal(discord.ui.Modal):
             parent.setting["database_key"],
             parent.setting.get("default"),
         )
+        if stype == "color":
+            self.value_input = discord.ui.ColorPicker(required=False, default=color_value(current))
+            self.add_item(discord.ui.Label(
+                text=t("gettingstarted.setting.value_label"),
+                description=truncate(parent.setting.get("description") or "", 100) or None,
+                component=self.value_input,
+            ))
+            return
         self.value_input = discord.ui.TextInput(
             label=t("gettingstarted.setting.value_label"),
             default="" if current is None else truncate(current, 4000),
@@ -1800,10 +1810,12 @@ class SingleSettingView(SetupView):
             if value is None and self.setting.get("action_context") == "member_join"
             else value
         )
+        # 顏色設定直接用選好的顏色當這張卡片的顏色，等於預覽
+        preview = color_value(value) if self.setting.get("type") == "color" else None
         embed = discord.Embed(
             title=self.setting.get("display", self.setting["database_key"]),
             description=self.setting.get("description") or t("gettingstarted.setting.default_desc"),
-            color=discord.Color.blurple(),
+            color=discord.Color.blurple() if preview is None else preview,
         )
         embed.add_field(
             name=t("gettingstarted.setting.field.current_value"),

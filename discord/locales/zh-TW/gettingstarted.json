@@ -245,6 +245,7 @@
     },
     "err": {
         "autoreply_unavailable": "AutoReply 模組目前無法使用。",
+        "invalid_color": "請輸入 6 位 hex 顏色，例如 5865F2。",
         "invalid_integer": "請輸入有效的整數。",
         "invalid_number": "請輸入有效的數字。",
         "manage_guild_required": "只有具備管理伺服器權限的成員可以開啟快速設定。",

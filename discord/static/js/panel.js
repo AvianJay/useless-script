@@ -263,6 +263,9 @@ function buildSettingRow(mod, s, value, channels, roles, autoreplyLimit, stickym
         case 'float':
             ctrl.appendChild(buildNumberInput(mod, s, value));
             break;
+        case 'color':
+            ctrl.appendChild(buildColorInput(mod, s, value));
+            break;
         case 'string':
         default:
             ctrl.appendChild(
@@ -2422,6 +2425,47 @@ function buildNumberInput(mod, s, value) {
         });
     });
     return input;
+}
+
+// 沒設定時色塊顯示的顏色，跟 Ticket.py 的預設（blurple）一樣
+const DEFAULT_COLOR = '5865F2';
+
+function buildColorInput(mod, s, value) {
+    const parse = raw => (/^#?([0-9a-f]{6})$/i.exec(String(raw ?? '').trim()) || [])[1]?.toUpperCase();
+    const editor = document.createElement('div');
+    editor.className = 'color-editor';
+
+    const swatch = document.createElement('input');
+    swatch.type = 'color';
+    swatch.className = 'color-swatch';
+    swatch.setAttribute('aria-label', s.display);
+
+    const hex = document.createElement('input');
+    hex.type = 'text';
+    hex.className = 'form-input';
+    hex.maxLength = 7;
+    hex.placeholder = DEFAULT_COLOR;
+    hex.setAttribute('aria-label', s.display);
+
+    hex.value = parse(value) || '';
+    swatch.value = '#' + (parse(value) || DEFAULT_COLOR).toLowerCase();
+
+    swatch.addEventListener('input', () => {
+        hex.value = parse(swatch.value);
+        hex.classList.remove('invalid');
+        debounceSave(mod, s.database_key, hex.value);
+    });
+    hex.addEventListener('input', () => {
+        const color = parse(hex.value);
+        const blank = !hex.value.trim();
+        hex.classList.toggle('invalid', !color && !blank);
+        if (!color && !blank) return;  // 還沒打完，先不存
+        swatch.value = '#' + (color || DEFAULT_COLOR).toLowerCase();
+        debounceSave(mod, s.database_key, color || null);
+    });
+
+    editor.append(swatch, hex);
+    return editor;
 }
 
 function buildTextInput(mod, s, value) {

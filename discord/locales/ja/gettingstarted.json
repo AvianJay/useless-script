@@ -248,6 +248,7 @@
     },
     "err": {
         "autoreply_unavailable": "AutoReply モジュールは現在利用できません。",
+        "invalid_color": "5865F2 のような 6 桁の 16 進数で色を入力してください。",
         "invalid_integer": "有効な整数を入力してください。",
         "invalid_number": "有効な番号を入力してください。",
         "manage_guild_required": "サーバーの管理権限を持つメンバーのみがクイック セットアップを開くことができます。",

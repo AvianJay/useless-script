@@ -379,7 +379,7 @@
             "display": "パネルチャンネル"
         },
         "ticket_panel_color": {
-            "desc": "パネルの埋め込みの色（6 桁の 16 進数、例：5865F2）。空欄で既定の色",
+            "desc": "パネルのメッセージ左端の色。空欄なら既定の青紫",
             "display": "パネルカラー"
         },
         "ticket_panel_description": {

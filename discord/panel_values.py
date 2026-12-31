@@ -1,5 +1,6 @@
-"""Numeric setting boundaries shared by the panel, quick setup and consumers."""
+"""Setting values shared by the panel, quick setup and consumers."""
 import math
+import re
 
 
 # (inclusive minimum, inclusive maximum, reset value)
@@ -74,6 +75,25 @@ def dsize_setting(key: str, value) -> int:
 
 def normalize_report_rate_limit(value) -> int:
     return _checked_integer(value, _LIMITS["REPORT_RATE_LIMIT"])
+
+
+def coerce_color(raw, t) -> str | None:
+    """Colors are stored as six hex digits; blank means the default. Accepts discord.Colour too."""
+    text = "" if raw is None else str(raw).strip().removeprefix("#")
+    if not text:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", text):
+        raise ValueError(t("gettingstarted.err.invalid_color"))
+    return text.upper()
+
+
+def color_value(raw) -> int | None:
+    """The saved color as a number; None when unset or when old data isn't a valid color."""
+    try:
+        text = coerce_color(raw, str)
+    except ValueError:
+        return None
+    return int(text, 16) if text else None
 
 
 def coerce_number(setting, raw, t):

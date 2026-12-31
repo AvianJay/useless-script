@@ -248,6 +248,7 @@
     },
     "err": {
         "autoreply_unavailable": "The AutoReply module isn't available right now.",
+        "invalid_color": "Please enter a 6-digit hex color, such as 5865F2.",
         "invalid_integer": "Please enter a valid whole number.",
         "invalid_number": "Please enter a valid number.",
         "manage_guild_required": "Only members with Manage Server permission can open quick setup.",

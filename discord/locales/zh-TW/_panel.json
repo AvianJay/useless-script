@@ -379,7 +379,7 @@
             "display": "面板頻道"
         },
         "ticket_panel_color": {
-            "desc": "面板 embed 的顏色（6 位 hex，例如 5865F2），留空使用預設",
+            "desc": "面板訊息左側的顏色，留空使用預設的藍紫色",
             "display": "面板顏色"
         },
         "ticket_panel_description": {

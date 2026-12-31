@@ -379,7 +379,7 @@
             "display": "Panel channel"
         },
         "ticket_panel_color": {
-            "desc": "Panel embed color (6-digit hex, e.g. 5865F2); leave empty for the default",
+            "desc": "Color on the left edge of the panel message; leave empty for the default blurple",
             "display": "Panel color"
         },
         "ticket_panel_description": {

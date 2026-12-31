@@ -6,6 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
+import discord
+
+
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DISCORD_DIR))
 
@@ -50,6 +53,18 @@ class GettingStartedHelpersTests(unittest.TestCase):
             gs.coerce_scalar_setting_value({"type": "number", "min": 2}, "1")
         with self.assertRaisesRegex(ValueError, "有效的數字"):
             gs.coerce_scalar_setting_value({"type": "float"}, "not-a-number")
+
+    def test_coerce_color(self):
+        setting = {"type": "color"}
+        for raw, expected in (
+            ("#5865f2", "5865F2"), (" 00ff00 ", "00FF00"), (discord.Colour(0xED4245), "ED4245"),
+            (discord.Colour(0), "000000"), (None, None), ("", None),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(gs.coerce_scalar_setting_value(setting, raw), expected)
+        for raw in ("fff", "GG0000", "5865F2FF"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "5865F2"):
+                gs.coerce_scalar_setting_value(setting, raw)
 
     def test_find_setup_channel_prefers_accessible_system_channel(self):
         bot_member = object()
@@ -296,6 +311,24 @@ class SettingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(gs, "set_server_config", return_value=True) as setter:
             await gs.apply_registered_setting(1, "HackedDetector", setting, "mute 2h reason")
         setter.assert_called_once_with(1, "hacked_join_detection_action", "mute 2h reason")
+
+    async def test_color_setting_is_picked_instead_of_typed(self):
+        setting = {"database_key": "ticket_panel_color", "type": "color", "display": "面板顏色", "description": "說明", "default": None}
+        # 舊資料可能存了無效的顏色，要當成沒設定
+        for saved, default in (("ed4245", 0xED4245), ("000000", 0), ("fff", None), (None, None)):
+            with self.subTest(saved=saved), patch.object(gs, "get_server_config", return_value=saved):
+                session = SimpleNamespace(guild=SimpleNamespace(id=1), save=AsyncMock(return_value=True), render=AsyncMock())
+                view = gs.SingleSettingView(session, "Ticket", setting)
+                self.assertEqual(view.build_embed().color.value, discord.Color.blurple().value if default is None else default)
+                modal = gs.ScalarSettingModal(view)
+                label, = modal.children
+                self.assertIsInstance(label.component, discord.ui.ColorPicker)
+                self.assertFalse(label.component.required)
+                self.assertEqual(label.to_component_dict()["component"].get("default"), default)
+                for picked, stored in ((discord.Colour(0x57F287), "57F287"), (None, None)):
+                    label.component._value = picked
+                    await modal.on_submit(MagicMock())
+                    self.assertEqual(session.save.await_args.args[1:], ("Ticket", setting, stored))
 
     def test_member_join_presets_exclude_message_dependent_actions(self):
         parent = SimpleNamespace(
