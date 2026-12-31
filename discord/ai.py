@@ -5252,7 +5252,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             "content", "label", "description", "placeholder", "title", "value",
             "custom_id", "url", "disabled", "required", "spoiler", "divider",
             "visible", "min_values", "max_values", "min_length", "max_length",
-            "spacing", "sku_id", "name", "size", "accent_color",
+            "spacing", "sku_id", "name", "size", "accent_color", "expanded",
         ):
             value = cls._component_attr(component, attr)
             if value not in (None, "", [], {}):
@@ -5301,12 +5301,14 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
                 }.items()
                 if value not in (None, "")
             }
-        items = cls._component_attr(component, "items") or []
-        if items:
-            result["items"] = [
-                cls._serialize_component_for_context(item, depth=depth + 1)
-                for item in items
-            ]
+        # items：圖庫與收合區塊；groups：「⋯」選單
+        for list_attr in ("items", "groups"):
+            entries = cls._component_attr(component, list_attr) or []
+            if entries:
+                result[list_attr] = [
+                    cls._serialize_component_for_context(entry, depth=depth + 1)
+                    for entry in entries
+                ]
         accessory = cls._component_attr(component, "accessory")
         if accessory is not None:
             result["accessory"] = cls._serialize_component_for_context(accessory, depth=depth + 1)
@@ -13883,11 +13885,12 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
             if accessory is not None:
                 walk(accessory)
 
-            children = cls._component_attr(item, "children") or []
-            for child in list(children)[:10]:
-                walk(child)
-                if len(fragments) >= max_items:
-                    return
+            # 收合區塊的 items 與「⋯」選單的 groups 裡面也是元件
+            for list_attr in ("children", "items", "groups"):
+                for child in list(cls._component_attr(item, list_attr) or [])[:10]:
+                    walk(child)
+                    if len(fragments) >= max_items:
+                        return
 
         for component in list(components)[:8]:
             walk(component)

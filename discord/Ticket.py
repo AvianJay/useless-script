@@ -532,11 +532,14 @@ class TicketError(Exception):
 # ============= Ticket closing =============
 
 def _component_texts(components) -> list[str]:
-    """V2 元件訊息的文字，包含容器與區塊裡面的。"""
+    """V2 元件訊息的文字，包含容器、區塊與收合區塊裡面的。"""
     texts = []
     for component in components or ():
         if isinstance(component, discord.TextDisplay):
             texts.append(component.content)
+        if isinstance(component, discord.CollapsibleComponent):
+            for item in component.items:
+                texts += [item.label, item.description, *_component_texts(item.children)]
         texts += _component_texts(getattr(component, "children", None))
     return texts
 

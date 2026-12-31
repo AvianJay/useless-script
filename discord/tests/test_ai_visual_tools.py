@@ -643,6 +643,24 @@ class AIMessageStructureTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(poll_payload["answers"][0]["vote_count"], 3)
 
+    def test_collapsed_text_and_menu_items_are_readable(self):
+        text = {"type": 10, "content": "hidden detail"}
+        container = discord.components._component_factory({"type": 17, "components": [
+            {"type": 24, "items": [{"label": "Details", "description": "Long part", "components": [text]}]},
+            {"type": 1, "components": [{"type": 25, "groups": [
+                {"label": "Session", "components": [{"type": 26, "label": "Lock requests", "custom_id": "x"}]},
+            ]}]},
+        ]})
+        words = ("Details", "Long part", "hidden detail", "Session", "Lock requests")
+
+        summary = self.cog._extract_component_text([container])
+        payload = json.dumps(self.cog._serialize_component_for_context(container), ensure_ascii=False, default=str)
+
+        for word in words:
+            with self.subTest(word):
+                self.assertIn(word, summary)
+                self.assertIn(word, payload)
+
     def test_message_payload_is_bounded_at_field_boundaries(self):
         payload = {
             "id": "123",

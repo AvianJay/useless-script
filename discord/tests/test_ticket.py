@@ -750,10 +750,13 @@ class TicketTranscriptFileTests(unittest.IsolatedAsyncioTestCase):
         # These stand-ins make the real exporter fail; it used to hand back its own error text as the transcript.
         embed = Ticket.discord.Embed(title="Ticket #7").add_field(name="Description", value="line one\nline two")
         text_display = Ticket.discord.TextDisplay({"type": 10, "id": 1, "content": "panel text"})
+        collapsible = Ticket.discord.CollapsibleComponent({"type": 24, "items": [
+            {"label": "More", "components": [{"type": 10, "content": "folded text"}]},
+        ]})
         forwarded = self._message("forwarded text")
         names, text = await self._build([
             self._message("welcome", embeds=[embed]),
-            self._message(components=[SimpleNamespace(children=[text_display])]),
+            self._message(components=[SimpleNamespace(children=[text_display, collapsible])]),
             self._message(message_snapshots=[forwarded]),
             self._message(stickers=[SimpleNamespace(name="wave", url="https://example.org/wave.png")]),
             self._message("goodbye", attachments=[SimpleNamespace(filename="a.png", url="https://example.org/a.png")]),
@@ -762,7 +765,7 @@ class TicketTranscriptFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Whoops", text)
         self.assertIn("[2026-01-01 08:00:00]", text)  # Taipei time, like the HTML version
         expected = ["welcome", "    Ticket #7", "    Description: line one", "    line two", "    panel text",
-                    "    forwarded text", "wave: https://example.org/wave.png", "goodbye", "a.png: https://example.org/a.png"]
+                    "    More", "    folded text", "    forwarded text", "wave: https://example.org/wave.png", "goodbye", "a.png: https://example.org/a.png"]
         positions = [text.index(part) for part in expected]
         self.assertEqual(positions, sorted(positions))
 
