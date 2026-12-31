@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.25.6
+* Updated the interface
+  * The music panel, BaZi, DCTW and AI history now use collapsible sections or a "⋯" menu for a cleaner layout.
+  * Auto reply and ticket panel colors can now be chosen with a color picker.
+* Updated tickets | /ticket
+  * Tickets are no longer deleted when the transcript fails to send.
+* Fixed messages failing to send when the content was too long.
+* Improved the English and Japanese translations.
+* Fixed some bugs.
+
 ## 0.25.5
 * Updated AI tools
   * Web search now uses self-hosted SearXNG instead of the Serper API.
