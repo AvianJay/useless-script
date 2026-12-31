@@ -1,4 +1,4 @@
-discord.py[voice] @ git+https://github.com/Rapptz/discord.py.git@108e9abb5264d02056e5106fd89488ee122510f7
+discord.py[voice] @ git+https://github.com/AvianJay/discord.py.git@99a7c2de9db7415cc070890eddc8534701668db3
 requests~=2.32.5
 pillow~=11.3.0
 pypdf>=5,<7
