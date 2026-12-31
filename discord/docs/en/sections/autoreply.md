@@ -79,10 +79,11 @@ response: Thanks for boosting the server, {user}!
 
 - Pick the trigger mode, the channel filter mode, and up to 25 specific channels (text/announcement) from menus
 - Open a form to edit triggers (up to 1,000 characters), responses (up to 2,000 characters) and the trigger chance
+- **Embed color** is optional. Picking a color adds or updates a tag such as `{embedcolor:57F287}` in each reply and previews the color on the panel. Plain text becomes an Embed description. Clearing the picker removes only the color tag. For different colors per reply, conditions or dynamic colors, leave the picker unchanged and edit the template directly.
 - Toggle "reply to the original message", or clear the selected channels in one click
 - After saving you land on the rule manager, where you can page through rules, open one to edit or delete it, or clear everything
 
-In the form, put **one trigger or response per line**. Commas `,` are used as separators only when you write a single line.
+In the form, put **one trigger or response per line**. Commas `,` separate items only on a single line. Commas inside reply template braces are preserved, so `{embeddescription:Hi, {user}}` is one reply.
 
 > **Heads up:** `add`, `edit` and `quickadd` always split items on commas, so a response that contains a comma itself (a sentence, or text inside `{if:...}`) gets chopped into several random responses. In that case the builder, with one item per line, is the safe choice.
 

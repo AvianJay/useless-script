@@ -42,6 +42,8 @@
     },
     "err": {
         "ambiguous_trigger": "Multiple rules match this trigger. Choose the intended rule from autocomplete.",
+        "builder_color_complex": "This reply uses conditions, a dynamic color or a special action. Leave the picker unchanged and set the Embed color in the template.",
+        "builder_color_too_long": "Adding the color would exceed 2,000 characters. Shorten the reply and try again. Your draft is unchanged.",
         "save_failed": "Could not save the auto-reply settings. Please try again later.",
         "config_limit": {
             "one": "You can have at most {count} auto-reply.\n> Want a higher limit?\n> Open a ticket in the support server!\n> {support_url}",
@@ -145,6 +147,8 @@
     },
     "modal": {
         "builder_title": "AutoReply Builder",
+        "embed_color_label": "Embed color",
+        "embed_color_hint": "Applies to all replies. Plain text becomes an Embed. Clear the picker to remove the color.",
         "random_chance_label": "Trigger chance (1-100)",
         "response_ph": "One response per line; use variables like {user}, {contentsplit:1-} directly",
         "trigger_ph": "One trigger per line; a single line may also be comma-separated"

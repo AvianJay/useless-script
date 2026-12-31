@@ -39,6 +39,8 @@
     },
     "err": {
         "ambiguous_trigger": "有多條規則符合這段觸發字，請從自動完成選單選擇要操作的規則。",
+        "builder_color_complex": "這則回覆有條件、動態色碼或特殊動作。請保持選色器不變，直接在模板裡設定 Embed 顏色。",
+        "builder_color_too_long": "加入色碼後回覆會超過 2,000 字。請縮短回覆再選色，原本的草稿沒有變更。",
         "save_failed": "自動回覆設定儲存失敗，請稍後再試。",
         "config_limit": "自動回覆設定最多只能有 {count} 筆。\n> 想要增加限制？\n> 前往支援伺服器開啟客服單取得支援！\n> {support_url}",
         "limit_reached": "自動回覆上限為 {count} 條。",
@@ -130,6 +132,8 @@
     },
     "modal": {
         "builder_title": "AutoReply Builder",
+        "embed_color_label": "Embed 顏色",
+        "embed_color_hint": "選色會套用到每則回覆，純文字會轉為 Embed。清除選色可移除色碼。",
         "random_chance_label": "觸發機率 (1-100)",
         "response_ph": "一行一個 response；可直接使用 {user}、{contentsplit:1-} 等變數",
         "trigger_ph": "一行一個 trigger；只有一行時也可用逗號分隔"

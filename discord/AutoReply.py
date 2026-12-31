@@ -18,8 +18,10 @@ import sys
 from datetime import datetime
 from component_limits import json_size, utf16_length
 from embed_template import (
+    EMBED_DIRECTIVES,
     build_embed_from_tokens as build_shared_embed_from_tokens,
     extract_embed_tokens as extract_shared_embed_tokens,
+    find_matching_brace,
     parse_embed_color,
 )
 
@@ -36,6 +38,7 @@ AUTOREPLY_DELAY_MAX_SECONDS = 3
 AUTOREPLY_USERVAR_LIMIT = 5
 AUTOREPLY_GUILDVAR_LIMIT = 10
 AUTOREPLY_VAR_MAX_LENGTH = 100
+BUILDER_RESPONSE_LIMIT = 2000
 # An embed holds 4096 characters, but Discord also rejects messages around
 # 10,200 bytes, which Chinese and emoji reach first.
 LIST_PAGE_CHARS = 4000
@@ -512,13 +515,108 @@ def build_autoreply_message_type_lookup() -> dict[str, discord.MessageType]:
 AUTOREPLY_MESSAGE_TYPE_TRIGGER_LOOKUP = build_autoreply_message_type_lookup()
 
 
-class AutoReplyBuilderContentModal(i18n.I18nModal, title=i18n.K("autoreply.modal.builder_title")):
+def _builder_segments(text: str, *, split_timed: bool = True):
+    """Locate top-level directives without evaluating variables or conditional branches.
+
+    Each alternative reply, delayed message and edit has its own Embed. Keep
+    the original separators and offsets so picking a colour only changes those
+    parts of the template, including when fields contain nested variables.
+    """
+    separator = "\n" if "\n" in text else ","
+    start = index = 0
+    tokens = []
+    while index < len(text):
+        if text[index] == separator:
+            end = index + 1
+        elif text[index] == "{":
+            closing = find_matching_brace(text, index)
+            if closing < 0:
+                break
+            end = closing + 1
+            name, colon, _ = text[index + 1:closing].partition(":")
+            kind = name.lower() if colon else ""
+            if not split_timed or kind not in ("newmsg", "edit"):
+                tokens.append((kind, index, end))
+                index = end
+                continue
+        else:
+            index += 1
+            continue
+        if text[start:index].strip():
+            yield start, index, tokens
+        start = index = end
+        tokens = []
+    if text[start:].strip():
+        yield start, len(text), tokens
+
+
+def _builder_color(text: str) -> int | None:
+    """Only preselect a colour shared by all Embed replies."""
+    colors = set()
+    for _, _, tokens in _builder_segments(text):
+        if any(kind + ":" in EMBED_DIRECTIVES for kind, _, _ in tokens):
+            # The template renderer uses the last occurrence of a scalar directive.
+            value = next((text[start + len("{embedcolor:"):end - 1]
+                          for kind, start, end in reversed(tokens) if kind == "embedcolor"), None)
+            colors.add(parse_embed_color(value) if value is not None else None)
+    return colors.pop() if len(colors) == 1 else None
+
+
+def _set_builder_color(text: str, color: discord.Colour | None) -> str:
+    directive = f"{{embedcolor:{color.value:06X}}}" if color is not None else ""
+    edits = []
+    for start, end, tokens in _builder_segments(text):
+        has_embed = False
+        color_tags = []
+        for kind, left, right in tokens:
+            token = text[left:right]
+            if "{embed" in token[1:].lower() or (kind == "embedcolor" and "{" in token[1:]):
+                # A conditional or computed colour is not a single editable swatch.
+                raise ValueError(t("autoreply.err.builder_color_complex"))
+            if kind == "embedcolor":
+                color_tags.append((left, right))
+            elif kind + ":" in EMBED_DIRECTIVES:
+                has_embed = True
+        if not directive or has_embed:
+            # Preserve the location of an existing tag and remove duplicates.
+            if color_tags:
+                for left, right in color_tags:
+                    edits.append((left, right, directive if (left, right) == color_tags[-1] else ""))
+            elif directive:
+                edits.append((end, end, directive))
+            continue
+
+        # Colour alone would create an empty Embed. Convert simple text to
+        # a description, but never silently change an action-only template.
+        if any(kind in ("react", "sticker", "mention", "if", "uservar", "guildvar") for kind, _, _ in tokens):
+            raise ValueError(t("autoreply.err.builder_color_complex"))
+        body = text[start:end]
+        for left, right in reversed(color_tags):
+            body = body[:left - start] + body[right - start:]
+        if not body.strip():
+            raise ValueError(t("autoreply.err.need_response"))
+        edits.append((start, end, f"{{embeddescription:{body.strip()}}}{directive}"))
+
+    parts = []
+    cursor = 0
+    for start, end, replacement in edits:
+        parts.extend((text[cursor:start], replacement))
+        cursor = end
+    parts.append(text[cursor:])
+    result = "".join(parts)
+    if not result.strip():
+        raise ValueError(t("autoreply.err.need_response"))
+    if utf16_length(result) > BUILDER_RESPONSE_LIMIT:
+        raise ValueError(t("autoreply.err.builder_color_too_long"))
+    return result
+
+
+class AutoReplyBuilderContentModal(discord.ui.Modal):
     def __init__(self, builder_view: "AutoReplyBuilderView"):
-        super().__init__()
+        super().__init__(title=t("autoreply.modal.builder_title"))
         self.builder_view = builder_view
 
         self.trigger_input = discord.ui.TextInput(
-            label=t("autoreply.field.trigger"),
             placeholder=t("autoreply.modal.trigger_ph"),
             required=True,
             max_length=1000,
@@ -526,15 +624,17 @@ class AutoReplyBuilderContentModal(i18n.I18nModal, title=i18n.K("autoreply.modal
             default=builder_view.state["trigger_text"],
         )
         self.response_input = discord.ui.TextInput(
-            label=t("autoreply.field.response"),
             placeholder=t("autoreply.modal.response_ph"),
             required=True,
-            max_length=2000,
+            max_length=BUILDER_RESPONSE_LIMIT,
             style=discord.TextStyle.paragraph,
             default=builder_view.state["response_text"],
         )
+        self.color_input = discord.ui.ColorPicker(
+            default=_builder_color(builder_view.state["response_text"]),
+            required=False,
+        )
         self.random_chance_input = discord.ui.TextInput(
-            label=t("autoreply.modal.random_chance_label"),
             placeholder="100",
             required=True,
             max_length=3,
@@ -542,11 +642,21 @@ class AutoReplyBuilderContentModal(i18n.I18nModal, title=i18n.K("autoreply.modal
             default=str(builder_view.state["random_chance"]),
         )
 
-        self.add_item(self.trigger_input)
-        self.add_item(self.response_input)
-        self.add_item(self.random_chance_input)
+        self.add_item(discord.ui.Label(text=t("autoreply.field.trigger"), component=self.trigger_input))
+        self.add_item(discord.ui.Label(text=t("autoreply.field.response"), component=self.response_input))
+        self.add_item(discord.ui.Label(
+            text=t("autoreply.modal.embed_color_label"),
+            description=t("autoreply.modal.embed_color_hint"),
+            component=self.color_input,
+        ))
+        self.add_item(discord.ui.Label(text=t("autoreply.modal.random_chance_label"), component=self.random_chance_input))
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not await self.builder_view.ensure_owner(interaction):
+            return
+        if self.builder_view.is_finished():
+            await interaction.response.send_message(t("autoreply.builder.timed_out_desc"), ephemeral=True)
+            return
         chance_raw = self.random_chance_input.value.strip()
         try:
             random_chance = int(chance_raw)
@@ -558,8 +668,17 @@ class AutoReplyBuilderContentModal(i18n.I18nModal, title=i18n.K("autoreply.modal
             await interaction.response.send_message(t("autoreply.err.random_chance_range"), ephemeral=True)
             return
 
+        response = self.response_input.value.strip()
+        # An untouched picker must not override hand-edited or per-reply colours.
+        if self.color_input.value != self.color_input.default:
+            try:
+                response = _set_builder_color(response, self.color_input.value)
+            except ValueError as error:
+                await interaction.response.send_message(str(error), ephemeral=True)
+                return
+
         self.builder_view.state["trigger_text"] = self.trigger_input.value.strip()
-        self.builder_view.state["response_text"] = self.response_input.value.strip()
+        self.builder_view.state["response_text"] = response
         self.builder_view.state["random_chance"] = random_chance
 
         await interaction.response.defer(ephemeral=True)
@@ -706,10 +825,12 @@ class AutoReplyBuilderView(discord.ui.View):
         cancel_button.callback = self.cancel_builder
         self.add_item(cancel_button)
 
-    def build_embed(self, *, title: str | None = None, description: str | None = None, color: int = 0x5865F2):
+    def build_embed(self, *, title: str | None = None, description: str | None = None, color: int | None = None):
         title = title or t("autoreply.modal.builder_title")
+        if color is None:
+            color = _builder_color(self.state["response_text"])
         trigger_preview = self.cog._preview_builder_items(self.state["trigger_text"])
-        response_preview = self.cog._preview_builder_items(self.state["response_text"])
+        response_preview = self.cog._preview_builder_items(self.state["response_text"], response=True)
         channel_mentions = [
             f"<#{channel_id}>"
             for channel_id in self.state["channels"]
@@ -722,7 +843,7 @@ class AutoReplyBuilderView(discord.ui.View):
         embed = discord.Embed(
             title=title,
             description=description or t("autoreply.builder.instructions"),
-            color=color,
+            color=0x5865F2 if color is None else color,
         )
         embed.add_field(name=t("autoreply.field.trigger"), value=trigger_preview, inline=False)
         embed.add_field(name=t("autoreply.field.response"), value=response_preview, inline=False)
@@ -930,7 +1051,7 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
             "channels": [int(c) for c in channels], "random_chance": chance,
         }
 
-    def _split_autoreply_items(self, raw_value: str) -> list[str]:
+    def _split_autoreply_items(self, raw_value: str, *, response: bool = False) -> list[str]:
         if raw_value is None:
             return []
 
@@ -938,14 +1059,20 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         if not normalized_value:
             return []
 
+        if response:
+            # Use the same boundaries for picking, previewing and saving. A
+            # comma inside {embeddescription:...} is part of that description.
+            return [normalized_value[start:end].strip()
+                    for start, end, _ in _builder_segments(normalized_value, split_timed=False)]
+
         if "\n" in normalized_value:
             return [item.strip() for item in normalized_value.split("\n") if item.strip()]
 
         return [item.strip() for item in normalized_value.split(",") if item.strip()]
 
-    def _preview_builder_items(self, raw_value: str, *, empty_text: str | None = None) -> str:
+    def _preview_builder_items(self, raw_value: str, *, empty_text: str | None = None, response: bool = False) -> str:
         empty_text = empty_text if empty_text is not None else t("autoreply.state.not_set")
-        items = self._split_autoreply_items(raw_value)
+        items = self._split_autoreply_items(raw_value, response=response)
         if not items:
             return empty_text
 
@@ -1018,7 +1145,7 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
             raise ValueError(t("autoreply.err.random_chance_range"))
 
         trigger = self._split_autoreply_items(trigger_input)
-        response = self._split_autoreply_items(response_input)
+        response = self._split_autoreply_items(response_input, response=True)
 
         if not trigger:
             raise ValueError(t("autoreply.err.need_trigger"))
