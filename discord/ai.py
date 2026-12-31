@@ -43,6 +43,7 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 from doc_markdown import DOCS_SOURCE_LOCALE, read_markdown_file, extract_markdown_search_entries, load_docs_site
 from command_totals import command_attempt_count
+from component_limits import clip_text, fit_display_text
 from OwnerTools import is_owner
 import ai_emoji
 import ai_layout
@@ -1490,32 +1491,55 @@ class AIResponseBuilder:
         return view
     
     @staticmethod
-    def create_history_view(history: list, total_count: int) -> discord.ui.LayoutView:
-        """建立對話歷史的 LayoutView"""
-        
+    def create_history_view(history: list, total_count: int, *, public: bool = False) -> discord.ui.LayoutView:
+        """Show the last ten messages, pairing only adjacent questions and answers."""
+        turns = discord.ui.Collapsible()
+        pending = None
+        displays = []
+        for msg in history[-10:]:
+            role = str(msg.get("role", "")).strip().lower()
+            content = msg.get("content")
+            if role not in ("user", "assistant") or not isinstance(content, str):
+                pending = None
+                continue
+            if role == "assistant":
+                content = ai_layout.strip_layout_tags(content, keep_media=True).strip()
+            # Collapsing isn't a privacy boundary. Keep the prefix command's
+            # original public preview limit even if the message has room left.
+            if public:
+                content = clip_text(content, 200)
+            content = content.strip()
+            if not content:
+                pending = None
+                continue
+            speaker = f"👤 **{t('ai.value.role_user')}**" if role == "user" else "🤖 **AI**"
+            display = discord.ui.TextDisplay(f"{speaker}: {content}")
+            displays.append(display)
+            if role == "assistant" and pending is not None:
+                pending.add_item(display)
+                pending = None
+                continue
+
+            # A window can start with an answer or end with an unanswered question.
+            label = " ".join(content.split())
+            if role == "assistant":
+                label = f"🤖 AI: {label}"
+            turn = discord.ui.CollapsibleItem(display, label=clip_text(label, 100))
+            turns.add_item(turn)
+            pending = turn if role == "user" else None
+
+        if not displays:
+            return AIResponseBuilder.create_empty_history_view()
         view = discord.ui.LayoutView()
-        
         container = discord.ui.Container(accent_colour=discord.Colour.blurple())
         container.add_item(discord.ui.TextDisplay(t("ai.embed.history_header", count=total_count)))
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-
-        for msg in history:
-            role_emoji = "👤" if msg["role"] == "user" else "🤖"
-            role_name = t("ai.value.role_user") if msg["role"] == "user" else "AI"
-
-            content = msg["content"]
-            if msg["role"] == "assistant":
-                content = ai_layout.strip_layout_tags(content, keep_media=True).strip()
-            if len(content) > 200:
-                content = content[:200] + "..."
-
-            container.add_item(discord.ui.TextDisplay(f"{role_emoji} **{role_name}**: {content}"))
-
-        if total_count > len(history):
+        container.add_item(turns)
+        if total_count > len(displays):
             container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            container.add_item(discord.ui.TextDisplay(t("ai.msg.history_footer", shown_count=len(history), total_count=total_count)))
-        
+            container.add_item(discord.ui.TextDisplay(t("ai.msg.history_footer", shown_count=len(displays), total_count=total_count)))
         view.add_item(container)
+        fit_display_text(view, displays)
         return view
     
     @staticmethod
@@ -15436,16 +15460,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         guild_id = interaction.guild.id if interaction.guild else None
         
         history = ConversationManager.get_history(user.id, guild_id)
-        
-        if not history:
-            view = AIResponseBuilder.create_empty_history_view()
-            await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
-            return
-        
-        # 只顯示最近 10 條
-        recent_history = history[-10:]
-        view = AIResponseBuilder.create_history_view(recent_history, len(history))
-        
+        view = AIResponseBuilder.create_history_view(history, len(history))
         await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
 
     async def personal_memory_autocomplete(
@@ -16468,16 +16483,7 @@ class AICommands(AISkillTools, AIKnowledgeTools, commands.Cog):
         guild_id = ctx.guild.id if ctx.guild else None
         
         history = ConversationManager.get_history(user.id, guild_id)
-        
-        if not history:
-            view = AIResponseBuilder.create_empty_history_view()
-            await ctx.reply(view=view, allowed_mentions=discord.AllowedMentions.none())
-            return
-        
-        # 只顯示最近 10 條
-        recent_history = history[-10:]
-        view = AIResponseBuilder.create_history_view(recent_history, len(history))
-        
+        view = AIResponseBuilder.create_history_view(history, len(history), public=True)
         await ctx.reply(view=view, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="ai-server-prompt", aliases=["aiserverprompt", "aiprompt"])

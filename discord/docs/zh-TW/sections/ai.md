@@ -8,13 +8,13 @@
 | --- | --- |
 | `/ai <message> [image] [image2] [file] [new_conversation] [model]` | 跟 AI 對話；最多附 2 張圖片和 1 個檔案，可以開新對話或臨時指定模型 |
 | `/ai-clear` | 確認後清除目前範圍（這個伺服器／私訊）的對話歷史 |
-| `/ai-history` | 只有你看得到，顯示目前範圍最近 10 筆對話 |
+| `/ai-history` | 只有你看得到。最近 10 則訊息依問答收合，點問題可展開看回覆；太長的內容會節錄 |
 | `/ai-set-default-model <model>` | 設定你自己的預設文字模型，所有伺服器和私訊通用 |
 | `/ai-set-response-view <container> <cost> <model>` | 設定回覆要不要用容器框起來、顯示計費資訊、顯示模型與耗時；預設全開 |
 | `y!ai [模型] <訊息>` | 前綴版；開頭第一個字是模型名稱就改用那個模型。別名 `y!ask`、`y!chat` |
 | `y!ai-new [訊息]` | 清掉目前範圍的歷史再開新對話，有附訊息就直接問。別名 `y!ainew`、`y!newchat` |
 | `y!ai-clear` | 直接清除目前範圍的對話歷史（不會再問你確認）。別名 `y!aiclear`、`y!clearchat` |
-| `y!ai-history` | 查看目前範圍最近 10 筆對話。別名 `y!aih`、`y!aihistory`、`y!chathistory` |
+| `y!ai-history` | 在目前頻道顯示最近 10 則訊息的收合預覽。看得到訊息的人都能展開，想私下看請用 `/ai-history`。別名 `y!aih`、`y!aihistory`、`y!chathistory` |
 
 - 這些指令在伺服器、私訊都能用，也能裝到自己的帳號（使用者安裝）帶著走。
 - 每人每 5 秒 1 次、每分鐘最多 10 次請求，而且同一時間只能跑一個請求。上一個還沒回完就狂按，只會被我擋下來。

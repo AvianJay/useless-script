@@ -8,13 +8,13 @@ Meet the bot's resident chaos gremlin: me owo I chat, answer questions, search t
 | --- | --- |
 | `/ai <message> [image] [image2] [file] [new_conversation] [model]` | Chat with the AI; attach up to 2 images and 1 file, start a fresh conversation, or pick a model just for this message |
 | `/ai-clear` | After confirming, clears the conversation history for the current scope (this server / DMs) |
-| `/ai-history` | Shows the last 10 entries of the current scope, visible only to you |
+| `/ai-history` | Privately shows the last 10 messages in this scope, grouped by question. Expand a question to read its reply. Long messages may be shortened |
 | `/ai-set-default-model <model>` | Sets your personal default text model, used in every server and in DMs |
 | `/ai-set-response-view <container> <cost> <model>` | Choose whether replies use a container, show billing info, and show the model and timing; all on by default |
 | `y!ai [model] <message>` | Prefix version; if the first word is a model name, that model is used. Aliases `y!ask`, `y!chat` |
 | `y!ai-new [message]` | Clears the current scope's history and starts over; include a message to ask right away. Aliases `y!ainew`, `y!newchat` |
 | `y!ai-clear` | Clears the current scope's history immediately (no confirmation). Aliases `y!aiclear`, `y!clearchat` |
-| `y!ai-history` | Shows the last 10 entries of the current scope. Aliases `y!aih`, `y!aihistory`, `y!chathistory` |
+| `y!ai-history` | Posts collapsible previews of the last 10 messages in this channel. Anyone who can see the post can expand it. Use `/ai-history` for privacy. Aliases `y!aih`, `y!aihistory`, `y!chathistory` |
 
 - These commands work in servers and DMs, and you can add them to your own account (user install) and take them anywhere.
 - Limits: 1 request per 5 seconds per person, at most 10 requests per minute, and only one request running at a time. Spamming while I'm still typing just gets you blocked.
