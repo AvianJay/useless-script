@@ -54,6 +54,7 @@
         "need_response": "At least one reply is required.",
         "need_trigger": "At least one trigger is required.",
         "not_builder_owner": "This builder can only be used by the person who opened it.",
+        "not_list_owner": "Only the person who opened this list can turn its pages. Run `/autoreply list` to open your own.",
         "not_clear_initiator": "Only the user who started this can confirm the clear.",
         "pack_not_found": "That template pack couldn't be found.",
         "random_chance_between": "The random reply chance must be between 1 and 100.",

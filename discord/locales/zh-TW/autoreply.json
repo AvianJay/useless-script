@@ -45,6 +45,7 @@
         "need_response": "至少要設定一個回覆內容。",
         "need_trigger": "至少要設定一個觸發字。",
         "not_builder_owner": "這個 builder 只給原本開啟的人操作。",
+        "not_list_owner": "這份清單只有開啟的人能翻頁，請自己用 `/autoreply list` 開一份。",
         "not_clear_initiator": "只有發起操作的使用者可以確認清除。",
         "pack_not_found": "找不到這個範本包。",
         "random_chance_between": "隨機回覆機率必須在 1 到 100 之間。",

@@ -51,6 +51,7 @@
         "need_response": "少なくとも 1 つの返信が必要です。",
         "need_trigger": "少なくとも 1 つのトリガーが必要です。",
         "not_builder_owner": "このビルダーは、開いた人のみが使用できます。",
+        "not_list_owner": "このリストのページを切り替えられるのは、開いた本人だけです。`/autoreply list` でご自身のリストを開いてください。",
         "not_clear_initiator": "これを開始したユーザーのみがクリアを確認できます。",
         "pack_not_found": "そのテンプレート パックが見つかりませんでした。",
         "random_chance_between": "ランダムな返信の可能性は 1 ～ 100 の範囲にする必要があります。",

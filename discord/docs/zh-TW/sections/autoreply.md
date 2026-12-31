@@ -9,7 +9,7 @@
 | `/autoreply edit <trigger> [new_mode] [new_trigger] [new_response] [reply] [channel_mode] [channels] [random_chance]` | 修改既有規則，只改你有填的欄位 |
 | `/autoreply quickadd <trigger> [new_trigger] [new_response]` | 幫既有規則追加觸發字或回覆（重複的會自動去掉） |
 | `/autoreply remove <trigger>` | 刪除一條規則 |
-| `/autoreply list` | 列出所有規則 |
+| `/autoreply list` | 列出所有規則，太多時會分頁 |
 | `/autoreply clear` | 清空全部規則；只有下指令的人能在 30 秒內按確認 |
 | `/autoreply test <response>` | 預覽一段回覆模板代入後的結果 |
 | `/autoreply template <pack> [merge]` | 套用內建範本包；`merge` 預設合併，選「否」會**覆蓋**全部現有規則 |

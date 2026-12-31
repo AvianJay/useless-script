@@ -9,7 +9,7 @@
 | `/autoreply edit <trigger> [new_mode] [new_trigger] [new_response] [reply] [channel_mode] [channels] [random_chance]` | 既存ルールを編集します。入力した項目だけが変わります |
 | `/autoreply quickadd <trigger> [new_trigger] [new_response]` | 既存ルールにトリガーや返信を追加します（重複は自動で除去） |
 | `/autoreply remove <trigger>` | ルールを 1 つ削除します |
-| `/autoreply list` | すべてのルールを一覧表示します |
+| `/autoreply list` | すべてのルールを一覧表示します（多い場合はページに分かれます） |
 | `/autoreply clear` | すべてのルールを削除します。確認ボタンを押せるのは実行した本人だけで、30 秒以内です |
 | `/autoreply test <response>` | 返信テンプレートを展開した結果をプレビューします |
 | `/autoreply template <pack> [merge]` | 組み込みのテンプレートパックを適用します。`merge` の既定は統合で、「いいえ」を選ぶと既存ルールを**すべて上書き**します |

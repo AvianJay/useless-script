@@ -16,6 +16,7 @@ import logging
 import re
 import sys
 from datetime import datetime
+from component_limits import json_size, utf16_length
 from embed_template import (
     build_embed_from_tokens as build_shared_embed_from_tokens,
     extract_embed_tokens as extract_shared_embed_tokens,
@@ -35,6 +36,10 @@ AUTOREPLY_DELAY_MAX_SECONDS = 3
 AUTOREPLY_USERVAR_LIMIT = 5
 AUTOREPLY_GUILDVAR_LIMIT = 10
 AUTOREPLY_VAR_MAX_LENGTH = 100
+# An embed holds 4096 characters, but Discord also rejects messages around
+# 10,200 bytes, which Chinese and emoji reach first.
+LIST_PAGE_CHARS = 4000
+LIST_PAGE_BYTES = 9000
 AUTOREPLY_MATH_EXPRESSION_MAX_LENGTH = 300
 AUTOREPLY_MATH_AST_MAX_DEPTH = 64
 AUTOREPLY_MATH_AST_MAX_NODES = 256
@@ -355,6 +360,67 @@ def _rule_text(rule) -> str:
     if not isinstance(triggers, list) or not all(isinstance(item, str) for item in triggers):
         return ""
     return ", ".join(triggers)
+
+
+def _rule_pages(rules: list[dict]) -> list[str]:
+    def shorten(text: str, limit: int = 100) -> str:
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    pages = [""]
+    for index, rule in enumerate(rules, start=1):
+        # Rules saved by old versions have no reply, channel or chance settings.
+        channels = ", ".join(map(str, rule.get("channels") or []))
+        row = t("autoreply.list.row",
+                index=index, mode=rule["mode"],
+                triggers=shorten(", ".join(rule["trigger"])), responses=shorten(", ".join(rule["response"])),
+                reply=t("common.state.yes") if rule.get("reply") else t("common.state.no"),
+                channel_mode=rule.get("channel_mode", "all"),
+                channels=shorten(channels, 1000) or t("common.state.none"),
+                chance=rule.get("random_chance", 100))
+        page = f"{pages[-1]}\n{row}" if pages[-1] else row
+        if pages[-1] and (utf16_length(page) > LIST_PAGE_CHARS or json_size(page) > LIST_PAGE_BYTES):
+            pages.append(row)
+        else:
+            pages[-1] = page
+    return pages
+
+
+class AutoReplyListView(i18n.I18nView):
+    def __init__(self, interaction: discord.Interaction, embeds: list[discord.Embed]):
+        super().__init__(timeout=300)
+        self.interaction = interaction
+        self.owner_id = interaction.user.id
+        self.embeds = embeds
+        self.index = 0
+        self.prev.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.owner_id:
+            return True
+        await interaction.response.send_message(t("autoreply.err.not_list_owner"), ephemeral=True)
+        return False
+
+    async def turn(self, interaction: discord.Interaction, step: int):
+        self.index = min(max(self.index + step, 0), len(self.embeds) - 1)
+        self.prev.disabled = self.index == 0
+        self.next.disabled = self.index == len(self.embeds) - 1
+        self.interaction = interaction
+        await interaction.response.edit_message(embed=self.embeds[self.index], view=self)
+
+    @discord.ui.button(label=i18n.K("common.btn.prev"))
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.turn(interaction, -1)
+
+    @discord.ui.button(label=i18n.K("common.btn.next"))
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.turn(interaction, 1)
+
+    async def on_timeout(self):
+        self.prev.disabled = self.next.disabled = True
+        try:
+            await self.interaction.edit_original_response(view=self)
+        except discord.HTTPException:
+            pass
 
 
 async def list_autoreply_autocomplete(interaction: discord.Interaction, current: str):
@@ -2334,27 +2400,14 @@ class AutoReply(commands.GroupCog, group_name=app_commands.locale_str("autoreply
         if not autoreplies:
             await interaction.response.send_message(t("autoreply.msg.no_autoreplies"))
             return
-        description = ""
-        for i, ar in enumerate(autoreplies, start=1):
-            triggers = ", ".join(ar["trigger"])
-            triggers = triggers if len(triggers) <= 100 else triggers[:97] + "..."
-            responses = ", ".join(ar["response"])
-            responses = responses if len(responses) <= 100 else responses[:97] + "..."
-            # fix old data without reply and channel_mode and channels
-            ar.setdefault("reply", False)
-            ar.setdefault("channel_mode", "all")
-            ar.setdefault("channels", [])
-            ar.setdefault("random_chance", 100)
-            triggers = triggers if len(triggers) <= 100 else triggers[:97] + "..."
-            responses = responses if len(responses) <= 100 else responses[:97] + "..."
-            description += t("autoreply.list.row",
-                             index=i, mode=ar["mode"], triggers=triggers, responses=responses,
-                             reply=t("common.state.yes") if ar["reply"] else t("common.state.no"),
-                             channel_mode=ar["channel_mode"],
-                             channels=", ".join(map(str, ar["channels"])) if ar["channels"] else t("common.state.none"),
-                             chance=ar["random_chance"]) + "\n"
-        embed = discord.Embed(title=t("autoreply.list.title"), description=description, color=0x00ff00)
-        await interaction.response.send_message(embed=embed)
+        embeds = [discord.Embed(title=t("autoreply.list.title"), description=page, color=0x00ff00)
+                  for page in _rule_pages(autoreplies)]
+        if len(embeds) == 1:
+            await interaction.response.send_message(embed=embeds[0])
+            return
+        for number, embed in enumerate(embeds, start=1):
+            embed.set_footer(text=f"{number} / {len(embeds)}")
+        await interaction.response.send_message(embed=embeds[0], view=AutoReplyListView(interaction, embeds))
 
     @app_commands.command(name=app_commands.locale_str("clear", i18n_key="cmd.autoreply.autoreply.clear.name"), description=app_commands.locale_str("Clear all auto-replies", i18n_key="cmd.autoreply.autoreply.clear.desc"))
     @app_commands.default_permissions(manage_guild=True)

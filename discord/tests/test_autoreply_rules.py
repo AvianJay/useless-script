@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import AutoReply as ar
+import i18n
+from component_limits import BYTE_BUDGET, json_size, utf16_length
 
 
 def rule(trigger, response="ok"):
@@ -111,6 +113,67 @@ class AutoReplyRuleTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.quick_add_autoreply.callback(self.cog, self.interaction, "original", new_trigger="extra")
         self.assertEqual(self.rules, original)
         self.interaction.response.send_message.assert_awaited_once_with("autoreply.err.save_failed", ephemeral=True)
+
+
+class AutoReplyListTests(unittest.IsolatedAsyncioTestCase):
+    async def show(self, rules):
+        self.interaction = SimpleNamespace(
+            guild=SimpleNamespace(id=1), user=SimpleNamespace(id=2),
+            response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+        with patch.object(ar, "get_server_config", return_value=rules):
+            await ar.AutoReply.list_autoreplies.callback(ar.AutoReply(None), self.interaction)
+        return self.interaction.response.send_message.await_args.kwargs
+
+    async def press(self, button):
+        await button.callback(self.interaction)
+        return self.interaction.response.edit_message.await_args.kwargs["embed"]
+
+    async def test_long_lists_are_split_without_losing_a_rule(self):
+        full = {"mode": "contains", "channel_mode": "whitelist", "reply": True, "random_chance": 50}
+        cases = {
+            "chinese": [{**full, "trigger": ["早安" * 60], "response": ["晚安" * 60], "channels": [10**18 + n]} for n in range(50)],
+            "emoji": [{**full, "trigger": ["😀" * 120], "response": ["🎉" * 120], "channels": []} for _ in range(50)],
+            "many channels": [{**full, "trigger": ["hi"], "response": ["yo"], "channels": [10**18 + n for n in range(300)]}] * 12,
+            "short": [rule(f"trigger {n}") for n in range(200)],
+        }
+        for locale in ("zh-TW", "en", "ja"):
+            for name, rules in cases.items():
+                with self.subTest(locale=locale, rules=name), i18n.use_locale(locale):
+                    sent = await self.show(rules)
+                    view, embeds = sent["view"], [sent["embed"]]
+                    self.assertTrue(view.prev.disabled)
+                    while not view.next.disabled:
+                        embeds.append(await self.press(view.next))
+                    self.assertGreater(len(embeds), 1)
+                    self.assertEqual(embeds[-1].footer.text, f"{len(embeds)} / {len(embeds)}")
+                    for embed in embeds:
+                        self.assertLessEqual(utf16_length(embed.description), 4096)
+                        self.assertLess(json_size({"embeds": [embed.to_dict()], "components": view.to_components()}), BYTE_BUDGET)
+                    rows = "\n".join(embed.description for embed in embeds).split("\n")
+                    self.assertEqual([row.split("**")[1] for row in rows], [f"{n}." for n in range(1, len(rules) + 1)])
+                    self.assertEqual((await self.press(view.prev)).description, embeds[-2].description)
+                    self.assertFalse(view.next.disabled)
+
+    async def test_short_lists_stay_one_message_and_old_rules_are_not_changed(self):
+        rules = [rule("hello"), rule("bye")]
+        original = copy.deepcopy(rules)
+        sent = await self.show(rules)
+        self.assertNotIn("view", sent)
+        self.assertIsNone(sent["embed"].footer.text)
+        self.assertEqual(len(sent["embed"].description.split("\n")), 2)
+        self.assertEqual(rules, original)
+
+    async def test_only_the_person_who_ran_it_can_turn_pages_and_buttons_stop_working_later(self):
+        view = (await self.show([rule("字" * 100, "字" * 100)] * 50))["view"]
+        self.assertTrue(await view.interaction_check(self.interaction))
+        other = SimpleNamespace(user=SimpleNamespace(id=3), response=SimpleNamespace(send_message=AsyncMock()))
+        self.assertFalse(await view.interaction_check(other))
+        other.response.send_message.assert_awaited_once_with(i18n.t("autoreply.err.not_list_owner"), ephemeral=True)
+        await view.on_timeout()
+        self.interaction.edit_original_response.assert_awaited_once_with(view=view)
+        self.assertTrue(view.prev.disabled and view.next.disabled)
 
 
 class TemplateConditionTests(unittest.IsolatedAsyncioTestCase):

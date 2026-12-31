@@ -9,7 +9,7 @@ Reply "good morning" to every "good morning", roll dice when someone types `!rol
 | `/autoreply edit <trigger> [new_mode] [new_trigger] [new_response] [reply] [channel_mode] [channels] [random_chance]` | Edit an existing rule; only the fields you fill in change |
 | `/autoreply quickadd <trigger> [new_trigger] [new_response]` | Append triggers or responses to an existing rule (duplicates are removed) |
 | `/autoreply remove <trigger>` | Delete a rule |
-| `/autoreply list` | List every rule |
+| `/autoreply list` | List every rule, split into pages when there are many |
 | `/autoreply clear` | Delete all rules; only the person who ran it can confirm, within 30 seconds |
 | `/autoreply test <response>` | Preview how a response template renders |
 | `/autoreply template <pack> [merge]` | Apply a built-in template pack; `merge` defaults to yes, and "No" **replaces** all existing rules |
