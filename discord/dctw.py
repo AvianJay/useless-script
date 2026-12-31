@@ -11,7 +11,11 @@ import datetime
 import math
 import re
 import time
-import i18n
+from urllib.parse import urlsplit
+
+from component_limits import (
+    LINK_URL_MAX, MAX_MEDIA_COST, THUMBNAIL_MEDIA_COST, clip_text, fit_display_text, utf16_length,
+)
 from i18n import t
 
 
@@ -174,13 +178,17 @@ def _normalize_text(value, fallback: str | None = None) -> str:
 
 def _normalize_url(value) -> str | None:
     text = str(value or "").strip()
-    if not text:
+    if not text or len(text) > 2048 or not text.isprintable() or any(char.isspace() for char in text):
         return None
-    if text.startswith(("http://", "https://")):
-        return text
     if re.match(r"^[\w.-]+\.[A-Za-z]{2,}([/:?#].*)?$", text):
-        return f"https://{text}"
-    return None
+        text = f"https://{text}"
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+            return None
+    except ValueError:
+        return None
+    return text
 
 
 def _format_timestamp(value) -> str:
@@ -317,42 +325,39 @@ def _extract_gallery_urls(resource: str, item: dict) -> list[str]:
     return urls[:10]
 
 
-def _build_detail_link_specs(resource: str, item: dict) -> list[tuple[str, str]]:
+def _detail_links(resource: str, item: dict) -> list[discord.ui.Button | discord.ui.OverflowMenu]:
+    """Keep the main action visible; secondary links don't need bot callbacks."""
     conf = RESOURCE_CONFIG[resource]
     listing_id = _safe_int(item.get(conf["id_key"]))
-    buttons: list[tuple[str, str]] = []
-
     if resource == "bots":
-        invite_url = _normalize_url(item.get("inviteLink"))
-        if invite_url:
-            buttons.append((t("dctw.btn.invite_bot"), invite_url))
-        support_url = _normalize_url(item.get("serverLink"))
-        website_url = _normalize_url(item.get("webLink"))
-        if support_url:
-            buttons.append((t("dctw.btn.support_server"), support_url))
-        if website_url:
-            buttons.append((t("dctw.btn.official_website"), website_url))
+        primary = t("dctw.btn.invite_bot"), item.get("inviteLink")
     elif resource == "servers":
-        invite_url = _normalize_url(item.get("inviteLink"))
-        if invite_url:
-            buttons.append((t("dctw.btn.join_server"), invite_url))
-    elif resource == "templates":
-        share_url = _normalize_url(item.get("shareLink"))
-        if share_url:
-            buttons.append((t("dctw.btn.apply_template"), share_url))
+        primary = t("dctw.btn.join_server"), item.get("inviteLink")
+    else:
+        primary = t("dctw.btn.apply_template"), item.get("shareLink")
 
-    page_url = _listing_page_url(resource, listing_id)
-    if page_url:
-        buttons.append((t("dctw.btn.dctw_page"), page_url))
-
-    deduped: list[tuple[str, str]] = []
+    secondary = []
+    if resource == "bots":
+        secondary.extend([
+            (t("dctw.btn.support_server"), item.get("serverLink")),
+            (t("dctw.btn.official_website"), item.get("webLink")),
+        ])
+    secondary.append((t("dctw.btn.dctw_page"), _listing_page_url(resource, listing_id)))
+    links = []
+    actions = []
     seen: set[str] = set()
-    for label, url in buttons:
-        if url in seen:
+    for index, (label, raw_url) in enumerate([primary, *secondary]):
+        url = _normalize_url(raw_url)
+        if not url or url in seen or utf16_length(url) > LINK_URL_MAX:
             continue
         seen.add(url)
-        deduped.append((label, url))
-    return deduped
+        if index == 0:
+            links.append(discord.ui.Button(label=label, url=url, style=discord.ButtonStyle.link))
+        else:
+            actions.append(discord.ui.OverflowMenuActionItem(label=label, url=url))
+    if actions:
+        links.append(discord.ui.OverflowMenu(discord.ui.OverflowMenuGroup(*actions)))
+    return links
 
 
 class DCTWBrowseView(discord.ui.LayoutView):
@@ -499,12 +504,13 @@ class DCTWBrowseView(discord.ui.LayoutView):
             query_text=self.query_text,
             selected_item=selected,
         )
-        await interaction.edit_original_response(view=detail_view)
+        await interaction.edit_original_response(view=detail_view, allowed_mentions=SAFE_MENTIONS)
 
 
 class DCTWDetailView(discord.ui.LayoutView):
     def __init__(self, *, timeout: float = 300):
         super().__init__(timeout=timeout)
+        self.can_bump = False
         self.back_button = discord.ui.Button(label=t("dctw.btn.back_to_list"), style=discord.ButtonStyle.secondary)
         self.back_button.callback = self._back_to_list
         self.comments_button = discord.ui.Button(label=t("dctw.btn.view_comments"), style=discord.ButtonStyle.primary)
@@ -572,12 +578,16 @@ class DCTWDetailView(discord.ui.LayoutView):
     async def _refresh_layout(self):
         conf = RESOURCE_CONFIG[self.resource]
         listing_id = _safe_int(self.selected_item.get(conf["id_key"]))
-        name = _normalize_text(self.selected_item.get(conf["name_key"]), t("dctw.value.no_name"))
+        name = clip_text(_normalize_text(self.selected_item.get(conf["name_key"]), t("dctw.value.no_name")), 100)
         votes = _safe_int(self.selected_item.get("vote_count"))
         created_at = _format_timestamp(self.selected_item.get("created_at"))
         bumped_at = _format_timestamp(self.selected_item.get("bumped_at"))
         thumbnail_url = _extract_thumbnail_url(self.resource, self.selected_item)
         gallery_urls = _extract_gallery_urls(self.resource, self.selected_item)
+        # A template uses its first screenshot as the thumbnail, too. Prefer
+        # distinct screenshots if the duplicate would crowd out the gallery.
+        if thumbnail_url in gallery_urls and len(gallery_urls) + THUMBNAIL_MEDIA_COST > MAX_MEDIA_COST:
+            thumbnail_url = None
 
         lines = [
             t("dctw.value.resource_id_line", resource_title=_resource_title(self.resource), id=listing_id),
@@ -614,25 +624,38 @@ class DCTWDetailView(discord.ui.LayoutView):
         container = discord.ui.Container(accent_colour=_resource_colour(self.resource))
 
         title_block = f"## {name}"
-        meta_block = "\n".join(lines)
+        meta_block = discord.ui.TextDisplay("\n".join(lines))
+        variable_text = [meta_block]
         if thumbnail_url:
             container.add_item(
                 discord.ui.Section(
                     title_block,
                     meta_block,
-                    accessory=discord.ui.Thumbnail(thumbnail_url, description=f"{name} thumbnail"),
+                    accessory=discord.ui.Thumbnail(thumbnail_url, description=name),
                 )
             )
         else:
             container.add_item(discord.ui.TextDisplay(title_block))
-            container.add_item(discord.ui.TextDisplay(meta_block))
+            container.add_item(meta_block)
 
-        body_sections: list[tuple[str, str]] = []
+        container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+        details = discord.ui.Collapsible()
+
+        def add_detail(heading: str, body: str, *, preview: str | None = None):
+            text = discord.ui.TextDisplay(body)
+            variable_text.append(text)
+            details.add_item(discord.ui.CollapsibleItem(text, label=heading, description=preview))
+
         description = _normalize_text(self.selected_item.get("description"), t("dctw.value.no_description"))
         introduce = _normalize_text(self.selected_item.get("introduce"), "")
-        body_sections.append((t("dctw.heading.intro"), description))
+        if utf16_length(description) > 240 or len(description.splitlines()) > 3:
+            add_detail(t("dctw.heading.intro"), description, preview=clip_text(" ".join(description.split()), 100))
+        else:
+            summary = discord.ui.TextDisplay(f"### {t('dctw.heading.intro')}\n{description}")
+            container.add_item(summary)
+            variable_text.append(summary)
         if introduce and introduce != description:
-            body_sections.append((t("dctw.heading.introduce"), introduce))
+            add_detail(t("dctw.heading.introduce"), introduce)
 
         social_links = self.selected_item.get("socialLinks") if isinstance(self.selected_item.get("socialLinks"), dict) else {}
         social_lines = []
@@ -641,59 +664,57 @@ class DCTWDetailView(discord.ui.LayoutView):
             if url:
                 social_lines.append(f"{label}: {url}")
         if social_lines:
-            body_sections.append((t("dctw.heading.social_links"), "\n".join(social_lines)))
+            add_detail(t("dctw.heading.social_links"), "\n".join(social_lines))
 
         if self.resource == "servers":
             features_raw = self.selected_item.get("features")
             features = _compact_join([f.strip() for f in str(features_raw).split(",") if f.strip()], "") if isinstance(features_raw, str) else _compact_join(features_raw, "")
             if features:
-                body_sections.append((t("dctw.heading.server_features"), features))
+                add_detail(t("dctw.heading.server_features"), features)
+            admins = await self.cog._format_server_admins(self.selected_item.get("admins"))
+            if admins:
+                add_detail(t("dctw.heading.admins"), admins)
         elif self.resource == "bots":
             developers = await self.cog._format_user_refs(self.selected_item.get("devs"), bullet_prefix="- ")
             if developers:
-                body_sections.append((t("dctw.heading.developers"), developers))
+                add_detail(t("dctw.heading.developers"), developers)
 
-        if self.resource == "servers":
-            admins = await self.cog._format_server_admins(self.selected_item.get("admins"))
-            if admins:
-                body_sections.append((t("dctw.heading.admins"), admins))
-
-        if body_sections:
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-
-        for heading, body in body_sections:
-            if not body:
-                continue
-            for part in _split_text_for_display(f"### {heading}\n{body}"):
-                container.add_item(discord.ui.TextDisplay(part))
+        if details.items:
+            container.add_item(details)
 
         self.clear_items()
         self.add_item(container)
 
+        gallery = discord.ui.MediaGallery()
         if gallery_urls:
-            gallery = discord.ui.MediaGallery()
-            for index, image_url in enumerate(gallery_urls, start=1):
-                description = t("dctw.value.gallery_image_indexed", name=name, index=index) if len(gallery_urls) > 1 else t("dctw.value.gallery_image", name=name)
-                gallery.add_item(media=image_url, description=description[:256])
+            available = MAX_MEDIA_COST - (THUMBNAIL_MEDIA_COST if thumbnail_url else 0)
+            for index, image_url in enumerate(gallery_urls[:available], start=1):
+                alt = t("dctw.value.gallery_image_indexed", name=name, index=index) if len(gallery_urls) > 1 else t("dctw.value.gallery_image", name=name)
+                gallery.add_item(media=image_url, description=alt[:256])
             self.add_item(gallery)
 
-        link_specs = _build_detail_link_specs(self.resource, self.selected_item)
-        if link_specs:
-            for offset in range(0, len(link_specs), 5):
-                row = discord.ui.ActionRow()
-                for label, url in link_specs[offset:offset + 5]:
-                    row.add_item(discord.ui.Button(label=label, url=url, style=discord.ButtonStyle.link))
-                self.add_item(row)
+        links = _detail_links(self.resource, self.selected_item)
+        controls = [self.back_button, self.comments_button, self.vote_button]
+        if self.can_bump:
+            controls.append(self.bump_button)
+        if len(controls) + len(links) > 5:
+            self.add_item(discord.ui.ActionRow(*links))
+        else:
+            controls.extend(links)
+        self.add_item(discord.ui.ActionRow(*controls))
 
-        can_bump = bool(getattr(self, "can_bump", False))
-        row = discord.ui.ActionRow(
-            self.back_button,
-            self.comments_button,
-            self.vote_button,
-        )
-        if can_bump:
-            row.add_item(self.bump_button)
-        self.add_item(row)
+        # Expanded or not, every panel and image is part of the same payload.
+        while not fit_display_text(self, variable_text):
+            if not gallery.items:
+                self.clear_items()
+                self.add_item(discord.ui.TextDisplay(title_block))
+                self.add_item(discord.ui.ActionRow(self.back_button, discord.ui.Button(
+                    label=t("dctw.btn.dctw_page"), url=_listing_page_url(self.resource, listing_id),
+                )))
+                break
+            gallery.remove_item(gallery.items[-1])
+            if not gallery.items:
+                self.remove_item(gallery)
 
     async def _refresh_bump_permission(self):
         conf = RESOURCE_CONFIG[self.resource]
@@ -719,7 +740,7 @@ class DCTWDetailView(discord.ui.LayoutView):
             query_text=self.query_text,
             page_index=self.page_index,
         )
-        await interaction.response.edit_message(view=list_view)
+        await interaction.response.edit_message(view=list_view, allowed_mentions=SAFE_MENTIONS)
 
     async def _show_comments(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)

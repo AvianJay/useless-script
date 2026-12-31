@@ -31,7 +31,8 @@ Don't know the ID? Every entry in the browse and search results shows it.
 ## Browsing and searching
 
 - Lists show 10 entries per page with the name, ID and vote count (plus server count for bots and member count for servers). Flip pages with Previous/Next and pick an entry from the menu to open its detail page.
-- **Detail pages** show the ID, votes, creation and last bump time, tags, keywords, description and social links. Bots also list server count, verification status, official verification, prefix and developers; servers list members, online members, server features and admins. Images and link buttons follow (invite bot, support server, official website, join server, apply template, DCTW page — whichever exist).
+- **Detail pages** show a short description, votes, tags and basic information. Bots also show server count, verification and prefix; servers show member and online counts. Expand the headings to see longer descriptions, social links, developers, server features or admins.
+- Invite a bot, join a server or apply a template directly. Open **⋯** for the support server, official website or DCTW page. If a section is shortened, open the DCTW page for the full listing.
 - Detail page buttons: back to list, view comments (the first 5, only you see them), vote and bump.
 - Search matches the ID, name, description, introduction, keywords and tags in the list, case-insensitively.
 - Each list uses at most the first 300 entries for sorting and is cached for 5 minutes, so changes you just made on the website may take a moment to show up.
