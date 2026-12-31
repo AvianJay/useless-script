@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
+
 
 DISCORD_DIR = Path(__file__).resolve().parents[1]
 
@@ -113,7 +115,9 @@ def walk_payload(components):
             count += 1
         if item.get("type") == 10:
             text += len(item.get("content") or "")
-        stack.extend(item.get("components") or [])
+        # 收合區塊的 items 和「⋯」選單的 groups 本身不算元件，裡面的才算
+        for key in ("components", "items", "groups"):
+            stack.extend(item.get(key) or [])
         accessory = item.get("accessory")
         if accessory:
             stack.append(accessory)
@@ -516,6 +520,46 @@ class RenderingTests(MusicSessionTestCase):
 
         snapshot = self.cog._build_panel_view(self.guild, self.session, self.player, controls=False)
         self.assertFalse(any(component.get("type") == 1 for component in snapshot.to_components()[0]["components"]))
+
+    async def test_panel_menu_items_run_their_own_action(self):
+        self.player.current = make_track("now", requester=self.owner)
+        interaction = SimpleNamespace(
+            guild=self.guild, user=self.owner, channel=None, response=SimpleNamespace(defer=AsyncMock()),
+        )
+        operations = {
+            "music.btn.lyrics": "op_lyrics", "music.menu.autoplay_on": "op_autoplay",
+            "music.menu.lock": "op_lock", "music.menu.claim": "op_claim",
+        }
+        dialogs = {
+            "music.menu.filter": music.FilterPickerView, "music.menu.transfer": music.OwnerTransferView,
+            "music.menu.info": discord.ui.LayoutView,
+        }
+        view = self.cog._build_panel_view(self.guild, self.session, self.player)
+        menu = next(item for item in view.walk_children() if isinstance(item, discord.ui.OverflowMenu))
+        items = {item.label: item for item in menu.walk_children()}
+        self.assertEqual(set(items), {music.t(key) for key in (*operations, *dialogs)})
+
+        with patch.object(self.cog, "_send_interaction", AsyncMock()) as send:
+            for key, name in operations.items():
+                with self.subTest(key), patch.object(self.cog, name, AsyncMock(return_value=music.Reply())) as run:
+                    await items[music.t(key)].callback(interaction)
+                    run.assert_awaited_once_with(self.guild, self.owner)
+            for key, kind in dialogs.items():
+                with self.subTest(key):
+                    await items[music.t(key)].callback(interaction)
+                    self.assertIsInstance(send.await_args.args[1].view, kind)
+
+    async def test_panel_menu_follows_the_session_state(self):
+        def labels():
+            view = self.cog._build_panel_view(self.guild, self.session, self.player)
+            menu = next(item for item in view.walk_children() if isinstance(item, discord.ui.OverflowMenu))
+            return {item.label: item.disabled for item in menu.walk_children()}
+
+        self.assertTrue(labels()[music.t("music.btn.lyrics")])  # 沒在播歌就沒有歌詞
+        self.player.current = make_track("now")
+        self.session.autoplay = self.session.locked = True
+        self.assertLessEqual({music.t("music.menu.autoplay_off"), music.t("music.menu.unlock")}, set(labels()))
+        self.assertFalse(labels()[music.t("music.btn.lyrics")])
 
     async def test_idle_halted_and_radio_panels_render(self):
         self.session.halted = True

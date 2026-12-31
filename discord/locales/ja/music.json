@@ -391,7 +391,8 @@
         "placeholder": "追加する曲を選択（複数可）…",
         "title": "検索結果"
     },
-    "select": {
+    "menu": {
+        "session": "セッション",
         "autoplay_desc": "キューが空になったら似た曲を再生",
         "autoplay_off": "自動再生をオフ",
         "autoplay_on": "自動再生をオン",
@@ -400,8 +401,6 @@
         "info": "セッション情報",
         "lock": "リクエストを制限",
         "lock_desc": "制限中はオーナーと管理者のみ曲を追加できます",
-        "placeholder": "その他のオプション…",
-        "switch_station": "{station} に切り替え",
         "transfer": "オーナーを譲渡",
         "unlock": "リクエスト制限を解除"
     },

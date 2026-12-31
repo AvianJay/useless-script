@@ -388,7 +388,8 @@
         "placeholder": "選擇要加入的歌曲（可複選）…",
         "title": "搜尋結果"
     },
-    "select": {
+    "menu": {
+        "session": "工作階段",
         "autoplay_desc": "隊列播完後自動播放相似的歌",
         "autoplay_off": "關閉自動播放",
         "autoplay_on": "開啟自動播放",
@@ -397,8 +398,6 @@
         "info": "工作階段資訊",
         "lock": "鎖定點歌",
         "lock_desc": "鎖定後只有擁有者與管理員能加歌",
-        "placeholder": "更多選項…",
-        "switch_station": "切換到 {station}",
         "transfer": "轉交擁有者",
         "unlock": "解除點歌鎖定"
     },

@@ -1,7 +1,10 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
 
 import ai_music
 from tests.test_music_session import MusicSessionTestCase, make_track, music
@@ -69,26 +72,38 @@ class RadioStationRegistryTests(MusicSessionTestCase):
                 self.assertEqual(name, name.lower())
                 self.assertIn(seen.setdefault(name, station.key), (station.key,), f"{name} is used by two stations")
 
-    async def test_radio_panel_lists_other_stations_within_select_limits(self):
+    def _radio_panel(self):
         self.session.radio_station = "gensokyo"
         self.player.current = make_track("stream", stream=True)
         self.cog._latest_radio_info["gensokyo"] = {"title": "AIR", "artist": "GASEN", "listeners": 45}
-        payload = self.cog._build_panel_view(self.guild, self.session, self.player).to_components()
+        view = self.cog._build_panel_view(self.guild, self.session, self.player)
+        select, = (item for item in view.walk_children() if isinstance(item, discord.ui.Select))
+        menu, = (item for item in view.walk_children() if isinstance(item, discord.ui.OverflowMenu))
+        return select, menu
 
-        selects = []
-        stack = list(payload)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, dict):
-                if item.get("type") == 3:
-                    selects.append(item)
-                stack.extend(item.get("components") or [])
-        self.assertEqual(len(selects), 1)
-        options = selects[0]["options"]
-        self.assertLessEqual(len(options), 25)
-        station_values = [option["value"] for option in options if option["value"].startswith("radio:")]
-        self.assertEqual(station_values, [f"radio:{key}" for key in music.RADIO_STATIONS if key != "gensokyo"])
-        self.assertTrue(all(option.get("description") for option in options if option["value"].startswith("radio:")))
+    async def test_radio_panel_lists_stations_and_marks_the_current_one(self):
+        select, menu = self._radio_panel()
+        self.assertLessEqual(len(select.options), 25)
+        self.assertEqual([option.value for option in select.options], list(music.RADIO_STATIONS))
+        self.assertEqual([option.value for option in select.options if option.default], ["gensokyo"])
+        self.assertTrue(all(option.description for option in select.options))
+        # 電台沒有歌詞和自動播放
+        labels = {item.label for item in menu.walk_children()}
+        self.assertFalse(labels & {music.t("music.btn.lyrics"), music.t("music.menu.autoplay_on")})
+        self.assertIn(music.t("music.menu.filter"), labels)
+
+    async def test_failed_station_switch_resets_the_menu(self):
+        select, _ = self._radio_panel()
+        select._values = ["listenmoe"]
+        interaction = SimpleNamespace(
+            guild=self.guild, user=self.owner, channel=None, response=SimpleNamespace(defer=AsyncMock()))
+        with (
+            patch.object(self.cog, "op_radio", AsyncMock(return_value=music._fail("failed", "x"))) as switch,
+            patch.object(self.cog, "_send_interaction", AsyncMock()),
+        ):
+            await select.callback(interaction)
+        switch.assert_awaited_once_with(self.guild, self.owner, None, "listenmoe")
+        self.cog._schedule_panel.assert_called_once_with(self.guild.id)
 
 
 class RadioMetadataParserTests(MusicSessionTestCase):

@@ -407,7 +407,8 @@
         "placeholder": "Choose tracks to queue (pick several if you like)…",
         "title": "Search results"
     },
-    "select": {
+    "menu": {
+        "session": "Session",
         "autoplay_desc": "Play similar songs when the queue runs out",
         "autoplay_off": "Turn off autoplay",
         "autoplay_on": "Turn on autoplay",
@@ -416,8 +417,6 @@
         "info": "Session info",
         "lock": "Lock requests",
         "lock_desc": "When locked, only the owner and admins can add songs",
-        "placeholder": "More options…",
-        "switch_station": "Switch to {station}",
         "transfer": "Transfer ownership",
         "unlock": "Unlock requests"
     },

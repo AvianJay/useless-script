@@ -842,10 +842,10 @@ class MusicPanelView(discord.ui.LayoutView):
             await self.cog._handle_panel_action(interaction, self, name)
         return callback
 
-    def select_action(self, select: discord.ui.Select):
+    def select_station(self, select: discord.ui.Select):
         async def callback(interaction: discord.Interaction):
             value = select.values[0] if select.values else ""
-            await self.cog._handle_panel_action(interaction, self, f"more:{value}")
+            await self.cog._handle_panel_action(interaction, self, f"radio:{value}")
         return callback
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -4584,10 +4584,23 @@ class Music(commands.GroupCog,
         stop_button = _make_button(emoji="⏹️", style=discord.ButtonStyle.danger, callback=view.action("stop"))
         volume_down = _make_button(emoji="🔉", disabled=volume <= 0, callback=view.action("vol_down"))
         volume_up = _make_button(emoji="🔊", disabled=volume >= 100, callback=view.action("vol_up"))
+        menu = self._panel_menu(view, session, track, radio=station is not None)
 
         rows = []
         if station is not None:
-            rows.append(discord.ui.ActionRow(pause_button, stop_button, volume_down, volume_up))
+            rows.append(discord.ui.ActionRow(pause_button, stop_button, volume_down, volume_up, menu))
+            select = discord.ui.Select(options=[
+                discord.SelectOption(
+                    label=_truncate(other.display_name, 100),
+                    value=other.key,
+                    emoji="📻",
+                    description=_truncate(t(other.genre_key), 100) if other.genre_key else None,
+                    default=other.key == station.key,
+                )
+                for other in RADIO_STATIONS.values()
+            ])
+            select.callback = view.select_station(select)
+            rows.append(discord.ui.ActionRow(select))
         else:
             votes = 0
             required = 0
@@ -4616,45 +4629,49 @@ class Music(commands.GroupCog,
                 volume_down,
                 volume_up,
                 _make_button(emoji="📜", label=t("music.btn.queue"), callback=view.action("queue")),
-                _make_button(emoji="🎤", label=t("music.btn.lyrics"), disabled=track is None, callback=view.action("lyrics")),
+                menu,
             ))
-
-        options: list[discord.SelectOption] = []
-        if station is None:
-            options.append(discord.SelectOption(
-                label=t("music.select.autoplay_off") if session.autoplay else t("music.select.autoplay_on"),
-                value="autoplay",
-                emoji="♾️",
-                description=_truncate(t("music.select.autoplay_desc"), 100),
-            ))
-        else:
-            for other in RADIO_STATIONS.values():
-                if other.key != station.key:
-                    options.append(discord.SelectOption(
-                        label=_truncate(t("music.select.switch_station", station=other.display_name), 100),
-                        value=f"radio:{other.key}",
-                        emoji="📻",
-                        description=_truncate(t(other.genre_key), 100) if other.genre_key else None,
-                    ))
-        options.append(discord.SelectOption(
-            label=t("music.select.filter"),
-            value="filter",
-            emoji="🎛️",
-            description=_truncate(t(FILTER_LABEL_KEYS.get(session.filter_preset, "music.filter.off")), 100),
-        ))
-        options.append(discord.SelectOption(
-            label=t("music.select.unlock") if session.locked else t("music.select.lock"),
-            value="lock",
-            emoji="🔓" if session.locked else "🔒",
-            description=_truncate(t("music.select.lock_desc"), 100),
-        ))
-        options.append(discord.SelectOption(label=t("music.select.claim"), value="claim", emoji="👑"))
-        options.append(discord.SelectOption(label=t("music.select.transfer"), value="transfer", emoji="🤝"))
-        options.append(discord.SelectOption(label=t("music.select.info"), value="info", emoji="ℹ️"))
-        select = discord.ui.Select(placeholder=t("music.select.placeholder"), options=options)
-        select.callback = view.select_action(select)
-        rows.append(discord.ui.ActionRow(select))
         return rows
+
+    def _panel_menu(self, view: MusicPanelView, session: MusicSession, track, *, radio: bool) -> discord.ui.OverflowMenu:
+        """面板最後一顆「⋯」：較少用的動作收在這裡（整個選單最多 8 項）。"""
+        def item(action: str, label: str, emoji: str, description: Optional[str] = None, disabled: bool = False):
+            entry = discord.ui.OverflowMenuActionItem(
+                label=label,
+                emoji=emoji,
+                description=_truncate(description, 100) if description else None,
+                disabled=disabled,
+            )
+            entry.callback = view.action(action)
+            return entry
+
+        playback = [item("filter", t("music.menu.filter"), "🎛️", t(FILTER_LABEL_KEYS.get(session.filter_preset, "music.filter.off")))]
+        if not radio:
+            playback = [
+                item("lyrics", t("music.btn.lyrics"), "🎤", disabled=track is None),
+                item(
+                    "autoplay",
+                    t("music.menu.autoplay_off") if session.autoplay else t("music.menu.autoplay_on"),
+                    "♾️",
+                    t("music.menu.autoplay_desc"),
+                ),
+                *playback,
+            ]
+        return discord.ui.OverflowMenu(
+            discord.ui.OverflowMenuGroup(*playback),
+            discord.ui.OverflowMenuGroup(
+                item(
+                    "lock",
+                    t("music.menu.unlock") if session.locked else t("music.menu.lock"),
+                    "🔓" if session.locked else "🔒",
+                    t("music.menu.lock_desc"),
+                ),
+                item("claim", t("music.menu.claim"), "👑"),
+                item("transfer", t("music.menu.transfer"), "🤝"),
+                item("info", t("music.menu.info"), "ℹ️"),
+                label=t("music.menu.session"),
+            ),
+        )
 
     def _build_panel_view(self, guild, session: MusicSession, player, *, allow_media: bool = True, controls: bool = True) -> MusicPanelView:
         view = MusicPanelView(self, guild.id)
@@ -5152,9 +5169,9 @@ class Music(commands.GroupCog,
     def _panel_dialog(self, guild, member, action: str) -> Reply:
         if action == "queue":
             return self._queue_reply(guild, member, private=True)
-        if action == "more:info":
+        if action == "info":
             return self._session_info_reply(guild)
-        if action == "more:filter":
+        if action == "filter":
             session, player, actor, error = self._control_context(guild, member, need_dj=True)
             if error:
                 return error
@@ -5183,14 +5200,14 @@ class Music(commands.GroupCog,
             return await self.op_volume(guild, member, delta=-VOLUME_STEP)
         if action == "vol_up":
             return await self.op_volume(guild, member, delta=VOLUME_STEP)
-        if action == "more:autoplay":
+        if action == "autoplay":
             return await self.op_autoplay(guild, member)
-        if action == "more:lock":
+        if action == "lock":
             return await self.op_lock(guild, member)
-        if action == "more:claim":
+        if action == "claim":
             return await self.op_claim(guild, member)
-        if action.startswith("more:radio:"):
-            return await self.op_radio(guild, member, channel, action.split(":", 2)[2])
+        if action.startswith("radio:"):
+            return await self.op_radio(guild, member, channel, action.removeprefix("radio:"))
         return _fail("invalid_action", t("music.err.action_failed", error=action))
 
     async def _handle_panel_action(self, interaction: discord.Interaction, view: MusicPanelView, action: str) -> None:
@@ -5199,10 +5216,8 @@ class Music(commands.GroupCog,
         if guild is None:
             return
         try:
-            if action in ("queue", "more:info", "more:filter", "more:transfer"):
+            if action in ("queue", "info", "filter", "transfer"):
                 await self._send_interaction(interaction, self._panel_dialog(guild, member, action), ephemeral=True)
-                if action.startswith("more:"):
-                    self._schedule_panel(guild.id)
                 return
             if action == "lyrics":
                 await interaction.response.defer(ephemeral=True, thinking=True)
@@ -5213,8 +5228,8 @@ class Music(commands.GroupCog,
             reply = await self._safe(self._run_panel_op(guild, member, interaction.channel, action))
             if reply.ok and reply.refresh:
                 await self._refresh_panel_now(guild.id)
-            elif action.startswith("more:"):
-                self._schedule_panel(guild.id)
+            elif action.startswith("radio:"):
+                self._schedule_panel(guild.id)  # 沒切換成功，選單要退回目前的電台
             if reply.content and (not reply.ok or reply.notify):
                 await self._send_interaction(interaction, reply, ephemeral=True)
         except discord.NotFound:
@@ -5887,7 +5902,7 @@ class Music(commands.GroupCog,
     async def text_filter(self, ctx: commands.Context, preset: Optional[str] = None):
         """套用音效；不指定時開啟選單。"""
         if preset is None:
-            await self._send_ctx(ctx, self._panel_dialog(ctx.guild, ctx.author, "more:filter"))
+            await self._send_ctx(ctx, self._panel_dialog(ctx.guild, ctx.author, "filter"))
             return
         preset_aliases = {
             "none": "off",

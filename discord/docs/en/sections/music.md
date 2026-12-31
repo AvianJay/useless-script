@@ -79,9 +79,9 @@ Radio mode plays the station's live stream, and the panel shows the song, artist
 The panel shows the cover art, source, a progress bar with the expected end time, the requester, the next 3 songs, total queue length, loop/volume/effect status, plus the owner and listener count.
 
 - **First row:** ⏮️ previous, ⏸️/▶️ pause or resume, ⏭️ skip (shows the vote count while voting), ⏹️ stop, loop mode.
-- **Second row:** 🔀 shuffle, 🔉/🔊 volume −10/+10, 📜 queue, 🎤 lyrics.
-- **"More options…" menu:** autoplay, effects, request lock, claim/transfer ownership, session info.
-- **Radio mode:** only pause, stop and volume buttons remain, and the menu lets you switch stations.
+- **Second row:** 🔀 shuffle, 🔉/🔊 volume −10/+10, 📜 queue, the "⋯" menu.
+- **"⋯" menu:** lyrics, autoplay, effects, request lock, claim/transfer ownership, session info.
+- **Radio mode:** only pause, stop, volume and "⋯" remain, and the menu below them switches stations.
 - The panel goes in the channel where you ran the command; if I can't talk there, it goes to the voice channel's text chat instead.
 - When the track changes, the panel moves to the bottom of the channel and the old one is deleted. When the session ends, the panel turns into a summary (how many songs, how long, and why it ended).
 - If you're not in the voice channel, `/music now-playing` just gives you a private read-only copy of the panel.
